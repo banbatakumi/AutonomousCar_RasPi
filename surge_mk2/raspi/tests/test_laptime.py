@@ -126,6 +126,50 @@ class TestPathGeneration(unittest.TestCase):
         self.assertLess(plain, 0.04)
         self.assertGreaterEqual(checked, 0.05 - 0.01)
 
+    def test_outer_margin_is_kept_on_the_outside_only(self):
+        """★ `margin_out` はカーブの外側の壁だけに取る（内側・直線は `margin`）。外側の余裕が効く所でも、
+        仕上げ（`refine_time`）の後まで守られる。`margin_out` を与えなければ今までと同じ線。"""
+        t, traj = divider_course(lane=1.0)
+        grid = occgrid_from_trinary(t, resolution=RES, origin=(0.0, 0.0), seq=0)
+        cl = cl_mod.build(grid, traj, step=0.1, max_width=3.0)
+        body = rl_mod._BodyCheck(grid, FOOTPRINT, True)
+
+        def line(**kw):
+            return rl_mod.optimize(grid, cl, half_width=0.09, margin=0.05, lam=0.1, passes=2,
+                                   front_overhang=0.30, rear_overhang=0.07, footprint=FOOTPRINT, time_iters=2,
+                                   kappa_max=2.0, refine_evals=3000, refine_starts=2, **SPEED, **kw)
+
+        same = line(margin_out=0.05)
+        np.testing.assert_allclose(same.xy, line().xy)
+        rl = line(margin_out=0.12)
+        self.assertFalse(rl.short)
+        ml, mr = rl_mod.side_margins(cl.xy, True, cl.step, 0.05, 0.12)
+        j = np.hypot(rl.xy[:, None, 0] - cl.xy[None, :, 0], rl.xy[:, None, 1] - cl.xy[None, :, 1]).argmin(axis=1)
+        off = ((rl.xy - cl.xy[j]) * cl.normal[j]).sum(axis=1)
+        need = np.where(off >= 0.0, ml[j], mr[j])
+        clr = body.clearance(rl.xy)
+        outer = need > 0.05 + 1e-6
+        self.assertTrue(outer.any())
+        self.assertGreaterEqual(float(clr[outer].min()), 0.12 - 0.011)
+        self.assertGreaterEqual(float(clr.min()), 0.05 - 0.011)
+
+    def test_side_margins_follow_the_turn_direction(self):
+        """左カーブは左が内側・右が外側。直線は小さい方。カーブの出口から `SIDE_HOLD_M` は外側を続ける。"""
+        straight = [(x, -1.0) for x in np.arange(0.0, 4.0, 0.1)]
+        arc = [(4.0 + math.cos(a), math.sin(a)) for a in np.arange(-math.pi / 2, math.pi / 2, 0.1)]
+        back = [(x, 1.0) for x in np.arange(4.0, 0.0, -0.1)]
+        arc2 = [(math.cos(a), math.sin(a)) for a in np.arange(math.pi / 2, 3 * math.pi / 2, 0.1)]
+        xy = np.array(straight + arc + back + arc2)
+        ml, mr = rl_mod.side_margins(xy, True, 0.1, 0.05, 0.12)
+        mid_arc = len(straight) + len(arc) // 2
+        self.assertEqual((ml[mid_arc], mr[mid_arc]), (0.05, 0.12))             # 左カーブ: 右が外側
+        just_out = len(straight) + len(arc) + 8                                 # 出口から約 0.8m（ならし込み）
+        self.assertEqual(mr[just_out], 0.12)
+        mid_straight = len(straight) + len(arc) + len(back) // 2                # 出口から 2m
+        self.assertEqual((ml[mid_straight], mr[mid_straight]), (0.05, 0.05))
+        ml2, mr2 = rl_mod.side_margins(xy, True, 0.1, 0.08, 0.08)
+        self.assertTrue(np.all(ml2 == 0.08) and np.all(mr2 == 0.08))
+
     def test_open_path_keeps_its_end_points(self):
         """★ 開いた経路の始点（車の位置）と終点（止まる場所）は、壁際でも動かさない。
 

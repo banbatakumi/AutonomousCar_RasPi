@@ -144,10 +144,12 @@ _ADOPT_DIST = 0.04
 _ADOPT_YAW = math.radians(6.0)
 #: ローンチコントロールを要求する舵角の上限 [rad]（約7°。これより切っている発進は速度PIに任せる）
 _LAUNCH_STEER_MAX = 0.12
-#: 舵が上限に張り付き（`_SAT_STEER_FRAC`）、なお経路から `_SAT_CROSS_M` [m] 以上外れているとき、
-#: 目標速度を今の速度の `_SAT_SLOW` 倍（`v_min` が下限）に抑える。舵で直せないずれは速度を
-#: 落とすしかない。設計どおりの急カーブ（横偏差が小さい）では掛からない
-_SAT_STEER_FRAC = 0.97
+#: 経路から「ずれた側の壁からの余裕 × `_SAT_CROSS_FRAC`」以上外れているとき、目標速度を今の速度の `_SAT_SLOW` 倍
+#: （`v_min` が下限）に抑える（`_cross_cap`）。速度を落とすと同じ舵でよく曲がる（アンダーステアは v² で効く）。
+#: ★ しきい値は壁からの余裕に合わせる。ラインは頂点や出口で壁から余裕ぶんの所を通るので、それ以上ずれたら
+#:   壁に届く。以前の固定 0.15m は余裕 0.08m より大きく、出口では壁に当たってからでないと掛からなかった。
+#: ★ 舵の状態は見ない。以前は舵が上限（上限の 97%）のときだけ掛けていたが、舵に余りがあるのに曲がりが
+#:   足りない（K の誤差・加速中の荷重移動）ずれも同じく壁へ向かう
 #: 舵がこの割合以上なら横の学習を止める（「舵が上限」。周回のタイムには数える）。舵を大きく切った低速のヘアピンは、
 #: 速度ではなく舵で曲がれるかが決まっていて（実機 `surge_20261029_071044` の 2 つ目のヘアピンは毎周 上限の 99%）、
 #: 横の上限とは関係ない兆候が出る（`054426`: 1.4m/s・舵 上限の 81〜88% で出た誤った前兆が横の上限を止めた）
@@ -161,7 +163,9 @@ GRIP_STEER_GATE = 0.80
 _GRIP_SAT_HOLD_S = 1.5
 _GRIP_SAT_CLEAR_M = 0.06
 _GRIP_SAT_GROW_M = 0.04
-_SAT_CROSS_M = 0.15
+_SAT_CROSS_FRAC = 0.8
+#: `line_margin` の既定値（GUI の項目と同じ。パラメータが無いとき `wall_margins` が使う）
+_LINE_MARGIN_DEFAULT = 0.08
 
 
 def steer_sat_hold(sat_ns: int, sat_cross: float, sat: bool, cross: float, t_ns: int) -> tuple[int, float]:
@@ -416,7 +420,7 @@ FIXED_ACCEL_USE = 0.95
 FIXED_BRAKE_USE = 0.9
 #: ラインの形を決める設定（変わったら引き直す）。ラインは見積もりのラップ時間を最小にするので、
 #: 速度の設定も形に効く
-LINE_KEYS = ("line_margin", "kappa_track") + SPEED_KEYS
+LINE_KEYS = ("line_margin", "line_margin_out", "kappa_track") + SPEED_KEYS
 #: 走行中に解除されたとき、経路に沿って止める減速度 = 走りの減速の上限 × これ（`release_stop_decel`）。
 #: 学習した減速は周回中にコーナーの手前で使っている値なので、少し残して確実に経路に付いて行かせる
 RELEASE_DECEL_USE = 0.7
@@ -551,6 +555,12 @@ def fixed_grip(p: dict[str, float], vehicle) -> float:
     return max(vehicle.a_lat_max, limits(p, vehicle).a_lat / FIXED_LAT_USE)
 
 
+def wall_margins(p: dict[str, float]) -> tuple[float, float]:
+    """壁からの余裕 `(カーブの内側, 外側)` [m]（`line_margin`・`line_margin_out`。外側が無ければ内側と同じ）。"""
+    m_in = float(p.get("line_margin", _LINE_MARGIN_DEFAULT))
+    return m_in, float(p.get("line_margin_out", m_in))
+
+
 def cmd_latency(vehicle) -> float:
     """指令を決めてから STM32 が受理するまでの遅れ [s]（同定の遅延試験の値。未同定なら 0.02）。"""
     return vehicle.control_latency_s if vehicle.control_latency_s > 1e-4 else 0.02
@@ -625,7 +635,8 @@ def line_kwargs(p: dict[str, float], vehicle, refine: bool = True, grip: dict | 
         止まっている間だけ（`Slam2dRaceLine._may_parallel`）。走行中は plan() の周期にコアを残す
     :param k_us: アンダーステア勾配 K（学習値。曲率の上限 `kappa_limit` に入れる）
     """
-    return dict(half_width=vehicle.half_width, margin=p["line_margin"], lam=LINE_LAM,
+    m_in, m_out = wall_margins(p)
+    return dict(half_width=vehicle.half_width, margin=m_in, margin_out=m_out, lam=LINE_LAM,
                 passes=LINE_PASSES, max_width=MAX_TRACK_WIDTH,
                 # コーナーで車体の角が経路の外へ張り出すぶんを余裕に足す
                 # （`nav/raceline.body_allowance`）
@@ -861,11 +872,18 @@ class Slam2dRaceLine(Planner):
                        "（作っている地図にその場で効く）。上げるほど壁が太り道が狭くなる。"
                        "★地図を確定した後と、保存済みの地図には効かない（作り直す）"),
 
-        ParamSpec(group=GROUP_LINE, key="line_margin", label="壁からの余裕", min=0.0, max=0.4,
-                  default=0.08, step=0.01, unit="m",
+        ParamSpec(group=GROUP_LINE, key="line_margin", label="壁からの余裕（カーブの内側）", min=0.0, max=0.4,
+                  default=_LINE_MARGIN_DEFAULT, step=0.01, unit="m",
                   note="車体半幅に足す安全代。地図の誤差・局在化の誤差・追従の誤差をここで飲む。"
                        "車体外形と地図の壁の距離もこれ以上に保つ。★3m/sでは追従が±10cm振れ、"
                        "0.05では広いオーバル（normal）で衝突した。0.08で0回"),
+
+        ParamSpec(group=GROUP_LINE, key="line_margin_out", label="壁からの余裕（カーブの外側）", min=0.0, max=0.4,
+                  default=_LINE_MARGIN_DEFAULT, step=0.01, unit="m",
+                  note="カーブの外側の壁に取る余裕（`nav/raceline.side_margins`）。出口で外へ膨らむなら上げる。"
+                       "直線は内側・外側の小さい方なので、狭い近道は通れなくならない（カーブの出口から 1m は外側を続ける）。"
+                       "★外側を上げるとカーブで使える幅が減り、急なカーブの半径が小さくなりうる。"
+                       "経路から外れたときに減速するしきい値も、ずれた側の余裕の 0.8 倍"),
 
         ParamSpec(group=GROUP_LINE, key="kappa_track", hidden=True, label="追従の余裕（曲率）", min=0.0, max=1.0,
                   default=KAPPA_TRACK, step=0.05, unit="1/m",
@@ -1282,6 +1300,8 @@ class Slam2dRaceLine(Planner):
         #: プロファイルと同じ曲率（`raceline.speed_kappa`）と、それを作った `path.xy`（計画の横の使い具合に使う）
         self._ref_k: np.ndarray = np.zeros(0)
         self._ref_k_src: np.ndarray | None = None
+        #: `_side_margin` の写し: ((経路の xy の id, 内側, 外側), (左の余裕, 右の余裕))
+        self._side_cache: tuple | None = None
         self.vehicle = Vehicle.load()
         #: 横グリップの学習（`nav/grip.py`、`grip_learn` が 1 の間だけ働く）。舵角から出る曲率に
         #: 掛ける遅れはヨーの応答ぶん（舵そのものの遅れは実舵角に入っている）
@@ -1738,7 +1758,7 @@ class Slam2dRaceLine(Planner):
         if not path.closed or p["speed_ff"] <= 0:
             return pp.steer, None, self._ramp(p, 0.0)   # 停止点へ向かう経路の速度は `plan()` が決める
         speed, ramp = self._speed_cmd(path, pp.index, pose, vs, p)
-        sat = self._steer_sat_cap(pp, vs, p)
+        sat = self._cross_cap(pp, path, vs, p)
         if speed > sat:
             speed, ramp = sat, 0.0
         if speed > cap:
@@ -1748,12 +1768,27 @@ class Slam2dRaceLine(Planner):
             return pp.steer, g[0], self._ramp(p, g[1])     # 横グリップの前兆（`nav/grip.py`）
         return pp.steer, speed, self._ramp(p, ramp)
 
-    def _steer_sat_cap(self, pp, vs: VehicleState, p: dict[str, float]) -> float:
-        """舵が上限に張り付いたまま経路から外れているときの速度の上限 [m/s]（掛からなければ inf）。"""
-        if (abs(pp.steer) >= _SAT_STEER_FRAC * self.vehicle.max_steer
-                and abs(pp.cross_track) >= _SAT_CROSS_M):
+    def _cross_cap(self, pp, path: rl_mod.RaceLine | None, vs: VehicleState, p: dict[str, float]) -> float:
+        """経路から壁の側へ外れているときの速度の上限 [m/s]（掛からなければ inf。`_SAT_CROSS_FRAC`）。
+        経路に乗るまで（`_joined` でない）は掛けない（合流の一時経路・`_join_cap` が受け持つ）。"""
+        if not self._joined:
+            return math.inf
+        if abs(pp.cross_track) >= _SAT_CROSS_FRAC * self._side_margin(path, pp.index, pp.cross_track, p):
             return max(p["v_min"], _SAT_SLOW * abs(vs.speed))
         return math.inf
+
+    def _side_margin(self, path: rl_mod.RaceLine | None, i: int, cross: float, p: dict[str, float]) -> float:
+        """経路の点 `i` で、横偏差 `cross`（左が正）の側の壁からの余裕 [m]（`raceline.side_margins`。カーブの内側・
+        外側で別。直線は小さい方）。経路が無ければ内外の小さい方。"""
+        m_in, m_out = wall_margins(p)
+        if path is None or len(path) < 3 or not 0 <= i < len(path) or abs(m_in - m_out) < 1e-9:
+            return min(m_in, m_out)
+        key = (id(path.xy), m_in, m_out)
+        if self._side_cache is None or self._side_cache[0] != key:
+            step = path.length / (len(path) if path.closed else max(1, len(path) - 1))
+            self._side_cache = (key, rl_mod.side_margins(path.xy, path.closed, step, m_in, m_out))
+        ml, mr = self._side_cache[1]
+        return float(ml[i] if cross >= 0.0 else mr[i])
 
     def _speed_cmd(self, path: rl_mod.RaceLine, index: int, pose, vs: VehicleState,
                    p: dict[str, float]) -> tuple[float, float]:
@@ -2375,7 +2410,7 @@ class Slam2dRaceLine(Planner):
         st.target_speed = pp.speed
         st.free_ahead = dist if hit is not None else math.inf
         self._join_cap(st, pp, self._avoid_path or self.path, pose, p)
-        st.target_speed = min(st.target_speed, self._steer_sat_cap(pp, vs, p))
+        st.target_speed = min(st.target_speed, self._cross_cap(pp, self._tick_path or self.path, vs, p))
         if coasting:
             st.target_speed = min(st.target_speed, p["coast_speed"])
         if self._low_batt(st, vs, p):
@@ -3951,6 +3986,9 @@ class Slam2dRaceLine(Planner):
         g.configure(init_level=p["grip_init"] * v.a_lat_max,
                     max_level=p["grip_max"],
                     down_only=down_only)
+        # 安全装置 2（線から外れた）のしきい値も壁からの余裕に合わせる（`_cross_cap` と同じ割合。内外の小さい方）。
+        # 固定の 0.12m は余裕 0.08m より大きく、壁に届いてから働いていた
+        g.cfg.cross_thr = _SAT_CROSS_FRAC * min(wall_margins(p))
         # 前後の上限の包絡は、校正の値（直線）に既定の形を掛けた所から始め、計画が包絡で決まっている所で実際に出た値に
         # 合わせる（`grip.LongLearner`）。校正の値は出発点にだけ使う。天井は目標車速のランプの上限
         # `[safety] cmd_accel_limit_m_s2`（それより上は指令が届かない）

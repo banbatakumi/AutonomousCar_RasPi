@@ -885,6 +885,97 @@ def refine_time(xy: np.ndarray, cost, *, step: float, max_evals: int = 6000,
     return xy
 
 
+#: カーブとみなす曲率 [1/m]（中心線を `SIDE_SMOOTH_M` でならした値。半径 4m）。これより緩い所は直線（`side_margins`）
+SIDE_KAPPA = 0.25
+#: カーブの内外を決める曲率をならす幅（前後）[m]
+SIDE_SMOOTH_M = 0.5
+#: カーブが終わった後も、そのカーブの内外を続ける距離 [m]。出口で外の壁に寄る（トラックアウト）のは曲率が
+#: 小さくなってからなので、ならした曲率だけでは直線の扱い（小さい方）になってしまう
+SIDE_HOLD_M = 1.0
+
+
+def side_margins(xy: np.ndarray, closed: bool, step: float, m_in: float,
+                 m_out: float) -> tuple[np.ndarray, np.ndarray]:
+    """中心線の各点の、左・右の壁に取る余裕 [m]。左カーブなら左が内側（`m_in`）・右が外側（`m_out`）、
+    右カーブはその逆、直線（ならした曲率が `SIDE_KAPPA` 未満）は両側とも小さい方。
+
+    ★ 直線を小さい方にするのは、狭い近道（ほぼ直線の細い通路が多い）を、外側の余裕を上げても通れるようにするため。
+    ただしカーブの出口から `SIDE_HOLD_M` の間は、そのカーブの内外を続ける（出口で外の壁に寄るのはこの区間）。
+    """
+    n = len(xy)
+    lo = min(m_in, m_out)
+    ml, mr = np.full(n, lo), np.full(n, lo)
+    if n < 3 or abs(m_in - m_out) < 1e-9:
+        return ml, mr
+    k = curvature(xy, closed)
+    w = max(1, int(math.ceil(SIDE_SMOOTH_M / max(step, 1e-3))))
+    ker = np.ones(2 * w + 1) / (2 * w + 1)
+    if closed:
+        ks = np.convolve(np.concatenate([k[-w:], k, k[:w]]), ker, mode="valid")
+    else:
+        ks = np.convolve(np.pad(k, w, mode="edge"), ker, mode="valid")
+    lab = np.where(ks > SIDE_KAPPA, 1, np.where(ks < -SIDE_KAPPA, -1, 0))
+    hold = int(round(SIDE_HOLD_M / max(step, 1e-3)))
+    if hold > 0 and lab.any():
+        # 直線の点は、`hold` 点以内の手前にあるカーブの向きを引き継ぐ（閉じた経路は 1 周目の前を後ろから）
+        src = lab.copy()
+        last, since = 0, hold + 1
+        order = list(range(n)) if not closed else list(range(n)) * 2
+        for t, i in enumerate(order):
+            if src[i] != 0:
+                last, since = int(src[i]), 0
+            else:
+                since += 1
+                if since <= hold and (not closed or t >= n or last != 0):
+                    lab[i] = last
+    left, right = lab > 0, lab < 0
+    ml[left], mr[left] = m_in, m_out
+    ml[right], mr[right] = m_out, m_in
+    return ml, mr
+
+
+class _SideField:
+    """外側の余裕の上乗せ（`side_margins` − 基準）を、中心線の左右の帯に塗ったもの。
+
+    仕上げ（`refine_time`）は点を打ち直しながら線を動かすので、点の番号では引けない。線の点が載るセルの値を引き、
+    `車体の余裕 − 上乗せ ≥ 基準` で確かめる。中心線より左の帯には左の値、右の帯には右の値を塗る。
+    """
+
+    def __init__(self, grid, c: np.ndarray, nrm: np.ndarray, lo: np.ndarray, hi: np.ndarray,
+                 ext_l: np.ndarray, ext_r: np.ndarray, closed: bool, pad: float = 0.05) -> None:
+        import cv2
+        self.res = float(grid.resolution)
+        self.origin = (float(grid.origin[0]), float(grid.origin[1]))
+        h, w = grid.wall_mask().shape
+        o = np.asarray(self.origin)
+
+        def cell(p: np.ndarray) -> np.ndarray:
+            return np.floor((p - o) / self.res).astype(np.int32)
+
+        mid, a, b = cell(c), cell(c + nrm * (lo - pad)[:, None]), cell(c + nrm * (hi + pad)[:, None])
+        n = len(c)
+        quads = []
+        for i in range(n if closed else n - 1):
+            j = (i + 1) % n
+            quads.append((min(ext_l[i], ext_l[j]), np.array([mid[i], b[i], b[j], mid[j]], dtype=np.int32)))
+            quads.append((min(ext_r[i], ext_r[j]), np.array([a[i], mid[i], mid[j], a[j]], dtype=np.int32)))
+        f = np.zeros((h, w), dtype=np.float32)
+        # 小さい値を後に塗る（重なった所は小さい方）
+        for v, q in sorted(quads, key=lambda t: -t[0]):
+            cv2.fillPoly(f, [q], float(v))
+        self.f = f
+
+    def at(self, xy: np.ndarray) -> np.ndarray:
+        h, w = self.f.shape
+        col = np.clip(np.floor((xy[:, 0] - self.origin[0]) / self.res).astype(np.int64), 0, w - 1)
+        row = np.clip(np.floor((xy[:, 1] - self.origin[1]) / self.res).astype(np.int64), 0, h - 1)
+        return self.f[row, col]
+
+    def short(self, xy: np.ndarray, clr: np.ndarray, ok: float) -> bool:
+        """車体の余裕 `clr`（点ごと）から上乗せを引くと `ok` を切る点があるか。"""
+        return bool((np.asarray(clr, dtype=np.float64) - self.at(np.asarray(xy))).min() < ok)
+
+
 class _Band:
     """経路が通ってよい帯（中心線の各点から法線方向に `lo`〜`hi`）を格子に塗ったもの。
 
@@ -991,8 +1082,13 @@ class _BodyCheck:
         return np.where(inside, v, 0.0).min(axis=1) - self.r
 
     def tighten(self, c: np.ndarray, nrm: np.ndarray, a: np.ndarray,
-                lo: np.ndarray, hi: np.ndarray, margin: float) -> bool:
+                lo: np.ndarray, hi: np.ndarray, margin: float,
+                extra: tuple[np.ndarray, np.ndarray] | None = None) -> bool:
         """余裕が `margin` に足りない点の箱制約を、壁から離れる側へ締める。締めたら True。
+
+        :param extra: 左・右の上乗せ（`side_margins` − `margin`、点ごと）。点が中心線より左（`a ≥ 0`）なら左の値を足す。
+            足すと両側が詰まる点は、その点のその側の上乗せを 0 にして（`extra` を書き換える）`margin` だけで締め直す
+            （外側の余裕のせいで「真ん中で諦める」に落ちると、上乗せしないときより壁に近い線になる）
 
         ★ 開いた経路の両端（今の車の位置・止まる場所）は動かさない。締めると `lo > hi` に
         なって「真ん中で諦める」に落ち、壁際から走り出す・壁際に止まる経路で、始点が車の
@@ -1000,7 +1096,12 @@ class _BodyCheck:
         """
         xy = c + nrm * a[:, None]
         clr = self.clearance(xy)
-        short = clr < margin - 1e-3
+        if extra is not None:
+            ext = np.where(a >= 0.0, extra[0], extra[1])
+            target = margin + ext
+        else:
+            ext, target = None, np.full(len(clr), float(margin))
+        short = clr < target - 1e-3
         if not self.closed:
             short[[0, -1]] = False
         bad = np.nonzero(short)[0]
@@ -1009,19 +1110,31 @@ class _BodyCheck:
         d = 0.02
         plus = self.clearance(xy, nrm * d)
         minus = self.clearance(xy, -nrm * d)
-        need = margin - clr
+        need = target - clr
         for i in bad:
-            if plus[i] >= minus[i]:            # 左（+法線）へ逃げると広がる
-                lo[i] = max(lo[i], a[i] + need[i])
-            else:
-                hi[i] = min(hi[i], a[i] - need[i])
+            lo0, hi0 = lo[i], hi[i]
+            self._push(i, need[i], plus[i] >= minus[i], a, lo, hi)
+            if lo[i] > hi[i] and ext is not None and ext[i] > 0.0:
+                lo[i], hi[i] = lo0, hi0        # 上乗せは取れない。この点のこの側は `margin` だけにする
+                extra[0 if a[i] >= 0.0 else 1][i] = 0.0
+                if margin - clr[i] <= 1e-3:
+                    continue
+                self._push(i, margin - clr[i], plus[i] >= minus[i], a, lo, hi)
             if lo[i] > hi[i]:                  # 両側が詰まっている。真ん中で諦める
                 lo[i] = hi[i] = 0.5 * (lo[i] + hi[i])
         return True
 
+    @staticmethod
+    def _push(i: int, need: float, left: bool, a: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> None:
+        """点 `i` の箱を `need` だけ壁から離れる側（`left` なら +法線）へ締める。"""
+        if left:
+            lo[i] = max(lo[i], a[i] + need)
+        else:
+            hi[i] = min(hi[i], a[i] - need)
+
 
 def optimize(grid: OccGrid, cl: Centerline, *, half_width: float, margin: float,
-             lam: float = 0.1, v_max: float = 1.0, v_min: float = 0.2,
+             margin_out: float | None = None, lam: float = 0.1, v_max: float = 1.0, v_min: float = 0.2,
              a_lat: float = 2.0, a_accel: float = 1.0, a_brake: float = 1.5,
              passes: int = 2, max_width: float = 3.0,
              front_overhang: float = 0.0, rear_overhang: float = 0.0,
@@ -1033,7 +1146,8 @@ def optimize(grid: OccGrid, cl: Centerline, *, half_width: float, margin: float,
     """中心線からレーシングラインを作る。
 
     :param half_width: 車体半幅 [m]。`config/vehicle.toml` の外形から取る
-    :param margin: それに足す安全余裕 [m]
+    :param margin: それに足す安全余裕 [m]。`margin_out` を与えたら**カーブの内側**の余裕
+    :param margin_out: カーブの外側の余裕 [m]（`side_margins`。`None` なら `margin` と同じ）。直線は小さい方
     :param front_overhang: base_link から車体前端まで [m]。コーナーで車体の角が
         経路の外へ張り出すぶんを余裕に足す（`body_allowance`）。0 なら見込まない
     :param rear_overhang: 同 後端まで [m]
@@ -1080,8 +1194,18 @@ def optimize(grid: OccGrid, cl: Centerline, *, half_width: float, margin: float,
     小さい解を優先して採る。道幅が足りず開けない所は、いちばん緩い解になる。
     """
     closed = cl.closed
-    keep = half_width + margin + body_allowance(curvature(cl.xy, closed), front_overhang,
-                                                rear_overhang)
+    m_in = float(margin)
+    m_out = m_in if margin_out is None else float(margin_out)
+    #: 車体外形の検査の基準（内側と外側の小さい方）。外側だけ大きい所は `_BodyCheck.tighten` の `extra` と
+    #: 仕上げの `_SideField` で守らせる
+    base = min(m_in, m_out)
+
+    def keeps(pts: np.ndarray):
+        allow = body_allowance(curvature(pts, closed), front_overhang, rear_overhang)
+        ml, mr = side_margins(pts, closed, cl.step, m_in, m_out)
+        return half_width + ml + allow, half_width + mr + allow, ml - base, mr - base
+
+    keep_l, keep_r, ext_l, ext_r = keeps(cl.xy)
     c = cl.xy
     nrm = cl.normal
     left, right = cl.w_left, cl.w_right
@@ -1094,7 +1218,7 @@ def optimize(grid: OccGrid, cl: Centerline, *, half_width: float, margin: float,
     def score(xy: np.ndarray) -> tuple[int, float, float]:
         """小さいほど良い。★ 車体外形の余裕が足りない解は、足りる解より必ず後ろ。
         そのうえで `time_iters` なら見積もりの走行時間、そうでなければ Σκ²。"""
-        short = int(body is not None and float(body.clearance(xy).min()) < margin - 0.01)
+        short = int(body is not None and float(body.clearance(xy).min()) < base - 0.01)
         ks = speed_kappa(xy, closed)
         # ★ 車が曲がり切れない解は、曲がり切れる解より必ず後ろ（超えた量の小さい順）。
         # 速度は `v_min` で下支えされる（横の限界が低い所を除く）ので、時間だけで比べると超えた分が見えない
@@ -1110,8 +1234,10 @@ def optimize(grid: OccGrid, cl: Centerline, *, half_width: float, margin: float,
     feasible: list[np.ndarray] = []
 
     for k in range(max(1, passes)):
-        hi = np.maximum(left - keep, 0.0)
-        lo = -np.maximum(right - keep, 0.0)
+        hi = np.maximum(left - keep_l, 0.0)
+        lo = -np.maximum(right - keep_r, 0.0)
+        band_lo, band_hi = lo.copy(), hi.copy()
+        ext_l, ext_r = ext_l.copy(), ext_r.copy()     # `tighten` が取れない点を 0 にする
         if not closed:
             # 始点（今の車の位置）と終点（止まる場所）は動かさない
             lo[[0, -1]] = 0.0
@@ -1123,7 +1249,7 @@ def optimize(grid: OccGrid, cl: Centerline, *, half_width: float, margin: float,
                                     weights=w, warm=a)
             if body is not None:
                 for _ in range(BODY_ITERS):
-                    if not body.tighten(c, nrm, a, lo, hi, margin):
+                    if not body.tighten(c, nrm, a, lo, hi, base, (ext_l, ext_r)):
                         break
                     a = min_curvature_alpha(c, nrm, lo, hi, lam=lam, step=cl.step,
                                             closed=closed, weights=w, warm=a)
@@ -1151,9 +1277,17 @@ def optimize(grid: OccGrid, cl: Centerline, *, half_width: float, margin: float,
         c = resample_loop(xy, cl.step) if closed else resample_open(xy, cl.step)
         nrm = normals(c) if closed else normals_open(c)
         left, right = measure(grid, c, nrm, max_width)
-        keep = half_width + margin + body_allowance(curvature(c, closed), front_overhang,
-                                                    rear_overhang)
+        keep_l, keep_r, ext_l, ext_r = keeps(c)
 
+    side = None
+    if body is not None and max(float(ext_l.max(initial=0.0)), float(ext_r.max(initial=0.0))) > 1e-4:
+        # 仕上げで守らせる外側の余裕は、最後のパスの線が実際に取れた分まで（取れていない所を仕上げの出発点が
+        # 破っていると、仕上げが 1 歩も動けない）。線が居る側だけ詰める
+        room = np.maximum(body.clearance(c + nrm * a[:, None]) - base + 0.009, 0.0)
+        on_l = a >= 0.0
+        ext_l = np.where(on_l, np.minimum(ext_l, room), ext_l)
+        ext_r = np.where(on_l, ext_r, np.minimum(ext_r, room))
+        side = (ext_l, ext_r)
     xy = best
     # ★ 車体外形の余裕が足りない線（道が狭くて QP が諦めた所がある）は仕上げない。仕上げは
     #   「制約を破る解は必ず後ろ」の辞書式で比べるので、始めから破っていると破ったままの中で
@@ -1162,8 +1296,10 @@ def optimize(grid: OccGrid, cl: Centerline, *, half_width: float, margin: float,
             and best_energy[0] == 0):
         kink = REFINE_KINK * kappa_max if kappa_max else math.inf
         # 最後のパスの中心線と道幅（車体外形で締める前の幅）から、通ってよい帯を作る
-        band = _Band(grid, c, nrm, -np.maximum(right - keep, 0.0), np.maximum(left - keep, 0.0),
-                     closed)
+        band = _Band(grid, c, nrm, band_lo, band_hi, closed)
+        # ★ 仕上げは車体と壁の距離（`base`）で守らせるので、外側の余裕を箱で取っても食いに戻る。
+        #   場所ごと・側ごとの上乗せを格子に塗り、車体の余裕から引いて比べる
+        need = _SideField(grid, c, nrm, band_lo, band_hi, *side, closed) if side is not None else None
         seen: list[tuple[int, float, float]] = []      # これまでの最良（`refine_time` の `best` と同じ）
 
         def cost(q: np.ndarray) -> tuple[int, float, float]:
@@ -1179,8 +1315,12 @@ def optimize(grid: OccGrid, cl: Centerline, *, half_width: float, margin: float,
                 return 0, over, math.inf               # 余裕が足りていても、曲率で負ける
             if not band.inside(q):
                 return 1, over, math.inf               # 選んだ道の帯を出た
-            if float(body.clearance(q).min()) < margin - 0.01 if body is not None else False:
-                return 1, over, math.inf
+            if body is not None:
+                clr = body.clearance(q)
+                if float(clr.min()) < base - 0.01:
+                    return 1, over, math.inf
+                if need is not None and need.short(q, clr, base - 0.01):
+                    return 1, over, math.inf       # 外側の余裕を食った
             out = 0, over, _travel_time(q, speed_profile(q, ks, **spd), True)
             if ref is None or out < ref:
                 seen[:] = [out]
@@ -1197,7 +1337,7 @@ def optimize(grid: OccGrid, cl: Centerline, *, half_width: float, margin: float,
                 eh, ew = body._edt32.shape
                 bargs = (_addr(body._edt32), eh, ew, body.origin[0], body.origin[1], body.res,
                          len(body._cx), _addr(body._cx), _addr(body._cy), float(np.float32(body.r)),
-                         margin - 0.01)
+                         base - 0.01)
             else:
                 bargs = (None, 0, 0, 0.0, 0.0, 1.0, 0, None, None, 0.0, 0.0)
             fused = (_addr(band._mask8), bh, bw, band.origin[0], band.origin[1], band.res, *bargs,
@@ -1226,6 +1366,11 @@ def optimize(grid: OccGrid, cl: Centerline, *, half_width: float, margin: float,
                 return 0, over, math.inf
             if _NATIVE.refine_eval(n_q, a_q, kc, bc, bmeta, *fused, a_t) != 0:
                 return 1, over, math.inf               # 帯の外か、車体の余裕が足りない
+            if need is not None:
+                # C が測った点ごとの車体の余裕（`bc` の後ろ 1/3 に float32 で入っている。半径を引く前）
+                clr = _arrs[2][2 * n_q:].view(np.float32)[:n_q] - np.float32(body.r)
+                if need.short(q, clr, base - 0.01):
+                    return 1, over, math.inf
             out = 0, over, float(t_out[0])
             if ref is None or out < ref:
                 seen[:] = [out]
@@ -1263,9 +1408,9 @@ def optimize(grid: OccGrid, cl: Centerline, *, half_width: float, margin: float,
     kap = curvature(xy, closed)
     v = speed_profile(xy, speed_kappa(xy, closed), **spd)
     seg = np.hypot(*((np.roll(xy, -1, axis=0) - xy) if closed else np.diff(xy, axis=0)).T)
-    short = bool(body is not None and float(body.clearance(xy).min()) < margin - 0.01)
+    short = bool(body is not None and float(body.clearance(xy).min()) < base - 0.01)
     return RaceLine(xy=xy, v=v, kappa=kap, length=float(seg.sum()), closed=closed, short=short,
-                    unknown_short=short or _unknown_short(grid, footprint, closed, xy, margin))
+                    unknown_short=short or _unknown_short(grid, footprint, closed, xy, base))
 
 
 def _can_fork() -> bool:
