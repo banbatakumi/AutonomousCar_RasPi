@@ -1363,33 +1363,60 @@ class TestSpeedProfileFloor(unittest.TestCase):
         self.assertGreaterEqual(float(v.min()), 0.35 - 1e-9)
 
 
-class TestSteerSaturationCap(unittest.TestCase):
-    def test_slows_only_when_saturated_and_off_the_path(self):
-        from types import SimpleNamespace
+class TestCrossCap(unittest.TestCase):
+    """経路から壁の側へ外れたら減速する（`_cross_cap`）。"""
+
+    def _planner(self):
         p = Slam2dRaceLine()
+        p._joined = True
+        return p
+
+    def test_slows_when_off_the_path_whatever_the_steer(self):
+        """★ 舵の状態は見ない（舵に余りがあるのに曲がりが足りないずれも壁へ向かう）。"""
+        from types import SimpleNamespace
+        p = self._planner()
         top = p.vehicle.max_steer
         prm = {"v_min": 0.35}
         v = vs(speed=2.0)
-        sat_off = SimpleNamespace(steer=top, cross_track=0.3)
-        sat_on = SimpleNamespace(steer=top, cross_track=0.05)
-        free_off = SimpleNamespace(steer=0.5 * top, cross_track=0.3)
-        self.assertAlmostEqual(p._steer_sat_cap(sat_off, v, prm), 1.6, places=9)
-        self.assertEqual(p._steer_sat_cap(sat_on, v, prm), math.inf)
-        self.assertEqual(p._steer_sat_cap(free_off, v, prm), math.inf)
-        self.assertAlmostEqual(p._steer_sat_cap(sat_off, vs(speed=0.1), prm), 0.35, places=9)
+        self.assertAlmostEqual(p._cross_cap(SimpleNamespace(steer=top, cross_track=0.3, index=0), None, v, prm),
+                               1.6, places=9)
+        self.assertAlmostEqual(p._cross_cap(SimpleNamespace(steer=0.2 * top, cross_track=0.3, index=0), None, v,
+                                            prm), 1.6, places=9)
+        self.assertEqual(p._cross_cap(SimpleNamespace(steer=top, cross_track=0.05, index=0), None, v, prm),
+                         math.inf)
+        self.assertAlmostEqual(p._cross_cap(SimpleNamespace(steer=0.0, cross_track=0.3, index=0), None,
+                                            vs(speed=0.1), prm), 0.35, places=9)
+        p._joined = False                                  # 経路に乗るまでは合流の側に任せる
+        self.assertEqual(p._cross_cap(SimpleNamespace(steer=0.0, cross_track=0.3, index=0), None, v, prm),
+                         math.inf)
 
     def test_threshold_follows_the_wall_margin(self):
         """★ しきい値は壁からの余裕 × 0.8。余裕 0.08m なら 6.4cm で掛かる（以前の固定 0.15m は余裕より大きかった）。"""
         from types import SimpleNamespace
-        p = Slam2dRaceLine()
-        top = p.vehicle.max_steer
+        p = self._planner()
         v = vs(speed=2.0)
-        at = lambda c: SimpleNamespace(steer=top, cross_track=c)      # noqa: E731
+        at = lambda c: SimpleNamespace(steer=0.0, cross_track=c, index=0)      # noqa: E731
         prm = {"v_min": 0.35, "line_margin": 0.08}
-        self.assertEqual(p._steer_sat_cap(at(0.060), v, prm), math.inf)
-        self.assertLess(p._steer_sat_cap(at(-0.066), v, prm), 2.0)
-        self.assertEqual(p._steer_sat_cap(at(0.10), v, {**prm, "line_margin": 0.15}), math.inf)
+        self.assertEqual(p._cross_cap(at(0.060), None, v, prm), math.inf)
+        self.assertLess(p._cross_cap(at(-0.066), None, v, prm), 2.0)
+        self.assertEqual(p._cross_cap(at(0.10), None, v, {**prm, "line_margin": 0.15}), math.inf)
 
+    def test_threshold_uses_the_margin_of_the_side_it_drifts_to(self):
+        """左カーブ（反時計回りの円）では右が外側。外側の余裕 0.15m・内側 0.05m なら、外（右）へ 0.10m は掛からず、
+        内（左）へ 0.06m は掛かる。"""
+        from types import SimpleNamespace
+        p = self._planner()
+        from raspi.nav import raceline as rl_mod
+        t = np.linspace(0.0, 2.0 * np.pi, 120, endpoint=False)
+        xy = np.c_[1.5 * np.cos(t), 1.5 * np.sin(t)]
+        path = rl_mod.RaceLine(xy=xy, v=np.full(len(xy), 2.0), kappa=rl_mod.curvature(xy, True),
+                               length=float(2 * np.pi * 1.5), closed=True)
+        prm = {"v_min": 0.35, "line_margin": 0.05, "line_margin_out": 0.15}
+        v = vs(speed=2.0)
+        self.assertEqual(p._cross_cap(SimpleNamespace(steer=0.0, cross_track=-0.10, index=10), path, v, prm),
+                         math.inf)
+        self.assertLess(p._cross_cap(SimpleNamespace(steer=0.0, cross_track=0.06, index=10), path, v, prm), 2.0)
+        self.assertLess(p._cross_cap(SimpleNamespace(steer=0.0, cross_track=-0.13, index=10), path, v, prm), 2.0)
 
 
 class TestFollowingTheLead(unittest.TestCase):

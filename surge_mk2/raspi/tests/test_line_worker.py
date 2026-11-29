@@ -88,7 +88,7 @@ class TestOptimizeRefine(unittest.TestCase):
 
     def test_short_flag_marks_a_line_that_cannot_keep_the_margin(self):
         self.assertFalse(self._line(refine_evals=0).short)
-        self.assertTrue(self._line(refine_evals=0, margin=0.6).short)    # 道幅 1.2m に余裕 0.6m は無理
+        self.assertTrue(self._line(refine_evals=0, margin=0.6, margin_out=0.6).short)    # 道幅 1.2m に余裕 0.6m は無理
 
     def test_more_starts_never_worse(self):
         one = self._line(refine_starts=1)
