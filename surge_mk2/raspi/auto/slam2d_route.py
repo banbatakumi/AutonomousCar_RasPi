@@ -20,7 +20,8 @@
 走った1周には頼らない）。ルールで通れない道は経路の設定の `avoid_rects`（避ける範囲。道路グラフを
 作る前に地図へ壁として塗る、`route_config.paint_avoid`）か `avoid`（避ける点）で除く。
 **自動経路の経由点は経路の設定（グループA〜D）には書き込まない**——経由点は人間が全部決める
-。**自動経路は経由点のグループがあっても作り続け、A〜D と同じく
+。**グループ（A〜D）も同じ周回の中から、経由点の枝を全部通るものの最速を選ぶ**（経由点を順に結ぶだけだと、
+枝に1点置いたグループが島を回る小さな輪になった。`_compute_routes`）。**自動経路は経由点のグループがあっても作り続け、A〜D と同じく
 走行中に選べる**（「自動」ボタン、`request_route("auto")`）。
 
 ## 重い計算は別プロセスのワーカーで
@@ -42,6 +43,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import math
 import pickle
@@ -56,7 +58,8 @@ from ..nav import raceline as rl_mod
 from ..nav.purepursuit import nearest_index
 from ..nav.roadgraph import RoadGraph, build_graph
 from ..nav.route import (RouteError, RoutePath, Waypoint, build_raceline, enumerate_loops,
-                         lap_time, plan_loop, plan_to, tightest_radius, waypoints_from_traj)
+                         lap_time, loop_covers, plan_loop, plan_to, snap, tightest_radius,
+                         waypoints_from_traj)
 from ..nav.route_switch import Mission, RouteSwitcher
 from . import mapstore
 from ._slam2d_nav import occgrid_from_trinary
@@ -161,13 +164,36 @@ def _compute_routes(trinary: np.ndarray, resolution: float, origin: tuple[float,
     out = _BuildOut(graph=graph)
     # `grip`: 走行中に学習した限界（`nav/grip.py`）
     kw = _line_kwargs(p, vehicle, refine, grip, parallel, k_us)
+    picker = None
     if auto_start is not None:
-        _fastest_loop(out, grid, graph, auto_start, avoid, p, kw, vehicle)
+        picker = _LoopPicker(grid, graph, kw, vehicle)
+        _fastest_loop(out, picker, auto_start, avoid, p)
         if AUTO_KEY in out.errors and auto_fallback:
             groups = {**groups, AUTO_KEY: list(auto_fallback)}
             out.auto_note = f"自動経路: 周回の比較に失敗（{out.errors.pop(AUTO_KEY)}）。保存した線に沿って引いた"
     for key, wps in groups.items():
+        note = ""
         try:
+            if picker is not None and picker.start is not None and key != AUTO_KEY:
+                # ★ グループは「スタートから出て戻る周回のうち、経由点の枝を全部通るもの」の最速。
+                #   経由点を順に結ぶだけ（`plan_loop`）だと、分岐の枝に1点置いただけのグループが
+                #   **2本の枝でできた島を回る小さな輪**になり、スタートへ戻らずに回り続けた
+                #   （`surge_20261128_065625`: 1周 5.8m、本周回は 25m。曲がれる角度 150°で島の端の
+                #   折り返しが通った）
+                cands = [r for r in picker.ranked if loop_covers(graph, r[3], wps)]
+                got = picker.pick(cands) if cands else None
+                if isinstance(got, _Pick):
+                    _put(out, key, got.rl, got.cl, got.rp, vehicle)
+                    if got.tight:
+                        out.warnings[key] = "。".join(
+                            filter(None, [out.warnings.get(key, ""),
+                                          "経由点を通る周回のすべてに車の最小旋回半径より急な所がある"]))
+                    continue
+                # 1周で同じ道を2回通る必要がある・周回を数え切れなかった等。スタートを先頭に
+                # 足して順に結ぶ（スタートへ戻らない輪にはしない）
+                why = got if isinstance(got, str) else "スタートから1周で経由点を全部通る周回が無い"
+                note = f"{why}ので、スタートと経由点を順に結んだ"
+                wps = [picker.start] + list(wps)
             rp = plan_loop(graph, wps, turn_max_deg=p["turn_max_deg"], avoid=avoid)
             rl, cl = build_raceline(grid, graph, rp, **kw)
         except (RouteError, ValueError, np.linalg.LinAlgError) as e:
@@ -178,6 +204,8 @@ def _compute_routes(trinary: np.ndarray, resolution: float, origin: tuple[float,
             out.errors[key] = f"内部エラー: {e!r}"
             continue
         _put(out, key, rl, cl, rp, vehicle)
+        if note:
+            out.warnings[key] = "。".join(filter(None, [note, out.warnings.get(key, "")]))
     return out
 
 
@@ -202,89 +230,144 @@ def _put(out: _BuildOut, key: str, rl, cl, rp, vehicle) -> None:
 _START_SNAP_M = 0.6
 _START_SNAP_WIDE_M = 1.5
 
-#: 自動経路で、見積もりの速い順に本来の設定で引き直して曲がれるか確かめる本数
+#: 速い順に本来の設定で引き直して曲がれるか確かめる本数（自動経路・グループそれぞれ）
 _FULL_CHECKS = 4
-#: 自動経路で比べる周回ルートの上限（Pi で1本 数百ms。これ以上はワーカーでも待たせすぎる）
+#: 比べる周回ルートの上限（Pi で1本 数百ms。これ以上はワーカーでも待たせすぎる）
 _MAX_AUTO_LOOPS = 32
 
 
-def _fastest_loop(out: _BuildOut, grid, graph: RoadGraph, start: Waypoint, avoid,
-                  p: dict[str, float], kw: dict, vehicle) -> None:
+@dataclass
+class _Pick:
+    rl: rl_mod.RaceLine
+    cl: cl_mod.Centerline
+    rp: RoutePath
+    t_best: float
+    tight: bool                             #: 確かめた周回すべてに最小旋回半径より急な所がある
+    others: list[float]                     #: 次点以下のラップ（`tight` が同じもの）
+    n_bad: int                              #: 曲がり切れないので除いた周回の数
+
+
+class _LoopPicker:
+    """スタートから出て戻る周回ルートを挙げて並べ、候補の中から最速を選ぶ（自動経路とグループで共有）。
+
+    安い設定の線（順位付け）・本来の設定の線（曲がれるかの確認）・仕上げた線は周回ごとに1回だけ
+    引く。自動経路とグループが同じ周回を選べば同じ計算を使い回す（線は写しを渡す）。
+    """
+
+    def __init__(self, grid, graph: RoadGraph, kw: dict, vehicle) -> None:
+        self.grid, self.graph, self.kw, self.vehicle = grid, graph, kw, vehicle
+        #: 吸着したスタート（向き付き）。周回を挙げられなければ None
+        self.start: Waypoint | None = None
+        #: `(安い線のラップ, 安い線, 中心線, 周回)` を速い順
+        self.ranked: list[tuple] = []
+        self.n_loops = 0
+        self.last_err = ""
+        self._full: dict[int, tuple | None] = {}
+        self._final: dict[int, tuple] = {}
+
+    def enumerate(self, start: Waypoint, avoid, p: dict[str, float]) -> str:
+        """周回を挙げて安い設定で並べる。失敗の理由（成功なら空文字）。"""
+        loops = None
+        for radius in (_START_SNAP_M, _START_SNAP_WIDE_M):
+            try:
+                loops = enumerate_loops(self.graph, start, turn_max_deg=p["turn_max_deg"],
+                                        avoid=avoid, max_loops=_MAX_AUTO_LOOPS, snap_radius=radius)
+                sp = snap(self.graph, start.x, start.y, radius)
+                break
+            except RouteError as e:
+                # 道が近くに無い時だけ広げる（他の失敗は広げても直らない）
+                if radius == _START_SNAP_WIDE_M or "以内に道が無い" not in str(e):
+                    return str(e)
+        if not loops:
+            return "スタートから戻ってくる周回ルートが無い（避ける点・曲がり角の上限を見直す）"
+        self.start = Waypoint(sp.xy[0], sp.xy[1], start.yaw)
+        self.n_loops = len(loops)
+        # 候補どうしは安い設定（最小曲率・車体外形の検査なし）で並べ、速い順に本来の設定で
+        # 引き直して確かめる。**全候補を本来の設定で引くと Pi で数十秒かかる**（候補は最大
+        # 32本、最小時間への寄せと外形の検査で1本あたり10倍前後重い）ので `_FULL_CHECKS` 本まで
+        quick = {**self.kw, "time_iters": 0, "footprint": None}
+        for rp in loops:
+            try:
+                rl, cl = build_raceline(self.grid, self.graph, rp, **quick)
+            except Exception as e:          # noqa: BLE001  1本の失敗で全部を止めない
+                self.last_err = repr(e)
+                continue
+            self.ranked.append((lap_time(rl), rl, cl, rp))
+        if not self.ranked:
+            return f"周回ルートはあるがレーシングラインを引けなかった（{self.last_err}）"
+        self.ranked.sort(key=lambda t: t[0])
+        return ""
+
+    def _checked(self, rp: RoutePath) -> tuple | None:
+        k = id(rp)
+        if k not in self._full:
+            try:
+                rl, cl = build_raceline(self.grid, self.graph, rp,
+                                        **{**self.kw, "refine_evals": 0})
+            except Exception as e:          # noqa: BLE001
+                # 安い線は車体外形を検査していないので走らせない。この候補は除く
+                self.last_err = repr(e)
+                self._full[k] = None
+            else:
+                r_tight, _ = tightest_radius(rl, PATH_STEP)
+                self._full[k] = (r_tight < 1.0 / self.vehicle.kappa_max, lap_time(rl), rl, cl)
+        return self._full[k]
+
+    def pick(self, cands: list[tuple]) -> _Pick | str:
+        """`cands`（`ranked` の部分列、速い順）から最速を選ぶ。選べなければ理由。
+
+        ★ 車の最小旋回半径より急な所がある周回は、曲がれる周回がある限り選ばない。
+        見積もりのラップは最低速度で通る前提なので速く見えるが、実際には曲がり切れずに
+        経路から外れて止まる（地図作成の誤差で近道の S 字が歪んだ toyota2 の地図で、
+        半径34cm＜40cm の近道を「最速」に選んで外れた。sim.bench）。
+        **判定は本来の設定で引いた線で行う**——安い設定（最小曲率のみ）の線は角が急で、
+        曲がれる周回（本来の線で半径61cm）まで 34cm と出て全部が「曲がれない」になった
+        ★ ここでは見積もりラップの仕上げ（`refine_time`）はしない。候補を確かめるたびに仕上げると
+          1本 1〜4 秒（Mac）× `_FULL_CHECKS` 本かかる（自動経路に約10秒）。仕上げは選んだ
+          1本にだけ掛ける。順位は仕上げの前の線で決まるが、仕上げで縮むのはどの周回も数%〜1割で、
+          周回どうしの差（通る道が違う）より小さい
+        """
+        full = []
+        for *_, rp in cands[:_FULL_CHECKS]:
+            c = self._checked(rp)
+            if c is not None:
+                full.append((*c, rp))
+        if not full:
+            return ("速い周回ルートのどれにも本来の設定でレーシングラインを"
+                    f"引けなかった（{self.last_err}）")
+        full.sort(key=lambda t: (t[0], t[1]))
+        tight, t_best, rl, cl, rp = full[0]
+        k = id(rp)
+        if k in self._final:
+            rl, cl, t_best = (copy.deepcopy(x) for x in self._final[k])
+        else:
+            if self.kw.get("refine_evals", 0) > 0:
+                try:
+                    rl, cl = build_raceline(self.grid, self.graph, rp, **self.kw)
+                    t_best = lap_time(rl)
+                except Exception:           # noqa: BLE001  仕上げる前の線で走る
+                    pass
+            self._final[k] = (rl, cl, t_best)
+            rl, cl = copy.deepcopy(rl), copy.deepcopy(cl)
+        others = sorted(t for bad, t, *_ in full[1:] if bad == tight)
+        return _Pick(rl=rl, cl=cl, rp=rp, t_best=t_best, tight=tight, others=others,
+                     n_bad=sum(1 for bad, *_ in full if bad))
+
+
+def _fastest_loop(out: _BuildOut, picker: _LoopPicker, start: Waypoint, avoid,
+                  p: dict[str, float]) -> None:
     """スタートから出て戻る周回ルートを全部挙げ、見積もりのラップタイムが最短のものを
     自動経路にする（モジュール docstring）。"""
-    loops = None
-    for radius in (_START_SNAP_M, _START_SNAP_WIDE_M):
-        try:
-            loops = enumerate_loops(graph, start, turn_max_deg=p["turn_max_deg"], avoid=avoid,
-                                    max_loops=_MAX_AUTO_LOOPS, snap_radius=radius)
-            break
-        except RouteError as e:
-            # 道が近くに無い時だけ広げる（他の失敗は広げても直らない）
-            if radius == _START_SNAP_WIDE_M or "以内に道が無い" not in str(e):
-                out.errors[AUTO_KEY] = str(e)
-                return
-    if not loops:
-        out.errors[AUTO_KEY] = "スタートから戻ってくる周回ルートが無い（避ける点・曲がり角の上限を見直す）"
+    err = picker.enumerate(start, avoid, p)
+    got = picker.pick(picker.ranked) if not err else err
+    if isinstance(got, str):
+        out.errors[AUTO_KEY] = got
         return
-    # 候補どうしは安い設定（最小曲率・車体外形の検査なし）で並べ、速い順に本来の設定で
-    # 引き直して確かめる。**全候補を本来の設定で引くと Pi で数十秒かかる**（候補は最大
-    # 32本、最小時間への寄せと外形の検査で1本あたり10倍前後重い）ので `_FULL_CHECKS` 本まで
-    quick = {**kw, "time_iters": 0, "footprint": None}
-    ranked = []
-    last_err = ""
-    for rp in loops:
-        try:
-            rl, cl = build_raceline(grid, graph, rp, **quick)
-        except Exception as e:              # noqa: BLE001  1本の失敗で全部を止めない
-            last_err = repr(e)
-            continue
-        ranked.append((lap_time(rl), rl, cl, rp))
-    if not ranked:
-        out.errors[AUTO_KEY] = f"周回ルートはあるがレーシングラインを引けなかった（{last_err}）"
-        return
-    ranked.sort(key=lambda t: t[0])
-
-    # ★ 車の最小旋回半径より急な所がある周回は、曲がれる周回がある限り選ばない。
-    # 見積もりのラップは最低速度で通る前提なので速く見えるが、実際には曲がり切れずに
-    # 経路から外れて止まる（地図作成の誤差で近道の S 字が歪んだ toyota2 の地図で、
-    # 半径34cm＜40cm の近道を「最速」に選んで外れた。sim.bench）。
-    # **判定は本来の設定で引いた線で行う**——安い設定（最小曲率のみ）の線は角が急で、
-    # 曲がれる周回（本来の線で半径61cm）まで 34cm と出て全部が「曲がれない」になった
-    # ★ ここでは見積もりラップの仕上げ（`refine_time`）はしない。候補を確かめるたびに仕上げると
-    #   1本 1〜4 秒（Mac）× `_FULL_CHECKS` 本かかる（自動経路に約10秒）。仕上げは選んだ
-    #   1本にだけ掛ける。順位は仕上げの前の線で決まるが、仕上げで縮むのはどの周回も数%〜1割で、
-    #   周回どうしの差（通る道が違う）より小さい
-    r_car = 1.0 / vehicle.kappa_max
-    check = {**kw, "refine_evals": 0}
-    full = []
-    for *_, rp in ranked[:_FULL_CHECKS]:
-        try:
-            rl, cl = build_raceline(grid, graph, rp, **check)
-        except Exception as e:              # noqa: BLE001
-            # 安い線は車体外形を検査していないので走らせない。この候補は除く
-            last_err = repr(e)
-            continue
-        r_tight, _ = tightest_radius(rl, PATH_STEP)
-        full.append((r_tight < r_car, lap_time(rl), rl, cl, rp))
-    if not full:
-        out.errors[AUTO_KEY] = ("速い周回ルートのどれにも本来の設定でレーシングラインを"
-                                f"引けなかった（{last_err}）")
-        return
-    full.sort(key=lambda t: (t[0], t[1]))
-    tight, t_best, rl, cl, rp = full[0]
-    if kw.get("refine_evals", 0) > 0:
-        try:
-            rl, cl = build_raceline(grid, graph, rp, **kw)
-            t_best = lap_time(rl)
-        except Exception:                   # noqa: BLE001  仕上げる前の線で走る
-            pass
-    _put(out, AUTO_KEY, rl, cl, rp, vehicle)
-    others = sorted(t for bad, t, *_ in full[1:] if bad == tight)
-    n_bad = sum(1 for bad, *_ in full if bad)
-    out.auto_note = (f"自動経路: 周回ルート{len(ranked)}通りを比べて最速（見積もり{t_best:.1f}s"
-                     + (f"、次点{others[0]:.1f}s" if others else "")
-                     + ("。★確かめた周回すべてに車の最小旋回半径より急な所がある" if tight
-                        else f"。曲がり切れない周回{n_bad}通りは除いた" if n_bad else "")
+    _put(out, AUTO_KEY, got.rl, got.cl, got.rp, picker.vehicle)
+    out.auto_note = (f"自動経路: 周回ルート{len(picker.ranked)}通りを比べて最速（見積もり{got.t_best:.1f}s"
+                     + (f"、次点{got.others[0]:.1f}s" if got.others else "")
+                     + ("。★確かめた周回すべてに車の最小旋回半径より急な所がある" if got.tight
+                        else f"。曲がり切れない周回{got.n_bad}通りは除いた" if got.n_bad else "")
                      + "）")
 
 

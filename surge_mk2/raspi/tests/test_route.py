@@ -1324,6 +1324,83 @@ class TestJoinAndRejoin(unittest.TestCase):
         self.assertFalse(self.pl._joined)
 
 
+def split_lane() -> np.ndarray:
+    """9×7m の周回路で、上の直線をひし形の小島で2本の枝に分けたもの（分岐のあるコース）。"""
+    t = _canvas(9.0, 7.0)
+    _rect(t, 0.5, 0.5, 8.5, 6.5, 1)
+    _box_wall(t, 0.5, 0.5, 8.5, 6.5)
+    _rect(t, 1.5, 1.5, 7.5, 3.6, 2)
+    yy, xx = np.mgrid[0:t.shape[0], 0:t.shape[1]]
+    x, y = (xx + 0.5) * RES, (yy + 0.5) * RES
+    t[np.abs(x - 4.5) / 1.2 + np.abs(y - 5.05) / 0.45 <= 1.0] = 2
+    return t
+
+
+class TestGroupIsFullLap(unittest.TestCase):
+    """グループの経路は「スタートから出て戻る周回のうち、経由点の枝を通るもの」の最速。
+
+    ★ 経由点を順に結ぶだけ（`plan_loop`）だと、枝に1点置いただけのグループが2本の枝でできた
+    島を回る小さな輪になり、スタートへ戻らずに回り続けた（実機 `surge_20261128_065625`）。
+    """
+
+    LOWER, UPPER = Waypoint(4.5, 4.05), Waypoint(4.5, 6.05)
+    START = Waypoint(3.0, 1.0, 0.0)
+
+    def setUp(self):
+        from raspi.auto import slam2d_route as R
+        self.R = R
+        self.t = split_lane()
+        xs = np.linspace(1.5, 7.0, 30)
+        self.traj = np.column_stack([xs, np.full_like(xs, 1.0)])   # 下の直線を +x 向き
+        s = R.Slam2dRoute()
+        self.p = {q.key: q.default for q in s.params}
+        self.vehicle = s.vehicle
+
+    def _build(self, groups, auto_start=START):
+        return self.R._compute_routes(self.t, RES, (0.0, 0.0), (3.5, 1.0), self.traj, groups,
+                                      self.p, self.vehicle, None, auto_start=auto_start,
+                                      refine=False)
+
+    @staticmethod
+    def _dist(rl, w) -> float:
+        return float(np.hypot(*(rl.xy - [w.x, w.y]).T).min())
+
+    def test_plan_loop_alone_circles_the_island(self):
+        # 前提の確認（この地図で問題が起きること）: 経由点1点を順に結ぶと上の分岐だけの輪になる
+        g = graph_of(self.t, self.traj)
+        rp = plan_loop(g, [self.LOWER], turn_max_deg=self.p["turn_max_deg"])
+        self.assertGreater(rp.xy[:, 1].min(), 3.6)
+
+    def test_branch_waypoint_picks_the_lap_through_that_branch(self):
+        out = self._build({"A": [self.LOWER], "B": [self.UPPER]})
+        self.assertEqual(set(out.routes), {"auto", "A", "B"}, out.errors)
+        for key in ("A", "B"):
+            rl = out.routes[key]
+            self.assertLess(self._dist(rl, self.START), 0.3, key)       # スタートを通る
+            self.assertLess(rl.xy[:, 1].min(), 1.5, key)                # 下の直線まで回る
+        # それぞれ指定した枝だけを通る
+        self.assertLess(self._dist(out.routes["A"], self.LOWER), 0.45)
+        self.assertGreater(self._dist(out.routes["A"], self.UPPER), 1.0)
+        self.assertLess(self._dist(out.routes["B"], self.UPPER), 0.45)
+        self.assertGreater(self._dist(out.routes["B"], self.LOWER), 1.0)
+        # 同じ周回を選んでも線は別の物（切替の「同じ経路」の判定は `is` で見る）
+        self.assertIsNot(out.routes["A"], out.routes["auto"])
+
+    def test_no_lap_covers_falls_back_through_the_start(self):
+        # 周回の向きと逆に枝を通れという経由点: 1周で通る周回は無い。スタートを先頭に足して
+        # 順に結ぶ（スタートへ戻らない輪にはしない）。理由は GUI に出す
+        out = self._build({"C": [Waypoint(4.5, 4.05, 0.0)]})
+        self.assertIn("C", out.routes, out.errors)
+        self.assertLess(self._dist(out.routes["C"], self.START), 0.3)
+        self.assertIn("スタートと経由点を順に結んだ", out.warnings["C"])
+
+    def test_without_start_keeps_plan_loop(self):
+        # スタートの分からない地図（軌跡も保存した線も無い）は従来どおり経由点を順に結ぶ
+        out = self._build({"A": [self.LOWER]}, auto_start=None)
+        self.assertIn("A", out.routes, out.errors)
+        self.assertGreater(out.routes["A"].xy[:, 1].min(), 3.6)
+
+
 class TestAutoStartAtCorner(unittest.TestCase):
     """通路の角にあるスタートは、細線化の中心線から通常の吸着半径（0.6m）を超えて離れる。
     自動経路はその場合だけ半径を広げて作る（magp_a2 で「0.6m以内に道が無い」になった）。"""

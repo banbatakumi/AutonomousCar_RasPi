@@ -309,7 +309,7 @@ NetworkManager は知らない SSID に自動接続しないので、**持込ル
 | `surge-stereo` | `raspi.nodes.stereo_node` | 前方ステレオの照合 → 低い障害物の `scan/stereo`・視差の帯 `stereo/disp`・深度映像（ステレオ校正済みのときだけ） | 深度映像が出ない・`stereo_e2e` が使えない |
 | `surge-stereo-e2e` | `raspi.nodes.stereo_e2e_node` | 左右の画像＋視差の帯＋車両状態から前方の経路点 → `stereo_e2e/plan` | `stereo_e2e` が使えない |
 | `surge-mdns` | `raspi.tools.mdns_unicast` | Wi-Fi 端末向けの mDNS 応答 | 名前が引けない端末がある |
-| `surge-arrow-signal` | `raspi.nodes.arrow_signal_node` | 前方カメラの矢印信号 → `route/select`。**unit だけ置き既定は無効** | 信号による経路選択が使えない |
+| `surge-arrow-signal` | `raspi.nodes.arrow_signal_node` | 前方カメラの矢印信号 → `route/select`。常時起動し、GUI の有効トグル（OFF ならカメラも読まない）で使い分ける | 信号による経路選択が使えない |
 | `surge-logger` | `raspi.nodes.logger_node` | MCAP 記録。**既定では無効**（`--with-logger`、§11） | — |
 | `surge-logclean.timer` | — | 古いログを定期的に消す | ディスクが埋まる |
 
@@ -553,8 +553,10 @@ $$\dot{x} = v\cos\theta,\quad \dot{y} = v\sin\theta,\quad \dot{\theta} = \frac{v
 
 - **グラフ＋経由点を採り、地図全体の Hybrid A\* は採らない。** 全体探索は Pi で遅く、地図の微小な差で分岐の選択が揺れる。
   グラフは速く、何が選ばれるか人間に読める。Hybrid A\* は駐車と DETOUR だけ
-- **分岐は「行きたい枝に経由点を置く」**で選ぶ。経由点が無い間は、周回を全部挙げて見積もりラップが最短のものを走る
-  （`route.enumerate_loops`）。ルール上通れない道は `avoid_rects` で道路グラフを作る前に壁として塗る
+- **分岐は「行きたい枝に経由点を置く」**で選ぶ。スタートから出て戻る周回を全部挙げ（`route.enumerate_loops`）、経由点が無い間は
+  見積もりラップが最短のもの、グループ（A〜D）は**経由点の枝を全部通る周回の中で最短のもの**を走る（`route.loop_covers`）。
+  経由点を順に結ぶだけだと、枝に1点置いたグループが2本の枝でできた島を回り続けた（`surge_20261128_065625`）。
+  1周で通れない置き方の時だけ、スタートを先頭に足して順に結ぶ（GUI に理由を出す）。ルール上通れない道は `avoid_rects` で道路グラフを作る前に壁として塗る
 - **大会用と汎用で実装を分けない。** 周回数・停止点・信号の対応は `saved_maps/<name>.routes.json`（`raspi/auto/route_config.py`）というデータ
 - **経路への合流は計画する**（`_join_back`・`avoid.join_in`）。今の位置・向きから経路へ滑らかにつなぐ一時経路を引き、周回と
   同じ速度計画で乗る（速度だけ抑えて追従で乗ると、ずれたまま大回りして壁に当たった）。外れすぎ・スタックは Hybrid A* で戻る

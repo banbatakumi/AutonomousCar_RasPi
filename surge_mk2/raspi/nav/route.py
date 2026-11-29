@@ -5,9 +5,14 @@
 
 ## 経由点で経路を選ぶ（nav2 route server・Duckietown と同じ考え方）
 
-経由点 `W0, W1, …, Wn-1` を順に最短路でつなぎ、`Wn-1 → W0` で閉じる。
+経由点 `W0, W1, …, Wn-1` を順に最短路でつなぎ、`Wn-1 → W0` で閉じる（`plan_loop`）。
 分岐のどちらへ行くかは「行きたい枝の上に経由点を1つ置く」ことで決まる。
 エッジのコストをいじって誘導するより、**何が選ばれるかが人間に読める**。
+
+★ ただし `plan_loop` の閉路はスタートを通るとは限らない。分岐の枝に1点だけ置くと、2本の枝で
+できた島を回る小さな輪が最短になる。`slam2d_route` はスタートが分かる地図では、スタートから出て
+戻る周回（`enumerate_loops`）のうち経由点を全部通るもの（`loop_covers`）を選び、`plan_loop` は
+そこで見つからないときの予備にだけ使う。
 
 ## ★ 状態は「どのエッジをどちら向きに走っているか」
 
@@ -46,7 +51,7 @@ from .se2 import wrap_angle
 
 __all__ = ["Waypoint", "RoutePath", "RouteError", "plan_loop", "plan_to", "build_raceline",
            "waypoints_from_traj", "snap", "tightest_radius",
-           "enumerate_loops", "avoid_edges", "lap_time"]
+           "enumerate_loops", "loop_covers", "avoid_edges", "lap_time"]
 
 
 class RouteError(ValueError):
@@ -493,6 +498,22 @@ def enumerate_loops(graph: RoadGraph, start: Waypoint, *, turn_max_deg: float = 
             xy = xy[:-1]
         out.append(RoutePath(xy=xy, closed=True, steps=steps, length=length))
     return out
+
+
+def loop_covers(graph: RoadGraph, loop: RoutePath, waypoints: list[Waypoint], *,
+                snap_radius: float = 0.6) -> bool:
+    """周回 `loop` が経由点を全部（`yaw` があればその向きで）通るか。順番は問わない。
+
+    `enumerate_loops` の周回から「指定した枝を通るもの」を選ぶのに使う（`slam2d_route` の
+    グループ）。その周回は同じ道を1周で1回しか通らないので、経由点の順番は道の並びで決まる。
+    経由点が道から遠ければ `RouteError`（`plan_loop` と同じ）。
+    """
+    used = set(loop.steps)
+    for w in waypoints:
+        sp = snap(graph, w.x, w.y, snap_radius)
+        if not any((sp.edge, d) in used for d in _dirs(graph, sp, w.yaw)):
+            return False
+    return True
 
 
 def lap_time(rl: rl_mod.RaceLine) -> float:

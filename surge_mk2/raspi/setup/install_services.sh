@@ -71,7 +71,7 @@ PY="$ROOT/.venv/bin/python -u"
 # **surge-logger は既定でこの一覧に入れない**（SD 書き込みの無駄を避けるため。上記）。
 # **surge-cam-track / surge-line-perception は入れる**
 # （いずれも待機中は認識・推論を回さない設計のため。上記）
-UNITS=(surge-io surge-camera surge-telemetry surge-planning surge-cam-track surge-cam-e2e surge-e2e-fusion surge-line-perception surge-stereo surge-stereo-e2e surge-mdns)
+UNITS=(surge-io surge-camera surge-telemetry surge-planning surge-cam-track surge-cam-e2e surge-e2e-fusion surge-line-perception surge-stereo surge-stereo-e2e surge-arrow-signal surge-mdns)
 WITH_LOGGER=0
 
 # `--max-speed` / `--max-steer` は **STM32 から `LIMITS`（車両の物理的な上限）を受け取るまでの
@@ -86,7 +86,7 @@ case "${1:-}" in
   --safe)   ARM=""; MODE="arm 封印（DISARM 固定）" ;;
   --with-logger) WITH_LOGGER=1; UNITS+=(surge-logger) ;;
   --remove)
-    systemctl disable --now "${UNITS[@]}" surge-logger surge-arrow-signal surge-cam-perception surge-logclean.timer 2>/dev/null || true
+    systemctl disable --now "${UNITS[@]}" surge-logger surge-cam-perception surge-logclean.timer 2>/dev/null || true
     rm -f /etc/systemd/system/surge-*.service /etc/systemd/system/surge-logclean.timer
     rm -rf /etc/systemd/system/surge-telemetry.service.d /etc/systemd/system/surge-io.service.d
     rm -f /etc/udev/rules.d/99-surge-fan.rules
@@ -310,15 +310,13 @@ write_unit surge-stereo-e2e "ステレオE2E(画像+視差)推論(stereo_e2e用)
 write_unit surge-line-perception "前方カメラの白線認識(line_trace用)" \
            "raspi.nodes.line_perception_node" "surge-camera.service"
 
-# arrow_signal（矢印信号⑥、`raspi/nodes/arrow_signal_node.py`）は unit だけ置く。
-# **`UNITS` には入れず既定では enable しない**——他ノードと違い ARM 中は常時
-# 動く設計（特定の自動運転モードに紐づかない横断的な入力のため、モジュール
-# docstring参照）で、かつ HSV しきい値が実機・実会場での調整前は室内の他の
-# 色物を誤検出しうる。`raspi/tools/arrow_signal_preview.py` でチューニングし、
-# 大会前に `sudo systemctl enable --now surge-arrow-signal` で有効化する運用
+# arrow_signal（矢印信号⑥、`raspi/nodes/arrow_signal_node.py`）も**常時 enable**（`UNITS` に入っている）。
+# 誤検出の心配は GUI の設定パネル「矢印信号」の有効トグル（`config/signal.json` に残る）で抑える——
+# OFF の間はカメラすら読まず `route/select` も流さない。以前は unit だけ置いて既定で無効にしていたが、
+# 電源を入れて走らせると起動せず認識しない事故になった（2026-11-28）。
+# 試験用の `raspi/tools/route_select.py` は同じ `signal` として publish するので、使うときは止める
 write_unit surge-arrow-signal "前方カメラの矢印信号(⑥)認識" \
            "raspi.nodes.arrow_signal_node" "surge-camera.service"
-systemctl disable --now surge-arrow-signal 2>/dev/null || true
 
 # avahi の補助（`raspi/tools/mdns_unicast.py`）。**これが無いと Wi-Fi だけで繋いだ端末
 # （iPad・iPhone）から `surge-mk2.local` が引けず、GUI が開けない**ことがある:
