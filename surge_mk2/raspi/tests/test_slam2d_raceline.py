@@ -1378,6 +1378,18 @@ class TestSteerSaturationCap(unittest.TestCase):
         self.assertEqual(p._steer_sat_cap(free_off, v, prm), math.inf)
         self.assertAlmostEqual(p._steer_sat_cap(sat_off, vs(speed=0.1), prm), 0.35, places=9)
 
+    def test_threshold_follows_the_wall_margin(self):
+        """★ しきい値は壁からの余裕 × 0.8。余裕 0.08m なら 6.4cm で掛かる（以前の固定 0.15m は余裕より大きかった）。"""
+        from types import SimpleNamespace
+        p = Slam2dRaceLine()
+        top = p.vehicle.max_steer
+        v = vs(speed=2.0)
+        at = lambda c: SimpleNamespace(steer=top, cross_track=c)      # noqa: E731
+        prm = {"v_min": 0.35, "line_margin": 0.08}
+        self.assertEqual(p._steer_sat_cap(at(0.060), v, prm), math.inf)
+        self.assertLess(p._steer_sat_cap(at(-0.066), v, prm), 2.0)
+        self.assertEqual(p._steer_sat_cap(at(0.10), v, {**prm, "line_margin": 0.15}), math.inf)
+
 
 
 class TestFollowingTheLead(unittest.TestCase):

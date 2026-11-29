@@ -144,9 +144,11 @@ _ADOPT_DIST = 0.04
 _ADOPT_YAW = math.radians(6.0)
 #: ローンチコントロールを要求する舵角の上限 [rad]（約7°。これより切っている発進は速度PIに任せる）
 _LAUNCH_STEER_MAX = 0.12
-#: 舵が上限に張り付き（`_SAT_STEER_FRAC`）、なお経路から `_SAT_CROSS_M` [m] 以上外れているとき、
-#: 目標速度を今の速度の `_SAT_SLOW` 倍（`v_min` が下限）に抑える。舵で直せないずれは速度を
-#: 落とすしかない。設計どおりの急カーブ（横偏差が小さい）では掛からない
+#: 舵が上限に張り付き（`_SAT_STEER_FRAC`）、なお経路から「壁からの余裕 `line_margin` × `_SAT_CROSS_FRAC`」以上
+#: 外れているとき、目標速度を今の速度の `_SAT_SLOW` 倍（`v_min` が下限）に抑える。舵で直せないずれは速度を
+#: 落とすしかない。設計どおりの急カーブ（横偏差が小さい）では掛からない。
+#: ★ しきい値は壁からの余裕に合わせる。ラインは頂点や出口で壁から `line_margin` の所を通るので、それ以上ずれたら
+#:   壁に届く。以前の固定 0.15m は余裕 0.08m より大きく、出口では壁に当たってからでないと掛からなかった
 _SAT_STEER_FRAC = 0.97
 #: 舵がこの割合以上なら横の学習を止める（「舵が上限」。周回のタイムには数える）。舵を大きく切った低速のヘアピンは、
 #: 速度ではなく舵で曲がれるかが決まっていて（実機 `surge_20261029_071044` の 2 つ目のヘアピンは毎周 上限の 99%）、
@@ -161,7 +163,9 @@ GRIP_STEER_GATE = 0.80
 _GRIP_SAT_HOLD_S = 1.5
 _GRIP_SAT_CLEAR_M = 0.06
 _GRIP_SAT_GROW_M = 0.04
-_SAT_CROSS_M = 0.15
+_SAT_CROSS_FRAC = 0.8
+#: `line_margin` の既定値（GUI の項目と同じ。パラメータが無いとき `_steer_sat_cap` が使う）
+_LINE_MARGIN_DEFAULT = 0.08
 
 
 def steer_sat_hold(sat_ns: int, sat_cross: float, sat: bool, cross: float, t_ns: int) -> tuple[int, float]:
@@ -863,7 +867,7 @@ class Slam2dRaceLine(Planner):
                        "★地図を確定した後と、保存済みの地図には効かない（作り直す）"),
 
         ParamSpec(group=GROUP_LINE, key="line_margin", label="壁からの余裕", min=0.0, max=0.4,
-                  default=0.08, step=0.01, unit="m",
+                  default=_LINE_MARGIN_DEFAULT, step=0.01, unit="m",
                   note="車体半幅に足す安全代。地図の誤差・局在化の誤差・追従の誤差をここで飲む。"
                        "車体外形と地図の壁の距離もこれ以上に保つ。★3m/sでは追従が±10cm振れ、"
                        "0.05では広いオーバル（normal）で衝突した。0.08で0回"),
@@ -1757,8 +1761,9 @@ class Slam2dRaceLine(Planner):
 
     def _steer_sat_cap(self, pp, vs: VehicleState, p: dict[str, float]) -> float:
         """舵が上限に張り付いたまま経路から外れているときの速度の上限 [m/s]（掛からなければ inf）。"""
+        thr = _SAT_CROSS_FRAC * float(p.get("line_margin", _LINE_MARGIN_DEFAULT))
         if (abs(pp.steer) >= _SAT_STEER_FRAC * self.vehicle.max_steer
-                and abs(pp.cross_track) >= _SAT_CROSS_M):
+                and abs(pp.cross_track) >= thr):
             return max(p["v_min"], _SAT_SLOW * abs(vs.speed))
         return math.inf
 
