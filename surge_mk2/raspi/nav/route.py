@@ -547,7 +547,7 @@ def tightest_radius(rl: rl_mod.RaceLine, step: float = 0.10) -> tuple[float, int
 # ── 経路 → レーシングライン ──
 
 def build_raceline(base_grid, graph: RoadGraph, route: RoutePath, *, half_width: float,
-                   margin: float, lam: float, passes: int, v_max: float, v_min: float,
+                   margin: float, lam: float, passes: int, margin_extra: float = 0.0, v_max: float, v_min: float,
                    a_lat: float, a_accel: float, a_brake: float,
                    front_overhang: float = 0.0, rear_overhang: float = 0.0,
                    step: float = 0.10, max_width: float = 3.0,
@@ -568,7 +568,8 @@ def build_raceline(base_grid, graph: RoadGraph, route: RoutePath, *, half_width:
         cl = cl_mod.build_open(corridor, route.xy, step=step, max_width=max_width)
     if len(cl) < 5:
         raise RouteError(f"経路が短すぎる（{len(cl)}点）")
-    rl = rl_mod.optimize(corridor, cl, half_width=half_width, margin=margin, lam=lam,
+    rl = rl_mod.optimize(corridor, cl, half_width=half_width, margin=margin,
+                         margin_extra=margin_extra, lam=lam,
                          passes=passes, v_max=v_max, v_min=v_min, a_lat=a_lat,
                          a_accel=a_accel, a_brake=a_brake, max_width=max_width,
                          front_overhang=front_overhang, rear_overhang=rear_overhang,

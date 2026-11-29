@@ -787,7 +787,7 @@ class TestParamsAndModes(unittest.TestCase):
         for learn in (0.0, 1.0):
             vis = [q for q in params
                    if all(learn in v for k, v in q["show_if"].items() if k == "grip_learn")]
-            self.assertLessEqual(len(vis), 22, learn)
+            self.assertLessEqual(len(vis), 23, learn)
         manual = {q["key"] for q in params if q["show_if"] == {"grip_learn": [0.0]}}
         self.assertEqual(manual, {"lat_max", "accel_max", "brake_max"})
         # 隠した項目は、保存済みの設定・GUI から来た値を読まない（bench だけ上書きできる）

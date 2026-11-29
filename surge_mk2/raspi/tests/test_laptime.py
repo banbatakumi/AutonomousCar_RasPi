@@ -68,6 +68,29 @@ def divider_course(lane: float = 1.2) -> tuple[np.ndarray, np.ndarray]:
     return t, traj
 
 
+def narrow_and_wide_course(wide: float = 1.2, narrow: float = 0.40,
+                           straight: float = 3.0) -> tuple[np.ndarray, np.ndarray, float]:
+    """中央の箱の上が広い車線（幅 `wide`）、下が狭い車線（幅 `narrow`、壁の厚さ込み）の周回路と、
+    車線の中央を回る軌跡と、狭い車線の上端の y。"""
+    x0 = y0 = 0.5
+    bx1, by1 = x0 + straight + 2 * wide, y0 + narrow + 1.0 + wide
+    t = np.zeros((int((by1 + 1) / RES), int((bx1 + 1) / RES)), dtype=np.uint8)
+
+    def rect(a, b, c, d, v):
+        t[int(b / RES):int(d / RES), int(a / RES):int(c / RES)] = v
+
+    rect(x0, y0, bx1, by1, 1)
+    for q in ((x0, y0, bx1, y0 + 0.05), (x0, by1 - 0.05, bx1, by1),
+              (x0, y0, x0 + 0.05, by1), (bx1 - 0.05, y0, bx1, by1)):
+        rect(*q, 2)
+    rect(x0 + wide, y0 + narrow, bx1 - wide, y0 + narrow + 1.0, 2)
+    yb, yt = y0 + narrow / 2, y0 + narrow + 1.0 + wide / 2
+    xl, xr = x0 + wide / 2, bx1 - wide / 2
+    pts = ([(x, yb) for x in np.arange(xl, xr, 0.1)] + [(xr, y) for y in np.arange(yb, yt, 0.1)]
+           + [(x, yt) for x in np.arange(xr, xl, -0.1)] + [(xl, y) for y in np.arange(yt, yb, -0.1)])
+    return t, np.array(pts), y0 + narrow
+
+
 class TestSpeedProfile(unittest.TestCase):
     def test_speed_kappa_ignores_a_single_kink(self):
         """★ 0.1m 刻みの1点の折れで、3点の曲率は跳ねるが速度の曲率は跳ねない。"""
@@ -125,6 +148,43 @@ class TestPathGeneration(unittest.TestCase):
         _, checked = self._optimize(footprint=FOOTPRINT)
         self.assertLess(plain, 0.04)
         self.assertGreaterEqual(checked, 0.05 - 0.01)
+
+    def test_extra_margin_only_where_the_road_has_room(self):
+        """★ `margin_extra` は道幅に余りがある所だけ壁から離す。一律に余裕を上げると通れない狭い車線は
+        今までと同じ余裕で通り、広い車線では足したぶん壁から離れる（仕上げ `refine_time` の後も）。"""
+        t, traj, y_narrow = narrow_and_wide_course()
+        grid = occgrid_from_trinary(t, resolution=RES, origin=(0.0, 0.0), seq=0)
+        cl = cl_mod.build(grid, traj, step=0.1, max_width=3.0)
+        body = rl_mod._BodyCheck(grid, FOOTPRINT, True)
+
+        def line(margin, extra):
+            rl = rl_mod.optimize(grid, cl, half_width=0.09, margin=margin, margin_extra=extra, lam=0.1,
+                                 passes=2, front_overhang=0.30, rear_overhang=0.07, footprint=FOOTPRINT,
+                                 time_iters=2, kappa_max=2.0, refine_evals=3000, refine_starts=2, **SPEED)
+            clr = body.clearance(rl.xy)
+            narrow = rl.xy[:, 1] < y_narrow
+            return rl, float(clr[narrow].min()), float(clr[~narrow].min())
+
+        base, base_narrow, base_wide = line(0.05, 0.0)
+        self.assertFalse(base.short)
+        uniform, _, _ = line(0.09, 0.0)
+        self.assertTrue(uniform.short)                 # 一律に +4cm だと狭い車線で余裕が取れない
+        rl, narrow, wide = line(0.05, 0.04)
+        self.assertFalse(rl.short)
+        self.assertGreaterEqual(narrow, 0.05 - 0.011)
+        self.assertGreaterEqual(wide, base_wide + 0.03)
+        self.assertGreaterEqual(wide, 0.05 + 0.04 - 0.011)
+
+    def test_extra_margin_is_capped_by_the_room_and_tapers(self):
+        """足す量 = min(上限, 余り × `EXTRA_SHARE`) を前後 `EXTRA_TAPER_M` の最小にならしたもの。"""
+        slack = np.full(40, 0.5)
+        slack[20] = 0.02                                # 狭い所 1 点
+        e = rl_mod.extra_margin(slack, 0.04, step=0.1, closed=True)
+        self.assertAlmostEqual(float(e[0]), 0.04)
+        self.assertAlmostEqual(float(e[20]), 0.01)      # 余り 0.02 の半分
+        self.assertAlmostEqual(float(e[15]), 0.01)      # 0.5m 手前から減っている
+        self.assertAlmostEqual(float(e[14]), 0.04)
+        self.assertTrue(np.all(rl_mod.extra_margin(slack, 0.0) == 0.0))
 
     def test_open_path_keeps_its_end_points(self):
         """★ 開いた経路の始点（車の位置）と終点（止まる場所）は、壁際でも動かさない。
