@@ -420,7 +420,7 @@ FIXED_ACCEL_USE = 0.95
 FIXED_BRAKE_USE = 0.9
 #: ラインの形を決める設定（変わったら引き直す）。ラインは見積もりのラップ時間を最小にするので、
 #: 速度の設定も形に効く
-LINE_KEYS = ("line_margin", "line_margin_extra", "kappa_track") + SPEED_KEYS
+LINE_KEYS = ("line_margin", "kappa_track") + SPEED_KEYS
 #: 走行中に解除されたとき、経路に沿って止める減速度 = 走りの減速の上限 × これ（`release_stop_decel`）。
 #: 学習した減速は周回中にコーナーの手前で使っている値なので、少し残して確実に経路に付いて行かせる
 RELEASE_DECEL_USE = 0.7
@@ -629,8 +629,7 @@ def line_kwargs(p: dict[str, float], vehicle, refine: bool = True, grip: dict | 
         止まっている間だけ（`Slam2dRaceLine._may_parallel`）。走行中は plan() の周期にコアを残す
     :param k_us: アンダーステア勾配 K（学習値。曲率の上限 `kappa_limit` に入れる）
     """
-    return dict(half_width=vehicle.half_width, margin=p["line_margin"],
-                margin_extra=float(p.get("line_margin_extra", 0.0)), lam=LINE_LAM,
+    return dict(half_width=vehicle.half_width, margin=p["line_margin"], lam=LINE_LAM,
                 passes=LINE_PASSES, max_width=MAX_TRACK_WIDTH,
                 # コーナーで車体の角が経路の外へ張り出すぶんを余裕に足す
                 # （`nav/raceline.body_allowance`）
@@ -871,12 +870,6 @@ class Slam2dRaceLine(Planner):
                   note="車体半幅に足す安全代。地図の誤差・局在化の誤差・追従の誤差をここで飲む。"
                        "車体外形と地図の壁の距離もこれ以上に保つ。★3m/sでは追従が±10cm振れ、"
                        "0.05では広いオーバル（normal）で衝突した。0.08で0回"),
-
-        ParamSpec(group=GROUP_LINE, key="line_margin_extra", label="広い所で足す壁からの余裕", min=0.0, max=0.2,
-                  default=0.0, step=0.01, unit="m",
-                  note="道幅に余りがある所だけ「壁からの余裕」に足す（`nav/raceline.extra_margin`）。"
-                       "足す量は線が動ける幅の 1/4 で頭打ちにするので、狭い近道では 0 になり今までと同じ線になる。"
-                       "広いコーナーの出口で外の壁に寄りすぎるときに上げる"),
 
         ParamSpec(group=GROUP_LINE, key="kappa_track", hidden=True, label="追従の余裕（曲率）", min=0.0, max=1.0,
                   default=KAPPA_TRACK, step=0.05, unit="1/m",

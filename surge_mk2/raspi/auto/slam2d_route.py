@@ -108,7 +108,7 @@ class _BuildOut:
 
 #: 経路の作り直しが要る設定（走行中に変わったら作り直す、`plan()`）。`graph_margin` は
 #: 道路グラフから作り直す（`Slam2dRoute._submit`）
-_LINE_KEYS = SPEED_KEYS + ("line_margin", "line_margin_extra", "turn_max_deg", "graph_margin")
+_LINE_KEYS = SPEED_KEYS + ("line_margin", "turn_max_deg", "graph_margin")
 
 #: 経路の切替で「新しい経路の上に居る」とみなす横ずれ [m]（`RouteSwitcher.step` の `tol`）。
 #: 「どれだけ待つか」ではなく「別々に最適化した経路どうしの重なりの誤差（数cm）を飲む幅」で、
