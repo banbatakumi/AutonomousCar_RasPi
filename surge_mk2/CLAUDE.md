@@ -41,6 +41,7 @@
 | 大会出場に向けて何をすべきか | [`docs/competition_plan.md`](docs/competition_plan.md) |
 | 他車の追い抜き（追跡・予測・計画）と、toyota2 で何倍の相手まで抜けるか | [`docs/overtake.md`](docs/overtake.md) |
 | 未対処のバグ・STM32⇔Pi の認識差・改善候補（2026-11-17 の横断レビュー） | [`docs/review_2026_11_17.md`](docs/review_2026_11_17.md)（時点の記録。対策を入れたら項目を消す） |
+| slam2d 系の複雑化（二重の仕組み・使われない設定・場当たりの状態）と、障害物を静的に扱う案の A/B（2026-12-01） | [`docs/review_2026_12_01_slam2d.md`](docs/review_2026_12_01_slam2d.md)（時点の記録。対策を入れたら項目を消す） |
 | 公開用の技術解説サイト（GitHub Pages） | 別リポジトリ [`surge-mk2`](https://github.com/banbatakumi/surge-mk2)（`~/GitHub/surge-mk2`、Zensical。公開先 https://banbatakumi.github.io/surge-mk2/）。**数値の正は持たない**ので、コードを変えたら「このサイトについて」の見直し表に従って該当ページを見直す |
 | 過去の経緯（旧 PROGRESS・監査報告・コードレビュー） | `docs/archive/`（**陳腐化。ユーザーが求めない限り読まない・根拠にしない**） |
 
