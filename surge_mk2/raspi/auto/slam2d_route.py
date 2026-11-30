@@ -66,7 +66,7 @@ from ._slam2d_nav import occgrid_from_trinary
 from .base import ParamSpec
 from .park_to_point import ParkToPoint
 from .route_config import AUTO_KEY, ROUTE_KEYS, RouteConfig, Stop, paint_avoid
-from .slam2d_raceline import (DETOUR, DONE, GROUP_LINE, LOCATED, PATH_STEP, SPEED_KEYS,
+from .slam2d_raceline import (DETOUR, DONE, GROUP_LINE, LINE_KEYS, LOCATED, PATH_STEP,
                               UNKNOWN_SHORT_NOTE,
                               Slam2dRaceLine,
                               forward_traj, limits, line_kwargs, kill_worker, submit_job)
@@ -111,7 +111,7 @@ class _BuildOut:
 
 #: 経路の作り直しが要る設定（走行中に変わったら作り直す、`plan()`）。`graph_margin` は
 #: 道路グラフから作り直す（`Slam2dRoute._submit`）
-_LINE_KEYS = SPEED_KEYS + ("line_margin", "line_margin_out", "turn_max_deg", "graph_margin")
+_LINE_KEYS = LINE_KEYS + ("turn_max_deg", "graph_margin")
 
 #: 経路の切替で「新しい経路の上に居る」とみなす横ずれ [m]（`RouteSwitcher.step` の `tol`）。
 #: 「どれだけ待つか」ではなく「別々に最適化した経路どうしの重なりの誤差（数cm）を飲む幅」で、
@@ -1122,8 +1122,11 @@ class Slam2dRoute(Slam2dRaceLine):
             st.target_speed = max(st.target_speed, min(p["creep_speed"], _STOP_APPROACH_MIN_M_S))
         st.free_ahead = dist if hit is not None else math.inf
         self._join_cap(st, pp, self._avoid_path or path, pose, p)
+        st.target_speed = min(st.target_speed, self._cross_cap(pp, self._tick_path or path, vs, p))
         if coasting:
             st.target_speed = min(st.target_speed, p["coast_speed"])
+        if self._low_batt(st, vs, p):
+            return st
         md_note = self._md_fault(st, vs, p)
         if md_note is None:
             return st

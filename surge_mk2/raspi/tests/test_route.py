@@ -985,6 +985,35 @@ class TestSlam2dRoutePlanner(unittest.TestCase):
         finally:
             pl.close()
 
+    def test_low_battery_stops_route_race(self):
+        """駆動電池の電圧低下で止まる判断（`_low_batt`）は GUI で使う `slam2d_route` でも効く。
+        ★以前は `_race` が親の写しで、この呼び出しが抜けていた。"""
+        from raspi.auto.slam2d_raceline import RACE
+        from raspi.auto.slam2d_route import Slam2dRoute
+        from raspi.msgs import AutoState, Scan, VehicleState
+        pl = Slam2dRoute()
+        try:
+            pl.request_load("m")
+            self._wait(pl)
+            x, y = pl._routes["A"].xy[0]
+            pl.slam.set_pose(float(x), float(y), 0.0)
+            pl.phase = RACE
+            pl._dt = 0.1
+            pl._batt_stop = True                           # 警告が batt_low_s 続いた後
+            st = pl._race(AutoState(match_score=1.0), Scan(dist=[3.0] * 360, sector_seen=[True] * 12),
+                          VehicleState(speed=1.0), pl.merged({}), False)
+            self.assertEqual(st.target_speed, 0.0)
+            self.assertIn("電圧低下", st.reason)
+        finally:
+            pl.close()
+
+    def test_line_key_includes_kappa_track(self):
+        """`kappa_track` は経路の曲率の上限を決めるので、変えたら経路を作り直す。"""
+        from raspi.auto.slam2d_route import Slam2dRoute
+        p = Slam2dRoute().merged({})
+        q = dict(p, kappa_track=p["kappa_track"] + 0.1)
+        self.assertNotEqual(Slam2dRoute._line_key(p), Slam2dRoute._line_key(q))
+
     def test_race_clock_runs_while_detouring(self):
         """★ ミッションの時間は走行を開始してからの実時間。Hybrid A* の迂回中も進む（駐車の 1 分を逃さない）。"""
         from raspi.auto.slam2d_raceline import DETOUR, RACE
@@ -1507,7 +1536,8 @@ class TestObstacleResponse(unittest.TestCase):
 
         以前は開いた経路で減速も制動もしなかった（`obstacle_stop` が 0 のとき素通し）。
         """
-        handled, st = self._respond(_straight(0, 0), self.hit, 1.3, speed=1.5, obstacle_avoid=1)
+        # 1.0m 先（車間 0.7m）なら、校正の制動の上限（約 2.9m/s²）でも 1.5m/s のままでは止まり切れない
+        handled, st = self._respond(_straight(0, 0), self.hit, 1.0, speed=1.5, obstacle_avoid=1)
         self.assertTrue(handled)
         self.assertLess(st.target_speed, 1.5)
         self.assertFalse(st.brake)
