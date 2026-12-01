@@ -1688,11 +1688,14 @@ class Slam2dRaceLine(Planner):
         m_in, m_out = wall_margins(p)
         if path is None or len(path) < 3 or not 0 <= i < len(path) or abs(m_in - m_out) < 1e-9:
             return min(m_in, m_out)
-        key = (id(path.xy), m_in, m_out)
-        if self._side_cache is None or self._side_cache[0] != key:
+        # ★経路は `id()` ではなく配列そのものを持って `is` で比べる（引き直した経路・毎周期作る一時経路の配列が、
+        #   解放された前の配列の id を再利用すると、前の経路の余裕を使い続ける。`MPCFollower._obs` と同じ）
+        c = self._side_cache
+        if c is None or c[0] is not path.xy or c[1] != (m_in, m_out):
             step = path.length / (len(path) if path.closed else max(1, len(path) - 1))
-            self._side_cache = (key, rl_mod.side_margins(path.xy, path.closed, step, m_in, m_out))
-        ml, mr = self._side_cache[1]
+            self._side_cache = c = (path.xy, (m_in, m_out),
+                                    rl_mod.side_margins(path.xy, path.closed, step, m_in, m_out))
+        ml, mr = c[2]
         return float(ml[i] if cross >= 0.0 else mr[i])
 
     def _speed_cmd(self, path: rl_mod.RaceLine, index: int, pose, vs: VehicleState,
