@@ -56,7 +56,7 @@
 4. **線の設定キーが 2 本**（§1 で `LINE_KEYS` から作るように直した。済）。
 5. **周回の数え方が 4 つ**（`_check_lap`・`_count_lap`・`GripLearner._time_lap`・route の退避/復元）。ゲートの位置も raceline と route で違う。
 6. **自己位置の全域探索が 2 実装**（C の `globalmatch` と Python の `GlobalLocalizer`）。Pi で C 版が必ずビルドされるなら Python 版は落とせる（推測）。
-7. `_tight_note` と `_grip_tight` が同じ鍵で同じ「曲がり切れない区間」を別々にキャッシュ。`_join_back`・`_blend_back`・`_heading_err` で横ずれと向き差の計算が重複。
+7. **済**（`_tight` の 1 つの写しに。`raceline.tight_sections` が点ごとの印も返す）`_tight_note` と `_grip_tight` が同じ鍵で同じ「曲がり切れない区間」を別々にキャッシュ。`_join_back`・`_blend_back`・`_heading_err` で横ずれと向き差の計算が重複（`_blend_back` を消して 2 か所。符号つき/絶対値で用途が違うので残す）。
 8. `nav/raceline.py` のスカラー版/配列版/C 版の速度プロファイル、密/帯行列の最小曲率は性能のための二重実装（整理の優先度は低い）。
 
 ## 4. 場当たりの状態・定数

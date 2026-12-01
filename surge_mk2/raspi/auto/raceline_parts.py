@@ -282,6 +282,8 @@ class RouteCache(_Part):
     tight_key: tuple | None = None
     tight_ref: np.ndarray | None = None
     tight_msg: str = ""
+    #: 曲がり切れない区間（の前後 0.4m）の印（`_tight`）
+    tight_wide: np.ndarray | None = None
     #: 経路の各点から左右へずらせる量（`_avoid_room`）と、それを作った (経路, 地図の版, 合格線)
     room: tuple | None = None
     room_key: tuple | None = None
@@ -387,10 +389,6 @@ class GripState(_Part):
     grip_sat_cross: float = 0.0
     #: 経路の各点の `(求める横加速度, 限界)`（`_grip_levels`）: [(経路の点, 鍵, 配列の組)]（直近の3本）
     grip_cache: list[tuple] = field(default_factory=list)
-    #: 曲がり切れない区間の印（`_grip_tight`）
-    grip_tight_arr: np.ndarray | None = None
-    grip_tight_ref: np.ndarray | None = None
-    grip_tight_key: tuple | None = None
     #: 上げた速度を車の先にだけ反映するための上限（`_grip_hold`）:
     #: (経路の点, 点ごとの上限, 窓の始まりの添字, 窓の点の数)
     grip_hold_cap: tuple | None = None

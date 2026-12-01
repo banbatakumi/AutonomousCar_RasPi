@@ -1123,6 +1123,7 @@ class Slam2dRaceLine(Planner):
     _tight_key = Alias("_routec", "tight_key")
     _tight_ref = Alias("_routec", "tight_ref")
     _tight_msg = Alias("_routec", "tight_msg")
+    _tight_wide = Alias("_routec", "tight_wide")
     _room = Alias("_routec", "room")
     _room_key = Alias("_routec", "room_key")
     _room_ref = Alias("_routec", "room_ref")
@@ -1175,9 +1176,6 @@ class Slam2dRaceLine(Planner):
     _grip_sat_ns = Alias("_gripc", "grip_sat_ns")
     _grip_sat_cross = Alias("_gripc", "grip_sat_cross")
     _grip_cache = Alias("_gripc", "grip_cache")
-    _grip_tight_arr = Alias("_gripc", "grip_tight_arr")
-    _grip_tight_ref = Alias("_gripc", "grip_tight_ref")
-    _grip_tight_key = Alias("_gripc", "grip_tight_key")
     _grip_hold_cap = Alias("_gripc", "grip_hold_cap")
     _grip_plain = Alias("_gripc", "grip_plain")
     _grip_ver = Alias("_gripc", "grip_ver")
@@ -2374,20 +2372,32 @@ class Slam2dRaceLine(Planner):
         道幅が足りず、半径を `kappa_limit` まで開けなかった所。そこは舵が上限に張り付き、
         出口で外へ膨らむ（実車で確認）。`line_margin` を詰めるか、コースを広げるしかない。
         """
+        self._tight(path, p)
+        return self._tight_msg
+
+    def _tight(self, path: rl_mod.RaceLine, p: dict[str, float]) -> np.ndarray:
+        """「車が曲がり切れない区間」（速度と同じ弦の曲率が `kappa_limit` の 1.01 倍を超える点）の前後 0.4m の印。
+        経路と上限ごとに 1 回だけ測り、注記（`_tight_note`）と学習の除外（`_grip_tight`）が同じ結果を使う。"""
         # ★ 経路は `id()` ではなく**物そのもの**で見分ける（`is`）。`id()` は、差し替えで古い配列が
         #   解放された直後に新しい配列へ使い回されることがあり、古い結果を出してしまう
         lim = self._kappa_lim(p)
         key = (round(lim, 3),)
         if self._tight_ref is not path.xy or self._tight_key != key:
-            self._tight_ref = path.xy
-            length, ratio = rl_mod.tight_sections(path.xy, path.closed, lim)
-            self._tight_key = key
+            length, ratio, over = rl_mod.tight_sections(path.xy, path.closed, lim)
+            wide = over.copy()
+            for k in range(1, 5):
+                if path.closed:
+                    wide |= np.roll(over, k) | np.roll(over, -k)
+                else:
+                    wide[k:] |= over[:-k]
+                    wide[:-k] |= over[k:]
+            self._tight_ref, self._tight_key, self._tight_wide = path.xy, key, wide
             # 上限は追従の余裕（`kappa_track`）を引いた値なので、超えても曲がれないとは限らない。舵が上限に張り付きやすい
             self._tight_msg = (f"・★舵の余裕が足りない区間 {length:.1f}m（曲率が上限の {ratio * 100:.0f}%、"
                                f"半径 {1.0 / max(ratio * lim, 1e-6) * 100:.0f}cm）" if length > 0.0 else "")
             if path.unknown_short:
                 self._tight_msg += "・★未知を壁とみなすと車体の余裕が足りない所がある"
-        return self._tight_msg
+        return self._tight_wide
 
     def _count_lap(self, path: rl_mod.RaceLine, index: int) -> None:
         """閉じた経路の最寄り点の添字から周回を数える（`slam2d_route` と共通）。
@@ -3575,24 +3585,9 @@ class Slam2dRaceLine(Planner):
         return arr
 
     def _grip_tight(self, path: rl_mod.RaceLine, p: dict[str, float]) -> np.ndarray:
-        """経路の各点が「曲がり切れない区間」（の前後 0.4m）にあるか（`_tight_note` と同じ基準）。
-
-        そこは舵が上限に張り付き、速度に関係なく膨らむ。グリップの前兆と取り違えないよう、
-        学習から外す。
-        """
-        lim = self._kappa_lim(p)
-        key = (round(lim, 3),)
-        if self._grip_tight_ref is not path.xy or self._grip_tight_key != key:
-            over = rl_mod.speed_kappa(path.xy, path.closed) > lim * 1.01
-            out = over.copy()
-            for k in range(1, 5):
-                if path.closed:
-                    out |= np.roll(over, k) | np.roll(over, -k)
-                else:
-                    out[k:] |= over[:-k]
-                    out[:-k] |= over[k:]
-            self._grip_tight_ref, self._grip_tight_key, self._grip_tight_arr = path.xy, key, out
-        return self._grip_tight_arr
+        """経路の各点が「曲がり切れない区間」（の前後 0.4m）にあるか（`_tight`）。そこは舵が上限に張り付き、速度に
+        関係なく膨らむ。グリップの前兆と取り違えないよう、学習から外す。"""
+        return self._tight(path, p)
 
     def _grip_hold(self, path: rl_mod.RaceLine) -> np.ndarray | None:
         """学習で上げた直後、車の先の一定距離は前の速度のままにする上限（点ごと。無ければ `None`）。"""

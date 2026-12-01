@@ -752,19 +752,19 @@ def body_allowance(kappa: np.ndarray, front: float, rear: float) -> np.ndarray:
     return 0.5 * (front ** 2 + rear ** 2) * k
 
 
-def tight_sections(xy: np.ndarray, closed: bool, kappa_limit: float) -> tuple[float, float]:
-    """車が曲がり切れない区間の `(長さ [m], いちばんきつい所の 曲率/上限)`。無ければ `(0, ≤1)`。
+def tight_sections(xy: np.ndarray, closed: bool, kappa_limit: float) -> tuple[float, float, np.ndarray]:
+    """車が曲がり切れない区間の `(長さ [m], いちばんきつい所の 曲率/上限, 各点が超えているか)`。無ければ `(0, ≤1, 全 False)`。
 
-    道幅が足りず半径を開けなかった所が残っていないかを人に知らせるのに使う（速度と同じ
+    道幅が足りず半径を開けなかった所が残っていないかを人に知らせ、走行中の学習からその区間を外すのに使う（速度と同じ
     弦 `SPEED_CHORD_M` の曲率で測る）。
     """
     if len(xy) < 3 or kappa_limit <= 0.0:
-        return 0.0, 0.0
+        return 0.0, 0.0, np.zeros(len(xy), dtype=bool)
     ks = speed_kappa(xy, closed)
     seg = np.hypot(*((np.roll(xy, -1, axis=0) - xy) if closed else np.diff(xy, axis=0)).T)
     step = float(np.median(seg)) if len(seg) else 0.0
     over = ks > kappa_limit * 1.01
-    return float(over.sum()) * step, float(ks.max()) / kappa_limit
+    return float(over.sum()) * step, float(ks.max()) / kappa_limit, over
 
 
 #: `refine_time` が試すこぶの幅（標準偏差、点の数）。粗い方から細かい方へ
