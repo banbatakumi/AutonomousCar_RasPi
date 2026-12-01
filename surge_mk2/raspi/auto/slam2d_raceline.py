@@ -116,7 +116,7 @@ _NEAR_CLEAR = 0.02
 _BRAKE_HOLD_S = 0.3
 #: 経路から外れすぎて止まってから、Hybrid A* で戻り始めるまでの待ち [s]（`_off_route`）
 _REJOIN_WAIT_S = 0.3
-#: Hybrid A* で抜けた後、経路からの横ずれがこれ未満なら戻り経路を作らない [m]
+#: 経路からの横ずれがこれ未満（かつ向き 3° 未満）なら合流の一時経路を作らない [m]（`_join_back`）
 _BLEND_MIN = 0.03
 #: 経路へ合流する一時経路（`_join_back`）の長さの候補 [m]。曲率と壁の余裕を満たす中で、1 周の見積もり時間が
 #: いちばん短いものを採る（短いほど急に曲がって遅く、長いほど外れた所を長く走る）
@@ -124,6 +124,9 @@ _JOIN_LENGTHS = (0.6, 0.9, 1.2, 1.6, 2.0, 2.6, 3.2, 4.0, 5.0)
 #: 合流の一時経路を作る向きのずれの上限 [rad]。これより大きくずれていたら作らない（`join_speed` で乗る・
 #: 外れすぎなら Hybrid A*）
 _JOIN_MAX_HEADING = math.radians(60.0)
+#: 経路に乗ったとみなす横偏差 [m] と向きのずれ [rad]（`_join_cap`）
+_JOINED_M = 0.08
+_JOINED_YAW = math.radians(15.0)
 #: 合流の一時経路が壁に許す余裕の下限 [m]（今の車体の余裕がこれより小さければ、今の余裕 − 1cm まで許す）
 _JOIN_MIN_CLEAR = 0.03
 #: 引き直したラインへ乗り移ってよい、今の姿勢とのずれ（横 [m]・向き [rad]、`_try_adopt_line`）
@@ -3118,29 +3121,6 @@ class Slam2dRaceLine(Planner):
         self._avoid, self._avoid_base = plan, path
         return True
 
-    def _blend_back(self, path: rl_mod.RaceLine, p: dict[str, float]) -> None:
-        """今の横ずれから滑らかに経路へ戻る一時経路に乗せる。向きも合わせて合流する `_join_back` を先に試し、
-        作れなければ `avoid.blend_in`（`join_speed` で抑える）。"""
-        if not path.closed:
-            return
-        if self._join_back(path, p):
-            self._join_tried = self._join_ok = True
-            return
-        x, y, _ = self.slam.pose
-        j = nearest_index(path, x, y)
-        nrm = cl_mod.normals(path.xy)[j]
-        d0 = float((x - path.xy[j, 0]) * nrm[0] + (y - path.xy[j, 1]) * nrm[1])
-        self._hint = j
-        if abs(d0) < _BLEND_MIN:
-            # ★ ほぼ経路の上に抜けたなら戻り経路は要らない（横ずれ 0cm でも 1.5m を
-            #   `join_speed` で走ってしまう）
-            return
-        plan = av_mod.blend_in(path, j, d0, max(0.8, 6.0 * abs(d0)), self._body_check())
-        rl = rl_mod.retime(plan.path, **self._spd(p, plan.path))
-        self._avoid_path = av_mod.cap_speed(rl, plan.window, p["join_speed"], self._lim(p).a_brake,
-                                            self._lim(p).a_accel)
-        self._avoid, self._avoid_base = plan, path
-
     def _still_clear(self, hit: obs_mod.Obstacle, index: int) -> bool:
         """避けている障害物が「塞いでいる」と出ても、避ける経路の残りで車体が当たらないなら True。
 
@@ -3283,8 +3263,7 @@ class Slam2dRaceLine(Planner):
             self._join_tried = self._join_ok = False
             pst.brake = True
             pst.target_speed = 0.0
-            if ok and self.path is not None:
-                self._blend_back(self.path, p)
+            # 抜けた後は走り出し・乗り直しと同じ合流（次の周期の `_race_drive` が `_join_back` を引く）
             pst.reason = ("Hybrid A* で抜けた。経路に滑らかに戻る" if ok
                           else f"Hybrid A* で抜けられなかった（{self._detour_error}）。止まって待つ")
             return pst
@@ -3862,7 +3841,10 @@ class Slam2dRaceLine(Planner):
     # ── 経路に乗る・外れたら乗り直す（`slam2d_route` と共通） ──
 
     def _join_cap(self, st: AutoState, pp, path, pose, p: dict[str, float]) -> None:
-        """経路に乗る（横8cm・向き15°以内）までは `join_speed` に抑える。
+        """経路に乗った（横8cm・向き15°以内）かを決める。乗るまでに合流の一時経路（`_join_back`）を作れなかったときだけ
+        `join_speed` に抑える。**経路へ戻る道はこの 1 つ**: 走り出し・`_off_route` の乗り直し・Hybrid A* で抜けた後のどれも
+        `_joined`・`_join_tried` を下ろし、`_race_drive` が `_join_back` を引く（★以前は Hybrid A* の後だけ横ずれだけを戻す
+        `avoid.blend_in`＋`join_speed` の別の道があった。2026-12-01 に一本化）。
 
         ★ 走り出し（LOCATE 直後）の車は経路から横に10〜30cm・向きに25°ずれている。
         抑えないと最高速のまま大回りして壁に当たった（toyota/toyota2 の sim.bench、
@@ -3870,7 +3852,7 @@ class Slam2dRaceLine(Planner):
         """
         if self._joined:
             return
-        if abs(pp.cross_track) < 0.08 and _heading_err(path, pp.index, pose[2]) < math.radians(15):
+        if abs(pp.cross_track) < _JOINED_M and _heading_err(path, pp.index, pose[2]) < _JOINED_YAW:
             self._joined = True
             return
         if self._join_ok:
@@ -3881,7 +3863,7 @@ class Slam2dRaceLine(Planner):
                    path: rl_mod.RaceLine) -> bool:
         """経路から外れすぎたら止める（True を返す）。**止まったまま終わらせない**:
         閉じた経路なら、止まって `_REJOIN_WAIT_S` 経ったら Hybrid A* で経路の先へ戻る
-        （後退・切り返しも使う。抜けたら `_blend_back` で滑らかに乗る）。Hybrid A* を
+        （後退・切り返しも使う。抜けたら `_join_back` で滑らかに乗る）。Hybrid A* を
         `DETOUR_TRIES` 回試しても戻れないか開いた経路なら、1秒止まったら最寄り点を探し直し、
         `join_speed` で乗り直す（3回まで）。乗り直し中は上限を 1.5 倍に広げる（乗りに行く途中で止まらないように）。
 

@@ -51,7 +51,7 @@
    reason の流れの丸写しで、§1 のずれを生んだ。共通部分を 1 メソッドに抜き、route は停止経路・切替・時計のフックだけにする。
 2. **済**（`ref_command` だけにした。`SpeedFF`・`LEAD_RATIO`・`Vehicle.speed_ff_firmware` も消した）**速度指令が 3 世代**: 現行 `speedctl.ref_command`（`vehicle.toml` の `speed_ff_nm_per_m_s2 > 0` でファームの FF 前提）、
    残骸 `speedctl.SpeedFF`・`LEAD_RATIO`（★経験則）・`_sff`・`speed_fb`、さらに古い `speed_ff = 0` の経路。
-3. **経路への合流が 3 段**（`_join_back` → `_blend_back`＋`join_speed` → `_join_cap`）＋`_off_route` の 2 系統
+3. **済**（Hybrid A* の後の `_blend_back`＋`blend_in`＋`cap_speed` を消し、どこからでも `_join_back`、作れなければ `join_speed` の 1 本に）**経路への合流が 3 段**（`_join_back` → `_blend_back`＋`join_speed` → `_join_cap`）＋`_off_route` の 2 系統
    （Hybrid A* で戻る／止まって `join_speed` で乗り直す）。`_launch_ok`・`_join_cap` の docstring は 2026-11-09 以降の事実と違う。
 4. **線の設定キーが 2 本**（§1 で `LINE_KEYS` から作るように直した。済）。
 5. **周回の数え方が 4 つ**（`_check_lap`・`_count_lap`・`GripLearner._time_lap`・route の退避/復元）。ゲートの位置も raceline と route で違う。
@@ -66,7 +66,7 @@
 - **済** `_WORKER_IS_PROCESS` は書くだけで読まれていない。
 - 1 か所でしか使わない特定事象合わせの定数: `_GRIP_SAT_HOLD_S`/`_CLEAR_M`/`_GROW_M`（`surge_20261031_053025`）、
   `LOCATE_MIN_SCORE_HINTED`/`_ROBUST_HINTED`（`surge_20261114_043625`）、`_SAT_CROSS_FRAC` は `GripConfig.cross_thr` と二重定義。
-- 定数化されていない数値: `_join_cap` の 0.08m/15°、`_off_route` の 1.5 倍/1.0s/3 回、`_blend_back` の `max(0.8, 6.0·d0)`、
+- 定数化されていない数値: ~~`_join_cap` の 0.08m/15°~~（済 `_JOINED_*`）、`_off_route` の 1.5 倍/1.0s/3 回、~~`_blend_back` の `max(0.8, 6.0·d0)`~~（消した）、
   `_watch_pose` の 0.3m/10°/1.0m/60°、route 396 行の吸着半径 0.6（`_START_SNAP_M` と同値の写し）。
 - `Alias` が 148 本（部品へ分ける前の名前を tests・sim・route のために残したもの）。
 

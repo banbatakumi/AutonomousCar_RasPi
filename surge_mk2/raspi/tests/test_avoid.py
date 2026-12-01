@@ -1,43 +1,22 @@
-"""`raspi/nav/avoid.py`（障害物を横へ避ける一時経路）のテスト。
+"""`raspi/nav/avoid.py`（経路を横へずらした一時経路の共通部品）のテスト。
 
-半径5mの円周コース（道幅を変えられる）に障害物を置いて確かめる:
+半径5mの円周コースで確かめる:
 
-- 避ける経路は窓の外では元の経路と同じ（添字もそのまま）
-- 車体外形が障害物と壁から `clear` 以上離れる
-- 足す曲率が「曲がれる曲率の余り」に収まる
-- 道が狭くて通れなければ `None`、近すぎて横へずれる距離が無くても `None`
-- 窓の速度を抑え、手前で減速し切れるように下げる
+- 合流の一時経路（`join_in`）は始点で車の位置と向きに一致し、窓の終わりで経路へつながる。窓の外は元の経路のまま
+- 車体と点群の余裕（`clearance_to_points`）
 """
 
 import math
 import unittest
 
-
 import numpy as np
 
 from raspi.nav import avoid as av
-from raspi.nav.obstacles import Obstacle
+from raspi.nav.centerline import normals
 from raspi.nav.raceline import RaceLine, curvature
 
 R = 5.0
-RES = 0.02
 FOOT = ((0.30, 0.09), (0.30, -0.09), (-0.07, -0.09), (-0.07, 0.09))
-
-
-class _RingGrid:
-    """半径 `R ± width/2` に壁がある円周コースの格子（`_BodyCheck` が読む面だけ）。"""
-
-    def __init__(self, width: float) -> None:
-        self.resolution = RES
-        self.origin = (-R - 2.0, -R - 2.0)
-        n = int((2 * R + 4.0) / RES)
-        c = (np.arange(n) + 0.5) * RES + self.origin[0]
-        xx, yy = np.meshgrid(c, c)
-        rr = np.hypot(xx, yy)
-        self._wall = (np.abs(rr - (R + width / 2)) < RES) | (np.abs(rr - (R - width / 2)) < RES)
-
-    def wall_mask(self):
-        return self._wall
 
 
 def _ring_path(v=2.0) -> RaceLine:
@@ -47,34 +26,34 @@ def _ring_path(v=2.0) -> RaceLine:
     return RaceLine(xy=xy, v=np.full(n, v), kappa=curvature(xy), length=2 * math.pi * R)
 
 
-def _obstacle_on_path(path: RaceLine, index: int, r=0.08, lateral=0.0) -> Obstacle:
-    x, y = path.xy[index]
-    nx, ny = x / R, y / R                                      # 外向き（進行方向の右）
-    return Obstacle(x - lateral * nx, y - lateral * ny, r, 10)
+class TestJoinIn(unittest.TestCase):
+    def test_starts_at_the_car_and_ends_on_the_path(self):
+        path = _ring_path()
+        nrm = normals(path.xy)
+        i, d0, slope0, length = 20, 0.2, -0.15, 2.0
+        plan = av.join_in(path, i, d0, slope0, length)
+        xy = plan.path.xy
+        # 始点: 横に d0 ずれている
+        self.assertAlmostEqual(float((xy[i] - path.xy[i]) @ nrm[i]), d0, places=6)
+        # 始点の向き: 経路の接線に対して傾き slope0
+        t = path.xy[i + 1] - path.xy[i]
+        q = xy[i + 1] - xy[i]
+        rel = math.atan2(t[0] * q[1] - t[1] * q[0], t @ q)
+        self.assertAlmostEqual(math.tan(rel), slope0, delta=0.03)
+        # 窓の終わりから先は元の経路のまま
+        end = int(plan.window[-1])
+        np.testing.assert_allclose(xy[end + 1:end + 40], path.xy[end + 1:end + 40], atol=1e-9)
+        self.assertLess(float(np.abs((xy[end] - path.xy[end]) @ nrm[end])), 1e-3)
+        self.assertEqual(len(plan.path), len(path))
 
 
-class TestCapSpeed(unittest.TestCase):
-    def test_window_is_capped_and_approach_decelerates(self):
-        path = _ring_path(v=2.0)
-        window = np.arange(50, 70)
-        out = av.cap_speed(path, window, 1.0, a_brake=2.0)
-        self.assertTrue(np.all(out.v[window] <= 1.0))
-        # 手前は窓の入口で 1.0 になるよう減速: v² ≤ 1 + 2·a·d
-        d = (50 - np.arange(30, 50)) * (2 * math.pi * R / len(path))
-        self.assertTrue(np.all(out.v[30:50] <= np.sqrt(1.0 + 2 * 2.0 * d) + 1e-9))
-        self.assertEqual(out.v[0], 2.0)
-
-    def test_exit_accelerates_within_the_limit(self):
-        """`a_accel` を渡すと、窓の出口でも1点で元の速度へ跳ばない。"""
-        path = _ring_path(v=2.0)
-        window = np.arange(50, 70)
-        step = 2 * math.pi * R / len(path)
-        self.assertEqual(av.cap_speed(path, window, 1.0, a_brake=2.0).v[70], 2.0)
-        out = av.cap_speed(path, window, 1.0, a_brake=2.0, a_accel=1.5)
-        d = (np.arange(70, 100) - 69) * step
-        self.assertTrue(np.all(out.v[70:100] <= np.sqrt(1.0 + 2 * 1.5 * d) + 1e-9))
-        self.assertLess(out.v[70], 1.2)
-        self.assertEqual(out.v[200], 2.0)
+class TestClearance(unittest.TestCase):
+    def test_clearance_to_points(self):
+        xy = np.column_stack([np.linspace(0.0, 1.0, 11), np.zeros(11)])
+        far = np.array([[0.5, 1.0]])
+        near = np.array([[0.5, 0.05]])
+        self.assertGreater(av.clearance_to_points(xy, FOOT, far), 0.8)
+        self.assertLess(av.clearance_to_points(xy, FOOT, near), 0.0)
 
 
 if __name__ == "__main__":
