@@ -318,6 +318,24 @@ write_unit surge-line-perception "前方カメラの白線認識(line_trace用)"
 write_unit surge-arrow-signal "前方カメラの矢印信号(⑥)認識" \
            "raspi.nodes.arrow_signal_node" "surge-camera.service"
 
+# ── CPU の取り合いで走りの指令を止めない（nice の drop-in。write_unit が上書きしない） ──
+#
+# 走行中の load1 は 4 コアに対して 6〜8 あり（実機 `surge_20261128_072613`）、planning_node と telemetry_node が
+# 知覚系と同じ優先度で取り合って、ヘアピン入口で `auto/cmd` の中継が 340ms 止まり、舵が直進のまま壁に当たった。
+# 指令の経路（planning → telemetry）を知覚系より先に走らせる。io_node（-10、GPIO6 のハートビート）は
+# それより上のまま。知覚系・記録は +5（使う人がいなければ休んでいるので、走りの邪魔をしないことを優先する）。
+# camera は撮影の周期を崩さないよう 0 のまま
+set_nice() {            # set_nice <unit> <nice>
+  mkdir -p "/etc/systemd/system/$1.service.d"
+  printf '[Service]\nNice=%s\n' "$2" > "/etc/systemd/system/$1.service.d/10-priority.conf"
+}
+set_nice surge-planning  -5
+set_nice surge-telemetry -5
+for u in surge-stereo surge-arrow-signal surge-cam-e2e surge-e2e-fusion surge-stereo-e2e \
+         surge-line-perception surge-cam-track surge-logger; do
+  set_nice "$u" 5
+done
+
 # avahi の補助（`raspi/tools/mdns_unicast.py`）。**これが無いと Wi-Fi だけで繋いだ端末
 # （iPad・iPhone）から `surge-mk2.local` が引けず、GUI が開けない**ことがある:
 # アクセスポイントが無線端末宛てのマルチキャストを中継しないと、avahi の返事が
