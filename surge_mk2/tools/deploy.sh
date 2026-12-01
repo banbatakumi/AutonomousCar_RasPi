@@ -42,7 +42,7 @@ DO_RESTART_IO=0
 DO_RESTART=0
 PRUNE=1
 #: `--restart` で再起動する unit（io 以外。`raspi/setup/install_services.sh` の UNITS から io・mdns を除いたもの）
-RESTART_UNITS="surge-telemetry surge-camera surge-planning surge-cam-track surge-cam-e2e surge-e2e-fusion surge-line-perception surge-stereo surge-stereo-e2e"
+RESTART_UNITS="surge-telemetry surge-camera surge-planning surge-cam-track surge-cam-e2e surge-e2e-fusion surge-line-perception surge-stereo surge-stereo-e2e surge-arrow-signal"
 #: 一度に消してよい古い .py の数の上限（環境変数で変える）。超えたら消さずに止める
 PRUNE_MAX=${SURGE_PRUNE_MAX:-30}
 
