@@ -5,6 +5,9 @@
   **人が手で車を置き直す**状況（決勝の手動復帰・車がぶつかって弾かれた）を真似る
 - `--place T:X:Y:YAW[:HOLD]`: 同じく、世界座標の姿勢 (X, Y, YAW [deg]) へ置き直す（離れた所・逆向きに置かれた）
 - `--wall-gap X0,Y0,X1,Y1`: シムの世界の壁を矩形で消す（凍結地図には残る＝地図と実物の食い違い）
+- `--stall X,Y,R:DUR[:KIND]`: 真の車が (X, Y) から R [m] 以内に入るたびに（1 周に 1 回）、Pi の処理を DUR 秒止める
+  （`StallRunner`）。KIND が `all`（既定）なら Pi 全体（planner の plan・tick と指令の中継）、`plan` なら plan() だけ。
+  **実機 `surge_20261128_072613` の衝突**（CPU の取り合いで 340ms 指令が止まった）を真似る
 
 採点は真値と planner の自己位置の差で行う（planner の自己申告ではない）。復帰は「位置 0.15m・向き 5° 以内が
 1 秒続いた最初の時刻」、誤った姿勢での走行は「位置の差が 0.3m を超えていた間に真の車が進んだ距離」。
@@ -19,7 +22,8 @@ from dataclasses import dataclass, field
 import msgspec
 import numpy as np
 
-__all__ = ["Kidnap", "KidnapRunner", "blank_scan", "carve_rects", "parse_kidnap", "parse_place", "parse_rect"]
+__all__ = ["Kidnap", "KidnapRunner", "Stall", "StallRunner", "blank_scan", "carve_rects", "parse_kidnap",
+           "parse_place", "parse_rect", "parse_stall"]
 
 #: 戻ったとみなす位置・向きの差と、それが続く時間
 RECOVER_POS_M = 0.15
@@ -74,6 +78,53 @@ def blank_scan(scan):
     sat = None if scan.saturated is None else [False] * len(scan.saturated)
     inten = None if scan.intensity is None else [0] * len(scan.intensity)
     return msgspec.structs.replace(scan, dist=d, saturated=sat, intensity=inten)
+
+
+def parse_stall(text: str) -> tuple[float, float, float, float, str]:
+    pos, _, rest = text.partition(":")
+    xyr = [float(x) for x in pos.split(",")]
+    parts = rest.split(":") if rest else []
+    if len(xyr) != 3 or len(parts) not in (1, 2) or (len(parts) == 2 and parts[1] not in ("all", "plan")):
+        raise SystemExit(f"--stall は X,Y,R:DUR[:all|plan]: {text!r}")
+    return (xyr[0], xyr[1], xyr[2], float(parts[0]), parts[1] if len(parts) == 2 else "all")
+
+
+@dataclass
+class Stall:
+    """`--stall` の 1 か所。"""
+
+    x: float
+    y: float
+    r: float
+    dur_s: float
+    kind: str = "all"            #: `all` = Pi 全体が止まる・`plan` = plan() だけが止まる
+    count: int = 0
+    _inside: bool = field(default=False, repr=False)
+
+
+class StallRunner:
+    """`Bench` から毎ループ呼ぶ。止まっている間は `all`/`plan` のどちらが止まっているかを返す。"""
+
+    def __init__(self, items: list[tuple]) -> None:
+        self.items = [Stall(*it) for it in items]
+        self._until = 0.0
+        self._kind = ""
+
+    def step(self, t: float, race_t0: float | None, x: float, y: float) -> str:
+        """bench の時刻 `t` [s] と真の車の位置。止まっていれば `"all"`/`"plan"`、動いていれば `""`。"""
+        if race_t0 is not None:
+            for s in self.items:
+                inside = math.hypot(x - s.x, y - s.y) <= s.r
+                if inside and not s._inside and t >= self._until:
+                    self._until = t + s.dur_s
+                    self._kind = s.kind
+                    s.count += 1
+                s._inside = inside
+        return self._kind if t < self._until else ""
+
+    def lines(self) -> list[str]:
+        return [f"止まり ({s.x:.2f},{s.y:.2f}) r{s.r:.2f} {s.dur_s * 1000:.0f}ms {s.kind}: {s.count} 回"
+                for s in self.items]
 
 
 @dataclass

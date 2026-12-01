@@ -54,6 +54,7 @@ RACE で最初に走り出した真値の位置に、進行方向と直交する
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import os
@@ -77,11 +78,13 @@ from raspi.proto.generated import packets  # noqa: E402
 from .bench_events import BenchEvents  # noqa: E402
 from .bench_faults import (  # noqa: E402
     KidnapRunner,
+    StallRunner,
     blank_scan,
     carve_rects,
     parse_kidnap,
     parse_place,
     parse_rect,
+    parse_stall,
 )
 from .bench_record import TraceWriter  # noqa: E402
 from .bench_report import Result  # noqa: E402
@@ -145,6 +148,8 @@ class BenchOptions:
     plan_slowdown: float = 1.0
     #: `--kidnap`: (走行開始からの秒, DX, DY, DYAW[deg], 持ち上げ[s])
     kidnaps: list[tuple] | None = None
+    #: `--stall`: (X, Y, R, DUR, KIND)。`sim/bench_faults.StallRunner`
+    stalls: list[tuple] | None = None
     #: `--wall-gap`: 世界の壁を消す矩形 (x0, y0, x1, y1)
     wall_gaps: list[tuple[float, float, float, float]] | None = None
 
@@ -323,6 +328,11 @@ class Bench:
         self._hijacks = sorted(o.hijacks or [])
         #: `--kidnap`（`sim/bench_faults.py`）
         self._kidnap = KidnapRunner(list(o.kidnaps or [])) if o.kidnaps else None
+        #: `--stall`（Pi の処理が止まる）。止まっている種類（`all`/`plan`/空）と、止まった瞬間の指令・時刻
+        self._stall = StallRunner(list(o.stalls)) if o.stalls else None
+        self._stalled = ""
+        self._stall_cmd: DriveCmd | None = None
+        self._stall_t0 = 0.0
         self._wrong_xy: tuple[float, float] | None = None
         self.mode = mode
         self.params = merged_params(mode, params, hidden=True)
@@ -472,6 +482,8 @@ class Bench:
                 self._step_movers(t0)
             if self._kidnap is not None:
                 self._kidnap.step(time.monotonic() - t0, self._race_t0, self.sim.vehicle)
+            if self._stall is not None:
+                self._step_stall(time.monotonic() - t0)
             self._took("シム", t_poll)
             for f in frames:
                 self._on_frame(f, t0)
@@ -590,6 +602,8 @@ class Bench:
         scan = self._cap.scan
         if scan is None:
             return
+        if self._stalled:
+            return                           # 止まっている間の周は読まれない（戻ったら次の周で計画する）
 
         now = time.monotonic_ns()
         dt = (now - self._last_plan_ns) / NS if self._last_plan_ns else 0.0
@@ -637,6 +651,8 @@ class Bench:
         """点群の合間の追従（`planning_node._tick` と同じ）。指令の舵・速度を上書きする。"""
         cmd = self._cmd
         st_last = getattr(self, "_last_st", None)
+        if self._stalled == "all":
+            return                           # planning_node ごと止まっている
         if (self._tick_fn is not None and st_last is not None and st_last.ready
                 and not cmd.brake and cmd.mode == 2):
             t_tick = time.perf_counter()
@@ -669,6 +685,8 @@ class Bench:
             out_cmd = DriveCmd(mode=2, arm=True, target_speed=hj[1], target_steer=hj[0],
                                accel_limit=self.sim.spec.cmd_accel_limit_m_s2,
                                steer_rate_limit=self.sim.spec.cmd_steer_rate_limit_rad_s)
+        if self._stalled:
+            out_cmd = self._stalled_cmd(time.monotonic() - t0, out_cmd)
         if self._rearm:
             out_cmd = DriveCmd(mode=0)       # ARM を一度外す（次の周期から元の指令に戻る）
             self._rearm = False
@@ -686,6 +704,8 @@ class Bench:
         if self._kidnap is not None:
             self.res.kidnaps = [k.line() for k in self._kidnap.items]
             self.res.kidnap_items = list(self._kidnap.items)
+        if self._stall is not None:
+            self.res.notes.extend(self._stall.lines())
         hist = getattr(self.planner, "_avoid_ms_hist", None)
         if hist:
             self.res.avoid_ms = list(hist)     # 追い抜きの計画は回した周期ごとの時間
@@ -700,6 +720,32 @@ class Bench:
             self.res.path_len = float(path.length)
         if self._trace is not None:
             self._trace.close()
+
+    def _step_stall(self, t: float) -> None:
+        """`--stall` の入り・終わり。止まった瞬間の指令を控える（中継側はこれを流し続ける）。"""
+        v = self.sim.vehicle
+        kind = self._stall.step(t, self._race_t0, v.x, v.y)
+        if kind and not self._stalled:
+            self._stall_cmd = copy.copy(self._cmd)
+            self._stall_t0 = t
+            if not self.quiet:
+                print(f"  {t:5.1f}s Pi の処理が止まる（{kind}）真値({v.x:.2f},{v.y:.2f}) 速度{v.speed:.2f}", flush=True)
+        self._stalled = kind
+
+    def _stalled_cmd(self, t: float, cmd: DriveCmd) -> DriveCmd:
+        """止まっている間に STM32 へ届く指令。
+
+        - `all`: telemetry_node も止まり、最後に中継した指令が流れ続ける。`auto_cmd_stale_ms` を超えたら
+          中継側の途絶の扱い（最大制動・舵は最後の値。`telemetry_node._merge_auto`）
+        - `plan`: plan() だけが止まる。追従（tick）は planning_node が回し続けるなら今の指令（`cmd`）のまま
+        """
+        if self._stalled == "plan":
+            return cmd
+        held = self._stall_cmd or cmd
+        if (t - self._stall_t0) * 1000.0 <= self.planner.vehicle.auto_cmd_stale_ms:
+            return held
+        return DriveCmd(mode=2, arm=True, brake=True, target_steer=held.target_steer,
+                        steer_rate_limit=self.sim.spec.cmd_steer_rate_limit_rad_s)
 
     def _hijack(self, t: float) -> tuple[float, float] | None:
         """`--hijack` の窓の中なら `(舵角, 速度)`。走行開始（`_race_t0`）から数える。"""
@@ -1209,6 +1255,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--plan-slowdown", type=float, default=1.0, metavar="K",
                     help="plan() を K 倍遅く見せる（その間も車は進む）。Mac は Pi より速いので、Pi で同じ planner を"
                          "回した時間との比を入れると計算の遅れを Pi 相当にできる。計画 p99 の表示も K 倍込み")
+    ap.add_argument("--stall", action="append", default=[], metavar="X,Y,R:DUR[:all|plan]",
+                    help="真の車が (X,Y) の R [m] 以内に入るたびに Pi の処理を DUR 秒止める（all=Pi 全体・plan=plan() だけ）。"
+                         "実機 surge_20261128_072613 の衝突（指令が 340ms 止まった）の再現（sim/bench_faults.py）")
     ap.add_argument("--kidnap", action="append", default=[], metavar="T:DX:DY:DYAW[:HOLD]",
                     help="走行開始から T 秒で真の車を車体基準で (DX,DY)m・DYAW° 動かす。HOLD 秒は持ち上げ"
                          "（その姿勢で止め、LiDAR は何も返さない）。人が車を置き直す状況（sim/bench_faults.py）")
@@ -1278,6 +1327,7 @@ def _options_from_args(args: argparse.Namespace) -> BenchOptions:
         hijacks=[nums(h, ":") for h in args.hijack],
         kidnaps=[parse_kidnap(k) for k in args.kidnap] + [parse_place(k) for k in args.place],
         wall_gaps=[parse_rect(r) for r in args.wall_gap],
+        stalls=[parse_stall(x) for x in args.stall],
         plan_slowdown=args.plan_slowdown)
 
 
