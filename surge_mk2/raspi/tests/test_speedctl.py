@@ -1,5 +1,5 @@
 """速度指令の前倒し（`raspi/nav/speedctl.py`）・同定値から出す走りの限界（`Vehicle`）・
-ラップ時間で仕上げるライン（`raceline.refine_time`）・余裕で決める回避の速度（`avoid.speed_cap`）のテスト。
+ラップ時間で仕上げるライン（`raceline.refine_time`）のテスト。
 
 ファームの写し（`sim.vehicle.SpeedController`）に対する追従は `sim/tests/test_speed_ff.py`。
 """
@@ -14,7 +14,6 @@ import numpy as np
 from raspi.auto.slam2d_raceline import (Slam2dRaceLine, kappa_limit, limits,
                                         speed_kwargs, steer_delay)
 from raspi.core.vehicle import GRAVITY, Vehicle
-from raspi.nav import avoid as av
 from raspi.nav import raceline as rl
 from raspi.nav import speedctl
 
@@ -329,15 +328,6 @@ class TestRefineTime(unittest.TestCase):
         self.assertAlmostEqual(rl.env_at((2.0, 1.7, 0.8), 0.0), 2.0)
         self.assertAlmostEqual(rl.env_at((2.0, 1.7, 0.8), 0.75), 1.25)
         self.assertAlmostEqual(rl.env_at((2.0, 1.7, 0.8), 1.4), 0.8)
-
-
-class TestAvoidSpeedCap(unittest.TestCase):
-    def test_cap_grows_with_clearance(self):
-        self.assertAlmostEqual(av.speed_cap(0.05, 0.05, 1.0, 3.0), 1.0)
-        self.assertAlmostEqual(av.speed_cap(0.02, 0.05, 1.0, 3.0), 1.0)
-        self.assertAlmostEqual(av.speed_cap(0.05 + av.CAP_FREE_M, 0.05, 1.0, 3.0), 3.0)
-        self.assertAlmostEqual(av.speed_cap(0.05 + av.CAP_FREE_M / 2, 0.05, 1.0, 3.0), 2.0)
-        self.assertAlmostEqual(av.speed_cap(0.05, 0.05, 2.0, 1.5), 1.5)   # 最高速度が低ければそれ
 
 
 if __name__ == "__main__":

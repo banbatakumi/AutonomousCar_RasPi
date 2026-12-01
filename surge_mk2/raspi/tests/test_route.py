@@ -1549,6 +1549,24 @@ class TestObstacleResponse(unittest.TestCase):
         self.assertTrue(st.brake)
         self.assertEqual(self.pl.phase, "EXPLORE")          # DETOUR へ移っていない
 
+    def test_closed_path_takes_the_overtake_plan(self):
+        """閉じた経路の上の静止物: 追い抜きの計画（`_overtake_step` → `overtake.plan` → `_ot_apply` → `_ot_take`）を
+        通して、横へずれた一時経路に乗る。"""
+        from raspi.msgs import VehicleState
+        from raspi.nav.obstacles import Obstacle
+        th = np.linspace(0, 2 * np.pi, 400, endpoint=False)
+        ring = rl_mod.RaceLine(xy=5.0 * np.column_stack([np.cos(th), np.sin(th)]), v=np.full(400, 1.5),
+                               kappa=np.full(400, 0.2), length=2 * np.pi * 5.0)
+        a = 3.0 / 5.0
+        self.pl._obs = [Obstacle(5.0 * math.cos(a), 5.0 * math.sin(a), 0.08, 5)]
+        self.pl._hint = 0
+        res = self.pl._overtake_step(ring, (5.0, 0.0, math.pi / 2), VehicleState(speed=1.0, armed=True),
+                                     {**self.p, "obstacle_avoid": 1})
+        self.assertEqual(res.status, "avoid")
+        self.assertEqual(self.pl._avoid_how, "追い抜き")
+        self.assertIsNotNone(self.pl._avoid_path)
+        self.assertGreater(float(np.abs(self.pl._avoid_path.xy - ring.xy).max()), 0.2)
+
     def test_open_path_is_untouched_when_avoidance_is_off(self):
         handled, st = self._respond(_straight(0, 0), self.hit, 1.3, speed=1.5, obstacle_avoid=0)
         self.assertFalse(handled)

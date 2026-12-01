@@ -10,7 +10,7 @@
 
 - 約 1.9 万行。★コメントで個別の事故・ベンチ結果に合わせた特例、hidden の `ParamSpec`、既定で無効の実験機能、
   同じ目的の仕組みの二重持ちが積み重なっている。
-- 一番重いのは障害物まわりで、**4 つの仕組みが重なっている**（`slam2d_raceline._track` 2514〜2583）:
+- 一番重いのは障害物まわりで、**4 つの仕組みが重なっていた**（1・2 は §5.1 で消した）（`slam2d_raceline._track` 2514〜2583）:
   1. 横ずらし `avoid.plan_offset`＋別プロセスの `plan_elastic`（`overtake=0` の旧経路。運用の設定 `overtake=1` では通らない）
   2. Frenet 格子の追い抜き `overtake.plan`（EKF・相手の線と速さの学習・予測の広がりの実測・残像・軌跡・時刻つき当たり判定）
   3. 付いていく制御（`_acc`・`_moving_ahead`・`_follow_lead`・`_lead_speed`。相手の速さを使う）
@@ -43,8 +43,7 @@
 | `grip_reline` | hidden・既定 0、note 自身が「遅くなる」 | 一式を削除（`_grip_line_kw`・`_grip_worse`・`_grip_line_stale` 後半・route の `_cache_key` の項） |
 | `launch` | 既定 0、「手動操作でだけ使う方針（2026-10-10）」 | 自動運転側を削除（`_launch_ok`・`_LAUNCH_*`） |
 | `steer_ff`・`delay_trim`・`mpc_*`・`look_*` | hidden・既定のまま | dataclass の既定値へ |
-| `obstacle_predict` | 「★実験」既定 0 | 障害物の作り替えで消す |
-| `overtake` | 1 と旧横ずらしの分岐 | 障害物の作り替えで消す |
+| `obstacle_predict`・`overtake`・`avoid_speed`・`avoid_len_min` | 障害物の旧方式 | **済**（§5.1） |
 
 ## 3. 同じ目的の仕組みが 2 つ以上
 
@@ -119,4 +118,7 @@
 - **残る差**: K=0.55 の 2 周目以降が約 1s 遅い（付いていく時間 39〜48s、今は 33〜37s）。相手を横に 6cm 太らせ、窓の中で抜き切れる
   ものしか出ないぶん仕掛けが遅い。K=0.4 種 1 で、抜いた後に線へ戻る途中、(4.2, 2.9) の右カーブで相手の線が自車の線を斜めに横切って
   当てられた（相手の線を覚えないことの代償。この場所だけ）。
-- 判断（今の `plan` を消して置き換えるか）はバンビ待ち。
+- **済（2026-12-01、バンビ了承）**: 置き換えた。予測つきの `plan`・EKF の予測の部品（`line_profile`・`pred_spread`・`calibrate_spread`・
+  `line_shift`・`opp_motion`・`_follow_times`・`_catch_point`・`advance_along`）、残像・軌跡（`_ot_opponents`・`_ot_calibrate`・`_opp_ref`・
+  `_lead_speed`）、旧横ずらし（`avoid.plan_offset`・`plan_elastic`・`speed_cap`・`_plan_avoid`・`_poll_elastic`）、`obstacles.swept`、
+  params `overtake`・`ot_static`・`obstacle_predict`・`avoid_speed`・`avoid_len_min` を消した。追跡の EKF（`VelocityTracker`）は u の出どころとして残す

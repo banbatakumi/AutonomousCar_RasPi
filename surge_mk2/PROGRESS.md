@@ -34,7 +34,7 @@
 - **プロトコル v0.31**（`raspi/proto/protocol.toml` の `protocol_version` = 0x001F が正。ファームの `RAS_PROTOCOL_VERSION` も 0x001F。v0.31 で `STEREO_OBS` を追加）。
   Pi とファームは一緒に入れ替える（io_node は版が一致するまで ARM を通さない）
 - **大会**: toyota の予選は 5 位で通過（2026-11-08）。本番コースはシムの `toyota2` と同じ形。次の大会 magp はシムの `magp2`
-- **自動運転**: 主力は `slam2d_route`（`slam2d_raceline` を土台に経路選択・経由点）。障害物・他車は `nav/overtake.py`（Frenet 格子）、
+- **自動運転**: 主力は `slam2d_route`（`slam2d_raceline` を土台に経路選択・経由点）。障害物・他車は `nav/overtake.py`（その瞬間の地図と位置から引く静的な部分経路＋車間の変化率。2026-12-01 に予測つきの計画から置き換えた・Pi 未反映・実機の他車では未確認）、
   抜けない静止物は Hybrid A*。走行中の学習は `raspi/nav/grip.py`（`GripLearner`＝横の上限をタイムで、`LongLearner`＝前後の包絡）と
   `raspi/nav/understeer.py`（アンダーステア勾配 K）。GUI の自動運転モードに「レーシングライン(slam2d)」は無い
 - **カメラ模倣学習**: `cam_e2e` は v9 まで（`models/cam_e2e/`）。障害物では止まらない。`ml_lidar/` はシムでの新しい学習を止めている

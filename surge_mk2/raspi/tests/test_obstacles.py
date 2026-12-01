@@ -208,12 +208,6 @@ class TestVelocityTracker(unittest.TestCase):
         self.assertEqual(len(out), 2)
         self.assertEqual(sorted(round(o.speed > 0.0) for o in out), [0, 1])
 
-    def test_swept_path_covers_the_travel(self):
-        o = obs_mod.Obstacle(0.0, 0.0, 0.1, 5, None, 1.0, 0.0)
-        trail = obs_mod.swept(o, 2.0, 0.05)
-        self.assertAlmostEqual(trail[-1].x, 2.0)
-        self.assertLessEqual(max(b.x - a.x for a, b in zip(trail, trail[1:])), 0.05 + 1e-9)
-        self.assertEqual(len(obs_mod.swept(o._replace(vx=0.0), 2.0, 0.05)), 1)
 
 
 if __name__ == "__main__":

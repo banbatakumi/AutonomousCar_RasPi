@@ -21,7 +21,6 @@
 
 from __future__ import annotations
 
-import math
 
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING
@@ -129,11 +128,9 @@ class MapState(_Part):
 
 @dataclass
 class AvoidState(_Part):
-    """障害物を避ける一時経路と、追い抜きの計画（`_overtake_step`・`_plan_avoid`）の状態。"""
+    """障害物を避ける一時経路と、追い抜きの計画（`_overtake_step`）の状態。"""
 
-    _keep = ("elastic_job",)
-
-    #: 障害物を避けている一時経路（`avoid.plan_offset`）と、その元にした経路
+    #: 障害物を避けている一時経路（`overtake.build`）と、その元にした経路
     avoid: av_mod.AvoidPlan | None = None
     avoid_path: rl_mod.RaceLine | None = None
     avoid_base: rl_mod.RaceLine | None = None
@@ -143,32 +140,18 @@ class AvoidState(_Part):
     ot_base: np.ndarray | None = None
     ot_scum: np.ndarray | None = None
     ot_nrm: np.ndarray | None = None
-    #: これまでに見た動く相手の位置（map フレーム、新しい順に `_OPP_TRAIL_N` 個まで）
-    opp_trail: list[tuple[float, float]] = field(default_factory=list)
-    #: 覚えた速さによる相手の予測の前側の外れ（実測、`overtake.calibrate_spread`）と、それを測った観測の時刻
-    ot_spread: float | None = None
-    ot_spread_t: float = -math.inf
     ot_status: str = ""
     ot_lead: ot_mod.Track | None = None
-    #: 付いていく相手の予測の速さ（`OvertakeResult.lead_u`。付いていく制御が追跡の生の速さの代わりに使う）
-    ot_lead_u: float | None = None
     #: 今走る線の上に居る動く相手と、そこまでの距離（車間を保つ上限、`_moving_ahead`）
     acc: tuple[obs_mod.Obstacle, float] | None = None
     #: 追い抜きの計算時間の記録（`sim.bench` が読む）
     avoid_ms_hist: list[float] = field(default_factory=list)
-    #: 動く相手の直近の観測 (観測の時刻, 障害物)（`_GHOST_S`）
-    ghosts: list[tuple[float, obs_mod.Obstacle]] = field(default_factory=list)
-    #: 横へ避ける経路を引けなかったときの (障害物と条件のキー, 車の添字, 経路)。`_plan_avoid` 参照
-    avoid_fail: tuple | None = None
     #: 直近に横へ避ける経路を引けなかった理由（表示用）
     avoid_why: str = ""
-    #: 今の避ける経路の作り方（"横ずらし" = 決まった形、"引き直し" = `avoid.plan_elastic`、"追い抜き"）
+    #: 今の避ける経路の作り方（"追い抜き"）
     avoid_how: str = ""
     #: 今の避ける経路の元にした経路（見通しの上限をそこから取る）
     avoid_room_path: rl_mod.RaceLine | None = None
-    #: 別プロセスで引き直している避ける経路（`avoid.plan_elastic`）と、その元の経路
-    elastic_job: object | None = None
-    elastic_base: np.ndarray | None = None
 
 
 @dataclass

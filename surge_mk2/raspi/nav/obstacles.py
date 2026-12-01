@@ -41,7 +41,7 @@ from .deskew import Points
 from .grid import OccGrid
 from .local_map import _edt
 
-__all__ = ["Obstacle", "VelocityTracker", "swept", "free_mask", "wall_distance", "near_pad", "detect", "confirm", "blocking"]
+__all__ = ["Obstacle", "VelocityTracker", "free_mask", "wall_distance", "near_pad", "detect", "confirm", "blocking"]
 
 #: クラスタを切る点間距離 [m]。これより離れていたら別の物体
 _SPLIT_M = 0.18
@@ -490,15 +490,3 @@ class VelocityTracker:
                 r = float(np.hypot(p[:, 0] - cx, p[:, 1] - cy).max())
                 merged[k0] = base._replace(x=cx, y=cy, r=max(r, base.r), n=len(p), pts=p)
         return [merged.get(k, o) for k, o in enumerate(now) if k not in drop]
-
-
-def swept(o: Obstacle, horizon_s: float, step: float) -> list[Obstacle]:
-    """`o` が等速で `horizon_s` 秒動く間の通り道を、円の列（間隔 `step` 以下）で返す。
-    静止していれば `[o]`。"""
-    sp = o.speed
-    if sp < MOVING_MIN_SPEED or horizon_s <= 0.0:
-        return [o]
-    length = sp * horizon_s
-    n = max(1, int(math.ceil(length / max(step, 1e-3))))
-    return [Obstacle(o.x + o.vx * horizon_s * k / n, o.y + o.vy * horizon_s * k / n, o.r, o.n)
-            for k in range(n + 1)]

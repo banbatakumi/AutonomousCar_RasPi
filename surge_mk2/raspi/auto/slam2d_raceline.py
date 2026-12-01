@@ -98,22 +98,8 @@ _FOLLOW_GAP = 0.70
 #: 他車に付いていく車間を 0.3m に詰める案（バンビが許容、2026-11-21）は今は使っていない: 付いていく制御のまま詰めると
 #: コーナーで追突し、付いていく速さを計画の速度で決める作り替えでも、計画の想定と実際の減速の食い違いで追突が増えた
 #: （`docs/overtake.md` §7）。今は「止まり切れる車間（`_STOP_GAP`）＋空走」
-#: 動く相手の残像を残す時間 [s]（`_overtake_step`）。見える点の一部が壁際の無視する帯に落ちると、
-#: 推定の横位置が 1 周期で 20cm 以上跳ぶ（ヘアピンの頂点、sim.bench --mover）。直近の観測を推定
-#: 速度で今へ進めたものも一緒に避ける
-_GHOST_S = 0.4
-#: 他車（動く障害物）との横の余裕の上限 [m]（`OvertakeConfig.margin_lat_moving`。「障害物との余裕」が
-#: これより小さければそちら）。静止物の余裕（既定 0.20m）のままでは toyota2 で 0.7 倍の車も抜けない。
-#: 0.10m はバンビが許容した値（2026-11-17。理想化した検証で 0.12m は 15/15、0.15m 以上は抜けない）
-_OT_MARGIN_MOVING = 0.10
-#: 覚える動く相手の位置の数（10Hz で約 3 分。`_overtake_step`）
-_OPP_TRAIL_N = 2000
 #: 追い抜きの計算時間の記録を残す数（`sim.bench` が読む）
 _OT_HIST = 2000
-#: 相手の予測の当たり具合を測り直す間隔 [s]（`_ot_calibrate`。1 周ぶんの軌跡を経路へ射影するので毎周期はしない）
-_OT_CAL_PERIOD_S = 1.0
-#: 付いていく相手の速さで、追跡の生の速さが予測より遅くても予測を使う幅 [m/s]（`_lead_speed`。生の速さの揺れ ±0.3〜0.5m/s）
-_LEAD_U_TOL = 0.5
 #: 車速が経路の速度よりこれ以上低ければ「追いつく途中」として扱う [m/s]（`_speed_cmd`）
 _CATCH_UP_GAP = 0.3
 #: 見通しの中で止まるとき、障害物の手前に残す間隔 [m]（`_sight_cap`）
@@ -1006,26 +992,6 @@ class Slam2dRaceLine(Planner):
         ParamSpec(group=GROUP_AVOID, key="avoid_clear", hidden=True, label="車体外形の合格線", min=0.0, max=0.2,
                   default=0.05, step=0.01, unit="m",
                   note="避ける経路で車体外形と壁・障害物の距離がこれを切ったら、その避け方は使わない"),
-        ParamSpec(group=GROUP_AVOID, key="avoid_speed", hidden=True, label="余裕ぎりぎりで避ける速度", min=0.2, max=2.5,
-                  default=1.0, step=0.05, unit="m/s",
-                  note="★障害物・壁との余裕が『車体外形の合格線』ちょうどのときの速度。余裕がそれより"
-                       "15cm 以上広ければ抑えず（曲率で決まる速度のまま）、その間は余裕に比例して上げる"),
-        ParamSpec(group=GROUP_AVOID, key="overtake", hidden=True, label="追い抜きの計画（Frenet 格子）", min=0,
-                  max=1, step=1, default=1, unit="",
-                  note="★1 で、障害物・他車の今と先の位置（速度から予測）に重ならない横ずれの候補を毎周期まとめて"
-                       "作り、いちばん速いものに乗る（`nav/overtake.py`）。避ける間に速度を抑えない。抜けない前の車には"
-                       "止まらず付いていく。0 で従来の横ずらし（`avoid.plan_offset`）"),
-        ParamSpec(group=GROUP_AVOID, key="ot_static", hidden=True, label="障害物を今の位置で止まっていると見て避ける",
-                  min=0, max=1, step=1, default=0, unit="",
-                  note="★A/B 用（比べ終えたら消す）。1 で、追い抜きの計画を速度・予測・学習なしの静的な部分経路"
-                       "（`overtake.plan_static`）にする。前の車には『その手前で止まれる速度』だけで付いていく"),
-        ParamSpec(group=GROUP_AVOID, key="obstacle_predict", hidden=True, label="動く障害物の通り道を見込む", min=0, max=1,
-                  step=1, default=0, unit="",
-                  note="★実験。1で、速度のある障害物（等速で動くと見る）の通り道ぜんぶを避ける。"
-                       "シム（sim.bench --mover）では 0 との差が試行のばらつきに埋もれた"),
-        ParamSpec(group=GROUP_AVOID, key="avoid_len_min", hidden=True, label="避け始める長さの下限", min=0.3, max=3.0,
-                  default=0.8, step=0.1, unit="m",
-                  note="横へずれ始めてからずれ切るまでの距離の下限。速いほど・ずれが大きいほど長くなる"),
         ParamSpec(group=GROUP_AVOID, key="stuck_s", hidden=True, label="スタックとみなす時間", min=0.5, max=5.0,
                   default=1.5, step=0.1, unit="s",
                   note="進めと言っているのに止まっている時間がこれを超えたら、Hybrid A* で抜ける"),
@@ -1138,21 +1104,13 @@ class Slam2dRaceLine(Planner):
     _ot_base = Alias("_avoidc", "ot_base")
     _ot_scum = Alias("_avoidc", "ot_scum")
     _ot_nrm = Alias("_avoidc", "ot_nrm")
-    _opp_trail = Alias("_avoidc", "opp_trail")
-    _ot_spread = Alias("_avoidc", "ot_spread")
-    _ot_spread_t = Alias("_avoidc", "ot_spread_t")
     _ot_status = Alias("_avoidc", "ot_status")
     _ot_lead = Alias("_avoidc", "ot_lead")
-    _ot_lead_u = Alias("_avoidc", "ot_lead_u")
     _acc = Alias("_avoidc", "acc")
     _avoid_ms_hist = Alias("_avoidc", "avoid_ms_hist")
-    _ghosts = Alias("_avoidc", "ghosts")
-    _avoid_fail = Alias("_avoidc", "avoid_fail")
     _avoid_why = Alias("_avoidc", "avoid_why")
     _avoid_how = Alias("_avoidc", "avoid_how")
     _avoid_room_path = Alias("_avoidc", "avoid_room_path")
-    _elastic_job = Alias("_avoidc", "elastic_job")
-    _elastic_base = Alias("_avoidc", "elastic_base")
 
     # 周期ごとの追従・経路への合流（`FollowState`）
     _hint = Alias("_followc", "hint")
@@ -1356,8 +1314,6 @@ class Slam2dRaceLine(Planner):
         self.path: rl_mod.RaceLine | None = None
         self._mpc.reset()
         self._sff.reset()
-        # 別プロセスで引き直している避ける経路（`avoid.plan_elastic`）を取り消す
-        self._drop_job("_elastic_job")
         #: LiDAR から車体の外形を出るまでの距離（`body_mask.body_ranges`）。障害物の判定で車体のすぐ脇の点を使わない。
         #: 部品にせず毎回ここで作る: `self.vehicle` は作った後に差し替えられることがある（`sim.bench --assume`）
         self._body_rng = body_ranges(self.vehicle.footprint, self.vehicle.lidar_x, self.vehicle.lidar_y)
@@ -1713,10 +1669,10 @@ class Slam2dRaceLine(Planner):
     def _record_state(self, st: AutoState, p: dict[str, float]) -> None:
         """記録（MCAP）から判断を追うための内部状態を `AutoState` に載せる（RACE 段）。GUI は使わない。
 
-        - 追い抜き（`nav/overtake.py`）の判定と先行車。使っていない（`overtake`・`obstacle_avoid` が 0）間は空
+        - 追い抜き（`nav/overtake.py`）の判定と先行車。使っていない（`obstacle_avoid` が 0）間は空
         - アンダーステアの学習（`nav/understeer.py`）の K と舵の上限の横加速度を `grip` に（`us_learn` が 1 の間だけ）
         """
-        if p.get("overtake", 0) > 0 and p.get("obstacle_avoid", 0) > 0:
+        if p.get("obstacle_avoid", 0) > 0:
             st.overtake = self._ot_status
             st.avoid_ms = round(self._avoid_ms, 2)
             lead = self._ot_lead
@@ -2336,8 +2292,6 @@ class Slam2dRaceLine(Planner):
     def _begin_race(self, st: AutoState) -> None:
         """`LOCATE`/`LOCATED`から`RACE`へ入る（走り出しの状態を初期化する）。"""
         self.phase = st.phase = RACE
-        self._opp_trail = []             # 覚えた相手の線は地図の座標。別の地図・走り出し前のものは捨てる
-        self._ot_spread, self._ot_spread_t = None, -math.inf
         self._reloc_race = False
         self._crawl_left = 0.0
         self._kidnap_suspect = False
@@ -2533,7 +2487,6 @@ class Slam2dRaceLine(Planner):
             self._clear_avoid()
         elif self._avoid is not None:
             self._avoid_base = path
-        self._poll_elastic(path, self._hint, vs, p)
         # ★ 追従に使う姿勢は「今」へ進めたもの（`pose` は点群の基準時刻のもので、計画の時点で
         #   数十ms 古い。3m/s なら 10cm 前後）。障害物の判定は地図の上の話なので `pose` のまま
         now = self.slam.pose_now(vs)
@@ -2570,11 +2523,6 @@ class Slam2dRaceLine(Planner):
         if hit is not None and ot is None and self._still_clear(hit, pp.index):
             hit, dist = None, math.inf
         self._hit_now = hit is not None
-        if (ot is None and hit is not None and p["obstacle_avoid"] > 0
-                and self._plan_avoid(path, pp.index, hit, vs, p, kappa_frac=0.6)):
-            followed = self._avoid_path
-            pp = self._follow(followed, now, vs, p, cfg, pp.index)
-            hit, dist = self._blocking(followed, pp.index, vs, p)
         if p["speed_ff"] > 0 and followed.closed:
             speed, st.accel_limit = self._speed_cmd(followed, pp.index, now, vs, p)
             pp = pp._replace(speed=speed)
@@ -2801,7 +2749,7 @@ class Slam2dRaceLine(Planner):
             # ★ 車間は止まり切れる車間（`_STOP_GAP`）＋空走。追い抜きの計画も同じ車間で付いていく前提で区間の入口まで
             #   付いていく候補を確かめる（`OvertakeConfig.follow_keep`）。今は計画を回していないときだけ通る
             o, d_acc = self._acc
-            u = self._lead_speed(self._along_speed(o))
+            u = self._along_speed(o)
             gap_acc = max(0.0, d_acc - self.vehicle.front_overhang)
             v_f = self._follow_speed(u, gap_acc, vs, p, _STOP_GAP)
             if v_f < st.target_speed:
@@ -2842,7 +2790,7 @@ class Slam2dRaceLine(Planner):
         # ★ 車間は追い抜きの計画と同じ「止まり切れる車間＋空走」（`_STOP_GAP`、`OvertakeConfig.follow_keep`）。
         #   以前の `_FOLLOW_GAP`（0.7m）は「抜けない間、横へ出られる距離を残す」ためだったが、今は横へ出られるかを
         #   計画（区間の入口まで付いていく候補）が今の車間から確かめる
-        u = self._lead_speed(lead.u)
+        u = lead.u
         st.target_speed = min(st.target_speed, self._follow_speed(u, gap, vs, p, _STOP_GAP))
         st.brake = gap < 0.5 * _STOP_GAP and vs.speed > u
         st.reason = (f"前の車（{lead.u:.1f}m/s・{gap:.1f}m 先）に付いていく。抜ける隙ができたら抜く"
@@ -2880,16 +2828,12 @@ class Slam2dRaceLine(Planner):
 
     def _after_stopped(self, st: AutoState, hit: obs_mod.Obstacle, dist: float, vs: VehicleState,
                        p: dict[str, float], path: rl_mod.RaceLine, index: int) -> None:
-        """障害物の手前で止まってから: 曲がれる限界の近くまで使って横へ避け直す → だめなら Hybrid A*。"""
+        """障害物の手前で止まってから: 動く物ならその場で待つ。止まっている物なら Hybrid A* で抜ける。"""
         self._blocked_t += self._dt
         wait = p["avoid_wait"]
-        if (self._blocked_t >= 0.5 * wait and p["overtake"] <= 0
-                and self._plan_avoid(path, index, hit, vs, p, kappa_frac=0.9)):
-            st.reason += "。止まってから避ける経路を引いた"
-            self._blocked_t = 0.0
-        elif hit.speed >= obs_mod.MOVING_MIN_SPEED:
+        if hit.speed >= obs_mod.MOVING_MIN_SPEED:
             # ★ 動いている物（他車・人）は、どけば道が空く。後退・切り返しで抜けに行かず、その場で
-            #   待つ（止まっている間も `_plan_avoid` を毎周期引き直し、避けられる隙ができたら避ける）
+            #   待つ（止まっている間も追い抜きの計画を毎周期引き直し、避けられる隙ができたら避ける）
             st.reason += f"。動く障害物（{hit.speed:.1f}m/s）なので、その場で待って道が空けば避ける"
         elif self._blocked_t >= wait and self._detour_tries < DETOUR_TRIES:
             self._start_detour(st, path, index, hit, dist, p, "横へ避けられない")
@@ -2901,20 +2845,19 @@ class Slam2dRaceLine(Planner):
                        p: dict[str, float]) -> ot_mod.OvertakeResult | None:
         """追い抜きの計画（`nav/overtake.py`）を回し、避けるなら `_avoid*` に一時経路を載せる。
 
-        使わない設定・開いた経路なら `None`（従来の `_blocking` → `_plan_avoid`）。障害物が無く、
+        避けない設定・開いた経路なら `None`（`_blocking` で止まるだけ）。障害物が無く、
         避けている途中でもなければ何も計算しない（障害物の無い周回は今までと同じ処理）。
 
-        段: 経路が変わったら弧長・法線を作り直す → 相手（今の観測＋残像）を揃える → 計画
+        段: 経路が変わったら弧長・法線を作り直す → 計画
         → 結果に従って一時経路を載せる・外す → 計算時間を記録。
         """
-        if p["obstacle_avoid"] <= 0 or p["overtake"] <= 0 or not path.closed:
+        if p["obstacle_avoid"] <= 0 or not path.closed:
             return None
         self._ot_rebase(path)
         mine = self._avoid is not None and self._avoid_how == "追い抜き"
         if not self._obs and not mine:
             self._ot_prev = None
-            self._ghosts = []
-            self._ot_status, self._ot_lead, self._ot_lead_u = "clear", None, None
+            self._ot_status, self._ot_lead = "clear", None
             return ot_mod.OvertakeResult("clear", None, None, [], None, 0, "")
         t0 = time.perf_counter()
         lim = self._lim(p)
@@ -2926,25 +2869,13 @@ class Slam2dRaceLine(Planner):
         # 前後に出せる加速度は速度プロファイルと同じモデル・同じ値（学習した包絡、無ければ摩擦円）
         kw = self._spd(p, path)
         a_lat = kw.get("a_lat", lim.a_lat)
-        if p.get("ot_static", 0) > 0:
-            cfg = replace(cfg, env=kw.get("env"), a_accel=float(kw.get("a_accel", lim.a_accel)),
-                          a_brake=float(kw.get("a_brake", lim.a_brake)))
-            res = ot_mod.plan_static(path, idx, pose, float(vs.speed), base.v, a_lat, self._avoid_room(path, p),
-                                     list(self._obs), cfg, prev=self._ot_prev if mine else None,
-                                     s_cum=self._ot_scum, a_grip=kw.get("a_grip"))
-        else:
-            obs = self._ot_opponents(path)
-            self._ot_calibrate(path)
-            cfg = replace(cfg, follow_keep=_STOP_GAP + lim.react_s * max(float(vs.speed), 0.0),
-                          env=kw.get("env"), a_accel=float(kw.get("a_accel", lim.a_accel)),
-                          a_brake=float(kw.get("a_brake", lim.a_brake)), grow_learned=self._ot_spread)
-            res = ot_mod.plan(path, idx, pose, float(vs.speed), base.v, a_lat, self._avoid_room(path, p),
-                              obs, cfg, prev=self._ot_prev if mine else None,
-                              s_cum=self._ot_scum,
-                              trail=np.asarray(self._opp_trail) if self._opp_trail else None,
-                              a_grip=kw.get("a_grip"))
+        cfg = replace(cfg, env=kw.get("env"), a_accel=float(kw.get("a_accel", lim.a_accel)),
+                      a_brake=float(kw.get("a_brake", lim.a_brake)))
+        res = ot_mod.plan(path, idx, pose, float(vs.speed), base.v, a_lat, self._avoid_room(path, p),
+                          list(self._obs), cfg, prev=self._ot_prev if mine else None,
+                          s_cum=self._ot_scum, a_grip=kw.get("a_grip"))
         status = self._ot_apply(path, idx, res, mine, p)
-        self._ot_status, self._ot_lead, self._ot_lead_u = status, res.lead, res.lead_u
+        self._ot_status, self._ot_lead = status, res.lead
         self._avoid_ms = (time.perf_counter() - t0) * 1000.0
         self._avoid_ms_hist.append(self._avoid_ms)
         if len(self._avoid_ms_hist) > _OT_HIST:
@@ -2967,72 +2898,7 @@ class Slam2dRaceLine(Planner):
             # ★ 車の本当の限界（同定値）を渡す。`kappa_limit`（追従の余裕を引いた値）を渡すと、計画器が
             #   さらに 95% を掛けて線そのものより厳しくなり、コーナーではどの候補も曲率で落ちた
             kappa_max=v.kappa_max, a_brake=lim.a_brake, a_accel=lim.a_accel,
-            margin_lat=p["avoid_margin"], margin_lat_moving=min(p["avoid_margin"], _OT_MARGIN_MOVING),
-            # 付いていく車間の基準（`_no_obstacle` の `_acc`・`_follow_lead` と同じ止まり切れる車間。空走ぶんは
-            # `_overtake_step` が今の速さで足す）
-            follow_keep=_STOP_GAP, latency_s=lim.react_s,
-            cmd_lead_s=self._ref_lead() + self.vehicle.speed_loop_tau_s)
-
-    def _ot_opponents(self, path: rl_mod.RaceLine) -> list[obs_mod.Obstacle]:
-        """計画に渡す相手: 今の観測に、動く相手の残像（`_GHOST_S` 以内）を経路に沿って進めて足す。
-        動く相手の位置は `_opp_trail` に覚える。"""
-        t_now = self._obs_t
-        moving = [o for o in self._obs if o.speed >= obs_mod.MOVING_MIN_SPEED]
-        self._ghosts = [(t, o) for t, o in self._ghosts if t_now - t <= _GHOST_S] + [(t_now, o) for o in moving]
-        # 残像は、近い今の観測の点へ合流させる（障害物の数を増やすと候補が増えて計算が倍になる）
-        obs = list(self._obs)
-        for t, o in self._ghosts:
-            dt = t_now - t
-            if dt <= 0.0 or o.pts is None:
-                continue
-            g = ot_mod.advance_along(path, self._ot_scum, self._ot_nrm, o.pts, o.vx, o.vy, dt)
-            gx, gy = float(g[:, 0].mean()), float(g[:, 1].mean())
-            k = min(range(len(obs)), key=lambda i: math.hypot(obs[i].x - gx, obs[i].y - gy), default=-1)
-            if k >= 0 and obs[k].pts is not None and math.hypot(obs[k].x - gx, obs[k].y - gy) < 0.5:
-                # ★ 今見えている後ろ面より手前（こちら側）の残像の点は捨てる。相手が加速した後は残像が後ろに残り、
-                #   相手の後ろ面が 0.2〜0.3m 近く見えた。付いていく車間の判断を誤る。目の前に直接見えている後ろ面の方が確か
-                j = int(nearest_index(path, obs[k].x, obs[k].y))
-                tn = np.array([self._ot_nrm[j, 1], -self._ot_nrm[j, 0]])
-                c = np.array([obs[k].x, obs[k].y])
-                rear = float(((obs[k].pts - c) @ tn).min())
-                g = g[(g - c) @ tn >= rear - 0.02]
-                if len(g):
-                    obs[k] = obs[k]._replace(pts=np.vstack([obs[k].pts, g]))
-            else:
-                obs.append(o._replace(x=gx, y=gy, pts=g))
-        # 動く相手の位置と速度を覚える（相手の線と速さを経路に沿って覚え、横のずれと進み方を予測する。
-        # `overtake.line_profile`）
-        for o in moving:
-            self._opp_trail.append((*self._opp_ref(path, o), o.vx, o.vy, t_now))
-        if len(self._opp_trail) > _OPP_TRAIL_N:
-            del self._opp_trail[: len(self._opp_trail) - _OPP_TRAIL_N]
-        return obs
-
-    def _ot_calibrate(self, path: rl_mod.RaceLine) -> None:
-        """相手の予測の当たり具合（`overtake.calibrate_spread`）を `_OT_CAL_PERIOD_S` ごとに測り直す（重いので毎周期はしない）。
-        測れない間は前の値のまま（最初は None = 一定の割合）。"""
-        if not self._opp_trail or self._obs_t - self._ot_spread_t < _OT_CAL_PERIOD_S:
-            return
-        self._ot_spread_t = self._obs_t
-        sp = ot_mod.calibrate_spread(path, self._ot_scum, self._ot_nrm, np.asarray(self._opp_trail))
-        if sp is not None:
-            self._ot_spread = sp[0]
-
-    def _opp_ref(self, path: rl_mod.RaceLine, o: obs_mod.Obstacle) -> tuple[float, float]:
-        """相手の軌跡に覚える点: 見えている点の、経路に沿って最も後ろ（後ろ面）× 横の平均。
-
-        ★以前は見えている点の重心を覚えていた。重心は自車から見える面（後ろ面だけか側面までか）で 10〜20cm 動き、
-        その差分で覚えた速さと、それで予測した位置が周ごと・場面ごとに外れた（予測の外れの p90 が進む距離の 20〜50%）。
-        後ろから・横から見ている間は、後端は同じ所（相手の後ろ面）を指す。予測も相手の後ろ面（`Track.s_lo`）から進める"""
-        if o.pts is None or len(o.pts) < 2:
-            return o.x, o.y
-        j = int(nearest_index(path, o.x, o.y))
-        nr = self._ot_nrm[j]
-        tn = np.array([nr[1], -nr[0]])
-        c = np.array([o.x, o.y])
-        rel = o.pts - c
-        q = c + tn * float((rel @ tn).min()) + nr * float((rel @ nr).mean())
-        return float(q[0]), float(q[1])
+            margin_lat=p["avoid_margin"])
 
     def _ot_take(self, path: rl_mod.RaceLine, plan: av_mod.AvoidPlan, cand, p: dict[str, float]) -> None:
         """追い抜きの一時経路を載せる。"""
@@ -3087,18 +2953,6 @@ class Slam2dRaceLine(Planner):
         if room >= 0.0:
             return math.sqrt(u * u + 2.0 * a * room)
         return max(0.0, u * (1.0 + room / keep))
-
-    def _lead_speed(self, u_track: float) -> float:
-        """付いていく相手の速さ: 追い抜きの計画が覚えた速さで予測した今の速さ（`OvertakeResult.lead_u`）。追跡の生の速さが
-        それより `_LEAD_U_TOL` 以上遅いときは生の速さ（相手が急に止まった・覚えたのと違う走り方をしている）。
-
-        ★以前は追跡（EKF）の生の速さだけを使っていた。相手がほぼ一定の速さで走っていても 0.1 秒ごとに ±0.3〜0.5m/s 揺れ、
-        その揺れで付いていく速さの上限が上下して自車の速さが 1.9〜2.6m/s と揺れ、車間も狙い（0.69m）より広い 0.8〜1.0m に
-        なっていた（sim.bench --mover、相手 0.7 倍）。揺れで下がるたびに余計に減速し、抜くのに要る車間も広がる"""
-        lu = self._ot_lead_u
-        if lu is None or not math.isfinite(lu):
-            return u_track
-        return lu if u_track > lu - _LEAD_U_TOL else u_track
 
     def _along_speed(self, o: obs_mod.Obstacle) -> float:
         """障害物の速度の、車の向きの成分 [m/s]（負 = こちらへ向かってくる）。"""
@@ -3158,9 +3012,8 @@ class Slam2dRaceLine(Planner):
         base = body.clearance(path.xy[ext])
         if bool((wall < np.minimum(p["avoid_clear"], base - 0.02)).any()):
             return f"壁{float(wall.min()) * 100:.0f}cm"
-        static = p.get("ot_static", 0) > 0
         for o in self._obs:
-            if (static or o.speed < obs_mod.MOVING_MIN_SPEED) and o.pts is not None:
+            if o.pts is not None:
                 c = av_mod.clearance_to_points(wxy, self._footprint(), o.pts)
                 if c < p["avoid_clear"]:
                     return f"障害物{c * 100:.0f}cm"
@@ -3186,120 +3039,8 @@ class Slam2dRaceLine(Planner):
         hit = self._near_hit(followed, index, step)
         return (hit, self.vehicle.front_overhang) if hit is not None else (None, math.inf)
 
-    def _plan_avoid(self, path: rl_mod.RaceLine, index: int, hit: obs_mod.Obstacle,
-                    vs: VehicleState, p: dict[str, float], *, kappa_frac: float) -> bool:
-        if not path.closed:
-            return False                  # 停止点へ向かう開いた経路では止まるだけ
-        self._avoid_room_path = path
-        t0 = time.perf_counter()
-        v = self.vehicle
-        cfg = av_mod.AvoidConfig(
-            half_width=v.half_width, front=v.front_overhang, rear=v.rear_overhang,
-            kappa_max=v.kappa_max, footprint=tuple(v.footprint),
-            # 避けた後の経路で `_blocking` が同じ障害物を拾わないよう、経路の余裕より広く取る
-            margin=max(p["avoid_margin"], p["line_margin"]) + 0.01,
-            clear=p["avoid_clear"], len_min=p["avoid_len_min"], kappa_frac=kappa_frac,
-            predict=p["obstacle_predict"] > 0)
-
-        speed = max(vs.speed, 0.0)
-        ahead = speed * speed / (2.0 * max(self._lim(p).a_brake, 0.1)) + 0.6 * speed + 3.5
-        # ★ 検出した中心は**見えている表面の点の重心**で、実物の中心より手前に寄る。円柱の
-        #   半周が見えていると、実物は重心から推定半径の約1.4倍まで広がる。そのぶん大きく
-        #   扱わないと、避けている途中で見る角度が変わるたびに「まだ塞いでいる」と判定されて
-        #   止まった（sim.bench の toyota、半径10cmの円柱）
-        #   遠くで見つけたときは点が少なく半径を大きく過小評価する（10cm の円柱が 3.6cm に
-        #   見えた）ので下限を置く
-        def grown(o: obs_mod.Obstacle) -> obs_mod.Obstacle:
-            return obs_mod.Obstacle(o.x, o.y, max(_OBS_GROW * o.r, _OBS_MIN_R), o.n, None, o.vx, o.vy)
-        grow = [grown(o) for o in self._obs]
-        target = grown(hit)
-        # ★ 引けなかった直後は、車か障害物が動く（または使ってよい曲率が変わる）まで引き直さない。
-        #   （見えている間、毎周期 10Hz で同じ計算をやり直さないため）
-        key = (round(hit.x, 1), round(hit.y, 1), kappa_frac)
-        if (self._avoid_fail is not None and self._avoid_fail[0] == key
-                and self._avoid_fail[2] is path.xy):
-            n = len(path)
-            moved = abs((index - self._avoid_fail[1] + n // 2) % n - n // 2) * path.length / n
-            if moved < 0.2:
-                return False
-        timed: list[tuple[av_mod.AvoidPlan, rl_mod.RaceLine]] = []   # 使える避け方と、その速度つきの経路
-        why: list[str] = []
-
-        def lap_time(plan: av_mod.AvoidPlan) -> float:
-            """この避け方で1周する時間（速度を付けて測る。速い避け方を選ぶ）。"""
-            rl = self._avoid_timed(plan, p)
-            # ★ 今の速度から、この避け方の速度まで落とせないなら使わない（1m/s まで落とす避け方を
-            #   3m/s・2.6m 手前で採ると、速すぎるまま横へ振って外れる）。止まれる速度へ減速を続け、
-            #   遅くなってから引き直す
-            if speed > float(rl.v[index]) + 0.3:
-                why.append(f"{'左' if plan.offset > 0 else '右'}{abs(plan.offset) * 100:.0f}cm:"
-                           f"減速が間に合わない({float(rl.v[index]):.1f}m/s)")
-                return math.inf
-            timed.append((plan, rl))
-            return rl_mod._travel_time(rl.xy, rl.v, rl.closed)
-
-        plan = av_mod.plan_offset(path, index, target, grow, self._body_check(), cfg,
-                                  v_now=speed, ahead_m=ahead, score=lap_time, diag=why,
-                                  room=self._avoid_room(path, p))
-        self._avoid_ms = (time.perf_counter() - t0) * 1000.0
-        chosen = next((rl for q, rl in timed if q is plan), None)
-        if chosen is None:
-            plan = None                    # 通れる避け方はあったが、どれも減速が間に合わない
-        if plan is None:
-            self._avoid_fail = (key, index, path.xy)
-            self._avoid_why = "・".join(why[:6])
-            # 決まった形では通らない。窓の中の線を引き直す計算を別プロセスへ投げる（結果は
-            # `_poll_elastic` が次の周期以降に受け取る。それまでは止まれる速度へ減速を続ける）
-            if self._elastic_job is None:
-                self._elastic_base = path.xy
-                self._elastic_job = submit_job(
-                    av_mod.plan_elastic, path, index, target, grow, self._body_check(), cfg,
-                    v_now=speed, room=self._avoid_room(path, p),
-                    # 線の候補どうしを比べる速度。候補は点が違うので、学習中は全体の値（スカラー）を渡す
-                    speed=speed_kwargs(p, self.vehicle, self._grip_scalar()),
-                    v_tight=p["avoid_speed"], ahead_m=ahead, urgent=True)
-            return False
-        self._avoid_fail = None
-        self._avoid_path = chosen
-        self._avoid, self._avoid_base = plan, path
-        self._avoid_how = "横ずらし"
-        return True
-
-    def _poll_elastic(self, path: rl_mod.RaceLine, index: int, vs: VehicleState,
-                      p: dict[str, float]) -> None:
-        """別プロセスで引き直した避ける経路（`avoid.plan_elastic`）ができていれば、使えるか確かめて乗る。
-
-        計算の間に状況が変わっていたら捨てる: 経路が差し替わった・もう別の避け方に乗っている・
-        車がずらし始めの点を過ぎた・今の速度からその経路の速度まで落とせない。
-        """
-        job = self._elastic_job
-        if job is None or not job.done():
-            return
-        self._elastic_job = None
-        try:
-            plan = job.result()
-        except Exception as e:                      # noqa: BLE001  避けられなかった扱い（止まる側）
-            self._avoid_why = f"引き直しに失敗: {e!r}"[:80]
-            return
-        if plan is None:
-            self._avoid_why = (self._avoid_why + "・引き直しても通れない")[:160]
-            return
-        if self._elastic_base is not path.xy or self._avoid is not None or index < 0:
-            return
-        n = len(path)
-        if (int(plan.window[0]) - index) % n > n // 2:
-            return                                  # もうずらし始めを過ぎた
-        self._avoid_room_path = path
-        rl = self._avoid_timed(plan, p)
-        if max(vs.speed, 0.0) > float(rl.v[index]) + 0.3:
-            return
-        self._avoid_path = rl
-        self._avoid, self._avoid_base = plan, path
-        self._avoid_fail = None
-        self._avoid_how = "引き直し"
-
     def _avoid_room(self, path: rl_mod.RaceLine, p: dict[str, float]):
-        """経路の各点から左・右へずらせる量 [m]（`avoid.plan_offset` の `room`）。経路と地図ごとに1回作る。
+        """経路の各点から左・右へずらせる量 [m]（`overtake.plan` の `room`）。経路と地図ごとに1回作る。
 
         道幅（法線方向のレイ）から、車体半幅・合格線・コーナーで車体の角が張り出すぶんを引く。
         """
@@ -3375,14 +3116,11 @@ class Slam2dRaceLine(Planner):
         return self._sight_msg if self._with_sight(path, p) is not path else ""
 
     def _avoid_timed(self, plan: av_mod.AvoidPlan, p: dict[str, float]) -> rl_mod.RaceLine:
-        """避ける経路に速度を付ける: 曲率で決まる速度（`retime`）と、余裕で決まる上限（`speed_cap`）。
+        """避ける経路に速度を付ける: 曲率で決まる速度（`retime`）。
         見通しの上限は元の経路のものを使う（避ける経路は元の経路と同じ添字で、形もほぼ同じ）。"""
         base = self._avoid_room_path if self._avoid_room_path is not None else plan.path
-        rl = self._lock_capped(plan.path, p, self._sight_cap(base, p))
-        if p["overtake"] > 0:
-            return rl                      # 避ける間も速度は曲率と摩擦だけで決める
-        cap = av_mod.speed_cap(plan.clearance, p["avoid_clear"], p["avoid_speed"], p["v_max"])
-        return av_mod.cap_speed(rl, plan.window, cap, self._lim(p).a_brake, self._lim(p).a_accel)
+        # 避ける間も速度は曲率と摩擦だけで決める
+        return self._lock_capped(plan.path, p, self._sight_cap(base, p))
 
     def _join_back(self, path: rl_mod.RaceLine, p: dict[str, float]) -> bool:
         """今の位置と**向き**から経路へ合流する一時経路（`avoid.join_in`）に乗せる。乗せた・要らなければ True。
@@ -4268,7 +4006,7 @@ class Slam2dRaceLine(Planner):
     def close(self) -> None:
         """この planner が投げた計算を捨てる（プロセスは使い回すので止めない）。"""
         # `_job`・`_stop_job` は `slam2d_route`
-        for name in ("_line_job", "_build_job", "_elastic_job", "_job", "_stop_job"):
+        for name in ("_line_job", "_build_job", "_job", "_stop_job"):
             self._drop_job(name)
         self._grip_save()
 
