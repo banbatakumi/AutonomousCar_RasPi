@@ -116,6 +116,11 @@ _NEAR_CLEAR = 0.02
 _BRAKE_HOLD_S = 0.3
 #: 経路から外れすぎて止まってから、Hybrid A* で戻り始めるまでの待ち [s]（`_off_route`）
 _REJOIN_WAIT_S = 0.3
+#: Hybrid A* で戻れない（`DETOUR_TRIES` 回試した・開いた経路）とき、止まってから乗り直すまでの待ち [s] と、乗り直す回数の上限
+#: （`_off_route`）。乗りに行く途中は外れの上限 `max_cross` を `_REJOIN_CROSS_K` 倍に広げる（乗りに行く途中で止まらないように）
+_REJOIN_STOP_S = 1.0
+_REJOIN_MAX = 3
+_REJOIN_CROSS_K = 1.5
 #: 経路からの横ずれがこれ未満（かつ向き 3° 未満）なら合流の一時経路を作らない [m]（`_join_back`）
 _BLEND_MIN = 0.03
 #: 経路へ合流する一時経路（`_join_back`）の長さの候補 [m]。曲率と壁の余裕を満たす中で、1 周の見積もり時間が
@@ -138,6 +143,9 @@ _ADOPT_YAW = math.radians(6.0)
 #:   壁に届く。以前の固定 0.15m は余裕 0.08m より大きく、出口では壁に当たってからでないと掛からなかった。
 #: ★ 舵の状態は見ない。以前は舵が上限（上限の 97%）のときだけ掛けていたが、舵に余りがあるのに曲がりが
 #:   足りない（K の誤差・加速中の荷重移動）ずれも同じく壁へ向かう
+#: （学習の安全装置の `GripConfig.cross_thr` 0.12m は「線から外れた＝グリップの前兆」の絶対値で、別の量）
+_SAT_CROSS_FRAC = 0.8
+_SAT_SLOW = 0.8
 #: 舵がこの割合以上なら横の学習を止める（「舵が上限」。周回のタイムには数える）。舵を大きく切った低速のヘアピンは、
 #: 速度ではなく舵で曲がれるかが決まっていて（実機 `surge_20261029_071044` の 2 つ目のヘアピンは毎周 上限の 99%）、
 #: 横の上限とは関係ない兆候が出る（`054426`: 1.4m/s・舵 上限の 81〜88% で出た誤った前兆が横の上限を止めた）
@@ -151,7 +159,6 @@ GRIP_STEER_GATE = 0.80
 _GRIP_SAT_HOLD_S = 1.5
 _GRIP_SAT_CLEAR_M = 0.06
 _GRIP_SAT_GROW_M = 0.04
-_SAT_CROSS_FRAC = 0.8
 #: `line_margin` の既定値（GUI の項目と同じ。パラメータが無いとき `wall_margins` が使う）
 _LINE_MARGIN_DEFAULT = 0.08
 
@@ -168,7 +175,6 @@ def steer_sat_hold(sat_ns: int, sat_cross: float, sat: bool, cross: float, t_ns:
                    or cross > sat_cross + _GRIP_SAT_GROW_M):
         return 0, sat_cross
     return sat_ns, sat_cross
-_SAT_SLOW = 0.8
 
 #: 地図と経路の刻み・広さ（狭い分離帯コースを想定）
 MAP_RES = 0.025
@@ -785,6 +791,12 @@ _WD_DROPPED = 0.35
 _WD_SWITCH_RATIO = 0.75
 _WD_MIN_SCORE = 0.6
 _WD_UNIQUE_RATIO = 0.85
+#: 全域の照合のいちばん良い候補が今の姿勢から 0.3m・10° 以内なら「今の姿勢で合っている」（直さない）。
+#: 別の候補として数えるのは、いちばん良い候補から 1.0m か 60° 以上離れたもの（同じ姿勢の近傍の候補を除く）
+_WD_SAME_M = 0.3
+_WD_SAME_RAD = math.radians(10.0)
+_WD_OTHER_M = 1.0
+_WD_OTHER_RAD = math.radians(60.0)
 #: 有効な点がこれ未満の点群は「何も見えていない」（持ち上げられた・覆われた）。その後の見失いは推測航法で続けない
 _BLANK_POINTS = 60
 #: 車体の傾き（`pitch`・`roll`、重力で補正済み）がこれを超えて `_TILT_CYCLES` 周期続いたら、持ち上げられた疑い。
@@ -3330,13 +3342,13 @@ class Slam2dRaceLine(Planner):
             return False
         best = cands[0]
         x0, y0, yaw0 = self._wd_pose0
-        near = (math.hypot(best.x - x0, best.y - y0) <= 0.3
-                and abs(math.atan2(math.sin(best.yaw - yaw0), math.cos(best.yaw - yaw0))) <= math.radians(10.0))
+        near = (math.hypot(best.x - x0, best.y - y0) <= _WD_SAME_M
+                and abs(math.atan2(math.sin(best.yaw - yaw0), math.cos(best.yaw - yaw0))) <= _WD_SAME_RAD)
         if near or best.score < _WD_MIN_SCORE:
             return False
         cur = self._gmatch.score_at(self._wd_pts, self._wd_pose0)
-        others = [c for c in cands[1:] if math.hypot(c.x - best.x, c.y - best.y) > 1.0
-                  or abs(math.atan2(math.sin(c.yaw - best.yaw), math.cos(c.yaw - best.yaw))) > math.radians(60.0)]
+        others = [c for c in cands[1:] if math.hypot(c.x - best.x, c.y - best.y) > _WD_OTHER_M
+                  or abs(math.atan2(math.sin(c.yaw - best.yaw), math.cos(c.yaw - best.yaw))) > _WD_OTHER_RAD]
         if cur >= _WD_SWITCH_RATIO * best.score or (others and others[0].score >= _WD_UNIQUE_RATIO * best.score):
             return False
         # 仕上げて、LOCATE と同じ尺度（`pick_locate`、全点が地図に乗るか）で今の姿勢と比べる。今の姿勢も同じ窓で
@@ -3860,12 +3872,12 @@ class Slam2dRaceLine(Planner):
         閉じた経路なら、止まって `_REJOIN_WAIT_S` 経ったら Hybrid A* で経路の先へ戻る
         （後退・切り返しも使う。抜けたら `_join_back` で滑らかに乗る）。Hybrid A* を
         `DETOUR_TRIES` 回試しても戻れないか開いた経路なら、1秒止まったら最寄り点を探し直し、
-        `join_speed` で乗り直す（3回まで）。乗り直し中は上限を 1.5 倍に広げる（乗りに行く途中で止まらないように）。
+        `_join_back`（作れなければ `join_speed`）で乗り直す（`_REJOIN_MAX` 回まで）。乗り直し中は上限を `_REJOIN_CROSS_K` 倍に広げる。
 
         ★ 追従（Pure Pursuit/MPC）だけで乗り直すと、横へ大きく外れた・向きが大きくずれた所から
         壁の側へ切って当たり、`join_speed` で壁を押し続けた（sim.bench --hijack、49cm 外れて 40s 動けない）
         """
-        limit = p["max_cross"] * (1.0 if self._joined else 1.5)
+        limit = p["max_cross"] * (1.0 if self._joined else _REJOIN_CROSS_K)
         if abs(pp.cross_track) > limit:
             if abs(vs.speed) < 0.05:
                 self._off_t += self._dt
@@ -3876,7 +3888,7 @@ class Slam2dRaceLine(Planner):
                                    f"経路から {abs(pp.cross_track) * 100:.0f}cm 離れた",
                                    extra=abs(pp.cross_track))
                 return True
-            if self._off_t >= 1.0 and self._rejoins < 3:
+            if self._off_t >= _REJOIN_STOP_S and self._rejoins < _REJOIN_MAX:
                 self._off_t = 0.0
                 self._rejoins += 1
                 self._joined = False
@@ -3884,8 +3896,8 @@ class Slam2dRaceLine(Planner):
                 self._hint = -1
             st.reason = (f"経路から {abs(pp.cross_track) * 100:.0f}cm 離れた"
                          f"（上限 {limit * 100:.0f}cm）。"
-                         + ("止まってから乗り直す" if self._rejoins < 3
-                            else "乗り直しを3回試したので止まる"))
+                         + ("止まってから乗り直す" if self._rejoins < _REJOIN_MAX
+                            else f"乗り直しを{_REJOIN_MAX}回試したので止まる"))
             return True
         self._off_t = 0.0
         if self._joined and self._rejoins and abs(pp.cross_track) < 0.05:

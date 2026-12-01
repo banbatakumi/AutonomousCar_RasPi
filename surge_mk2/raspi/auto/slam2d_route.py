@@ -79,7 +79,9 @@ GROUP_ROUTE = "本番走行: 経路の切替・停止"
 STOPPED, PARK = "STOPPED", "PARK"
 #: 停止経路のキー（`RouteSwitcher.active_key`）
 _STOP_KEY = "stop"
+#: 停止経路の今の位置・停止点を道路グラフへ吸着させる半径 [m]（`route.plan_to` の既定と同じ）。
 #: 駐車の停止点は道から離れている（駐車枠の中）ので、吸着の半径を広く取る
+_STOP_SNAP_M = 0.6
 _PARK_SNAP_M = 2.5
 #: 停止点への経路を作れなかったとき、次に試すまでの時間 [s]
 _STOP_RETRY_S = 1.0
@@ -393,7 +395,7 @@ def _compute_stop(trinary: np.ndarray, resolution: float, origin: tuple[float, f
 
     def line(goal_edges=None):
         rp = plan_to(graph, pose, goal, turn_max_deg=p["turn_max_deg"],
-                     snap_radius=_PARK_SNAP_M if park else 0.6,
+                     snap_radius=_PARK_SNAP_M if park else _STOP_SNAP_M,
                      min_len=need, end_at_goal=not park,
                      extend=p["park_lead"] if park else 0.0, avoid=avoid,
                      start_edges=start_edges, goal_edges=goal_edges)

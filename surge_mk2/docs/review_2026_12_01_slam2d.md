@@ -54,21 +54,21 @@
 3. **済**（Hybrid A* の後の `_blend_back`＋`blend_in`＋`cap_speed` を消し、どこからでも `_join_back`、作れなければ `join_speed` の 1 本に）**経路への合流が 3 段**（`_join_back` → `_blend_back`＋`join_speed` → `_join_cap`）＋`_off_route` の 2 系統
    （Hybrid A* で戻る／止まって `join_speed` で乗り直す）。`_launch_ok`・`_join_cap` の docstring は 2026-11-09 以降の事実と違う。
 4. **線の設定キーが 2 本**（§1 で `LINE_KEYS` から作るように直した。済）。
-5. **周回の数え方が 4 つ**（`_check_lap`・`_count_lap`・`GripLearner._time_lap`・route の退避/復元）。ゲートの位置も raceline と route で違う。
-6. **自己位置の全域探索が 2 実装**（C の `globalmatch` と Python の `GlobalLocalizer`）。Pi で C 版が必ずビルドされるなら Python 版は落とせる（推測）。
+5. **判断: 直さない**（用途が別: `_check_lap` は地図作成の周、`_count_lap` は走行の周、`GripLearner._time_lap` は学習用の周の時間を補間で出す独立した部品、route の退避/復元は経路の作り直しで数えかけを持ち越すため。ゲートの違いも意図どおり — raceline は経路の先頭、route は走り出した位置＝スタートライン）**周回の数え方が 4 つ**（`_check_lap`・`_count_lap`・`GripLearner._time_lap`・route の退避/復元）。ゲートの位置も raceline と route で違う。
+6. **判断: 残す**（Python 版は C の共有ライブラリを作れなかったときの退避。`gm_mod.available()` で切り替える。消すと C のビルドに失敗した Pi で自己位置を特定できなくなる）**自己位置の全域探索が 2 実装**（C の `globalmatch` と Python の `GlobalLocalizer`）。Pi で C 版が必ずビルドされるなら Python 版は落とせる（推測）。
 7. **済**（`_tight` の 1 つの写しに。`raceline.tight_sections` が点ごとの印も返す）`_tight_note` と `_grip_tight` が同じ鍵で同じ「曲がり切れない区間」を別々にキャッシュ。`_join_back`・`_blend_back`・`_heading_err` で横ずれと向き差の計算が重複（`_blend_back` を消して 2 か所。符号つき/絶対値で用途が違うので残す）。
-8. `nav/raceline.py` のスカラー版/配列版/C 版の速度プロファイル、密/帯行列の最小曲率は性能のための二重実装（整理の優先度は低い）。
+8. **判断: 直さない**（性能のため）`nav/raceline.py` のスカラー版/配列版/C 版の速度プロファイル、密/帯行列の最小曲率は性能のための二重実装（整理の優先度は低い）。
 
 ## 4. 場当たりの状態・定数
 
 - **済**（`WatchState` に移した。`_grip_save` の 2 つは初期化前に呼ばれうるので残す）`getattr(self, "...", 既定)` で持つ状態が部品（`raceline_parts`）の外にある: `_wd_since`・`_wd_job`・`_kidnap_suspect`・`_tilt_n`・
   `wd_switches`・`_wd_scorer_seq`・`_reloc_race`・`_crawl_left`・`_loc_fine`・`_grip_name`。`reset` 漏れの温床。
 - **済** `_WORKER_IS_PROCESS` は書くだけで読まれていない。
-- 1 か所でしか使わない特定事象合わせの定数: `_GRIP_SAT_HOLD_S`/`_CLEAR_M`/`_GROW_M`（`surge_20261031_053025`）、
+- **判断: 残す**（どれも名前と根拠の記録がある。消すと事象の対策が消える）。`_SAT_CROSS_FRAC`（壁からの余裕に対する割合）と `cross_thr`（0.12m の絶対値）は別の量で二重定義ではなかった（注記を足し、離れていた注記と定数を並べ直した）。1 か所でしか使わない特定事象合わせの定数: `_GRIP_SAT_HOLD_S`/`_CLEAR_M`/`_GROW_M`（`surge_20261031_053025`）、
   `LOCATE_MIN_SCORE_HINTED`/`_ROBUST_HINTED`（`surge_20261114_043625`）、`_SAT_CROSS_FRAC` は `GripConfig.cross_thr` と二重定義。
-- 定数化されていない数値: ~~`_join_cap` の 0.08m/15°~~（済 `_JOINED_*`）、`_off_route` の 1.5 倍/1.0s/3 回、~~`_blend_back` の `max(0.8, 6.0·d0)`~~（消した）、
-  `_watch_pose` の 0.3m/10°/1.0m/60°、route 396 行の吸着半径 0.6（`_START_SNAP_M` と同値の写し）。
-- `Alias` が 148 本（部品へ分ける前の名前を tests・sim・route のために残したもの）。
+- 定数化されていない数値: ~~`_join_cap` の 0.08m/15°~~（済 `_JOINED_*`）、~~`_off_route` の 1.5 倍/1.0s/3 回~~（済 `_REJOIN_*`）、~~`_blend_back` の `max(0.8, 6.0·d0)`~~（消した）、
+  ~~`_watch_pose` の 0.3m/10°/1.0m/60°~~（済 `_WD_SAME_*`・`_WD_OTHER_*`）、~~route 396 行の吸着半径 0.6~~（済 `_STOP_SNAP_M`。スタートの吸着 `_START_SNAP_M` とは用途が別なので別の名前にした）。
+- **判断: 一括では消さない**（今回の削除で 130 本前後に減った。tests・sim・`slam2d_route` の呼び出し側の書き換えが大きく、得るものは名前の整理だけ）。`Alias` が 148 本（部品へ分ける前の名前を tests・sim・route のために残したもの）。
 
 ## 5. 障害物の作り替え（静的な部分経路）の A/B
 
