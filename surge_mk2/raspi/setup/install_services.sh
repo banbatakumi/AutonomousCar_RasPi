@@ -82,13 +82,20 @@ WITH_LOGGER=0
 # 据え切りを続けるとステア MD が過熱するので `temp[2]` を見ておくこと。
 ARM="--allow-arm --max-speed 3.0 --max-steer 0.524"
 MODE="arm 有効"
+# --remove も root が要る（unit・drop-in の削除）ので、引数を見る前に確かめる
+if [ "$(id -u)" -ne 0 ]; then
+  echo "sudo で実行すること" >&2
+  exit 1
+fi
+
 case "${1:-}" in
   --safe)   ARM=""; MODE="arm 封印（DISARM 固定）" ;;
   --with-logger) WITH_LOGGER=1; UNITS+=(surge-logger) ;;
   --remove)
     systemctl disable --now "${UNITS[@]}" surge-logger surge-cam-perception surge-logclean.timer 2>/dev/null || true
     rm -f /etc/systemd/system/surge-*.service /etc/systemd/system/surge-logclean.timer
-    rm -rf /etc/systemd/system/surge-telemetry.service.d /etc/systemd/system/surge-io.service.d
+    # drop-in（io・telemetry の優先度と周波数、知覚系・記録の nice）は unit ごとにある。全部消す
+    rm -rf /etc/systemd/system/surge-*.service.d
     rm -f /etc/udev/rules.d/99-surge-fan.rules
     rm -f /etc/sudoers.d/surge-shutdown
     # logind（RemoveIPC）・NetworkManager（Wi-Fi の省電力）の設定も戻す
@@ -103,11 +110,6 @@ case "${1:-}" in
     echo "削除した"
     exit 0 ;;
 esac
-
-if [ "$(id -u)" -ne 0 ]; then
-  echo "sudo で実行すること" >&2
-  exit 1
-fi
 
 write_unit() {          # write_unit <名前> <説明> <ExecStart の引数> [After...]
   local name=$1 desc=$2 args=$3 after=${4:-}
