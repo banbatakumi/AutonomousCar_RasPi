@@ -38,6 +38,16 @@
   置き換え（`docs/overtake.md`）、`slam2d_route._race` の写しを共通の `_race_drive` に、速度指令を `ref_command` だけに、常に同じ値の hidden 設定
   （`tick`・`us_learn`・`speed_ff`/`speed_fb`・舵の追従の係数・`grip_reline`・自動運転の `launch`・`overtake`・`obstacle_predict` ほか）を削除、追従の既定を MPC に。
   ★Pi の `config/auto.json` に消した設定のキーが残っても読み飛ばす（害は無い）。経路への合流は走り出し・乗り直し・Hybrid A* の後のどれも `_join_back`（作れなければ `join_speed`）の 1 本に。**実機・他車では未確認**
+- **11-28 の試走記録 `surge_20261128_072613` の検証（2026-12-01）**: ヘアピン入口 (3.5, 2.5) の衝突（78.2s）は**タイヤのアンダーステアではなく、
+  Pi の CPU の取り合いで指令が 340ms 止まった**のが主因（77.62〜77.96s。plan_ms 128・「点群が 305/409ms 古い」・telemetry の `:stale`。
+  舵 0.088 のまま 0.7m 直進。`/scan` は途切れていない。load1 は走行中ずっと 6.3〜8.4）。11-29 の `_cross_cap`・余裕の内外分けは
+  plan/tick の中で働くので、この止まりには効かない。定常のアンダーステア（曲率の比 0.93・3m/s 超で 0.88）は学習の K=5.9e-3 で表せている。
+  対処: planning・telemetry を Nice −5、知覚系・logger を +5（`install_services.sh` の drop-in。**Pi 未反映。反映後に各サービスの再起動が要る**）。
+  再現は `sim.bench --stall`（toyota2 `--stall 8.0,2.9,0.3:0.34` で衝突 1）。plan() の作業スレッド化は、tick が SLAM・追従器・学習器の状態を
+  共有していて競合の危険が大きいので見送り（シムでは plan だけが止まり tick が回れば 0.4s まで持つ）。
+  前輪エンコーダの鏡像は**ファームではなくハード**: 生の ADC 値（`front_angle`）で左右同時に反転し、AS5600 の基板（`OtherBoard_V1`）で
+  **DIR（8 番ピン）が未接続**（SDA/SCL も）。左へ 0.35rad 以上切ると 40% の時間で鏡像・右いっぱいは 0%。DIR を GND につなぐのは未（バンビの作業）。
+  確かめは `python3 -m raspi.tools.encoder_mirror <mcap>`
 - **自動運転**: 主力は `slam2d_route`（`slam2d_raceline` を土台に経路選択・経由点）。障害物・他車は `nav/overtake.py`（その瞬間の地図と位置から引く静的な部分経路＋車間の変化率。2026-12-01 に予測つきの計画から置き換えた・Pi 未反映・実機の他車では未確認）、
   抜けない静止物は Hybrid A*。走行中の学習は `raspi/nav/grip.py`（`GripLearner`＝横の上限をタイムで、`LongLearner`＝前後の包絡）と
   `raspi/nav/understeer.py`（アンダーステア勾配 K）。GUI の自動運転モードに「レーシングライン(slam2d)」は無い
