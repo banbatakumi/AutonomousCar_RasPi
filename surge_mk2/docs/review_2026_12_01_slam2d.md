@@ -68,7 +68,7 @@
   `LOCATE_MIN_SCORE_HINTED`/`_ROBUST_HINTED`（`surge_20261114_043625`）、`_SAT_CROSS_FRAC` は `GripConfig.cross_thr` と二重定義。
 - 定数化されていない数値: ~~`_join_cap` の 0.08m/15°~~（済 `_JOINED_*`）、~~`_off_route` の 1.5 倍/1.0s/3 回~~（済 `_REJOIN_*`）、~~`_blend_back` の `max(0.8, 6.0·d0)`~~（消した）、
   ~~`_watch_pose` の 0.3m/10°/1.0m/60°~~（済 `_WD_SAME_*`・`_WD_OTHER_*`）、~~route 396 行の吸着半径 0.6~~（済 `_STOP_SNAP_M`。スタートの吸着 `_START_SNAP_M` とは用途が別なので別の名前にした）。
-- **判断: 一括では消さない**（今回の削除で 130 本前後に減った。tests・sim・`slam2d_route` の呼び出し側の書き換えが大きく、得るものは名前の整理だけ）。`Alias` が 148 本（部品へ分ける前の名前を tests・sim・route のために残したもの）。
+- **判断: 一括では消さない**（今回の削除後も 146 本。行き先の欄が無い・どこからも使われない Alias は無いことを確かめた。tests・sim・`slam2d_route` の呼び出し側の書き換えが大きく、得るものは名前の整理だけ）。`Alias` が 148 本（部品へ分ける前の名前を tests・sim・route のために残したもの）。
 
 ## 5. 障害物の作り替え（静的な部分経路）の A/B
 
