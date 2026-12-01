@@ -28,8 +28,9 @@ NS = 1e9
 def truth_spec(**over) -> VehicleSpec:
     """真値の車（`config/vehicle.toml` を土台に、ステアの癖を `over` で与える）。"""
     base = VehicleSpec.load(DEFAULT_SPEC_PATH)
-    base = replace(base, mu=1.2, steer_servo_hysteresis_rad=0.0, steer_link_hysteresis_rad=0.0,
-                   steer_link_deadband_rad=0.0, understeer_gradient=0.0, yaw_relaxation_m=0.0,
+    base = replace(base, mu=1.2, steer_servo_hysteresis_rad=0.0, steer_load_droop_rad_per_m_s2=0.0,
+                   steer_link_hysteresis_rad=0.0,
+                   steer_link_deadband_rad=0.0, understeer_gradient=0.0, yaw_relaxation_m=0.0, rear_slip_rad_per_m_s2=0.0,
                    steer_rate_limit_rad_s=0.0, yaw_rate_filter_s=0.0)
     return replace(base, **over)
 

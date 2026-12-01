@@ -59,6 +59,15 @@
   掛ける（ヨーレート＝車速×曲率なので、止まった車は回らない）
 - **サーボの定常ゲイン**（`steer_servo_gain`）: 位置ループの定常偏差を表せないと、存在しない
   ヒステリシスとむだ時間の偏りに化けた
+- **横 G による舵の押し戻し**（`steer_load_droop_rad_per_m_s2`）: コーナーでは前輪の横力が舵を中立へ戻す
+  向きに押し（セルフアライニングトルク）、ステア MD の位置制御がそれを保持しきれずに、実舵角が横加速度に
+  比例して指令より中立側で止まる。`steer_actual` に見える。実機 `surge_20261128_072613` の定常の旋回で
+  約 0.003rad/(m/s²)（左右とも）。これが無いとシムでは舵が指令どおりに切れ、カーブで外に膨らむ現象
+  （実機は中央 7.5cm、シムは 1.3cm）が出ない
+- **後輪の横すべり**（`rear_slip_rad_per_m_s2`）: 後輪のタイヤが横力を出すぶん横に滑り、後輪軸の進む向きが
+  車体の向きより旋回の外側へ `横加速度 × これ` だけずれる（横すべり角）。運動学の追従（後輪軸は車体の向きに
+  進む前提）からは見えず、車体が内を向いたまま外へずれて釣り合う。実機 `surge_20261128_072613` の自己位置の
+  軌跡と向きの差で約 0.0155rad/(m/s²)（横 G 4m/s² で 3.6°）
 
 指令は SI で受ける（整数スケールの解釈は `sim/stm32.py` の仕事）。
 """
@@ -132,6 +141,8 @@ class VehicleSpec:
     steer_offset_rad: float = 0.0
     #: サーボのヒステリシス（実舵角が止まる位置の、左右から近づいたときの差）[rad]。0＝無し
     steer_servo_hysteresis_rad: float = 0.0
+    #: 横 G による舵の押し戻し [rad/(m/s²)]（実舵角が `横加速度 × これ` だけ中立側で止まる。モジュール docstring）。0＝無し
+    steer_load_droop_rad_per_m_s2: float = 0.0
     #: リンクのガタ（タイヤ角の、左右から切ったときの差）と中立付近の不感帯の幅 [rad]。0＝無し
     steer_link_hysteresis_rad: float = 0.0
     steer_link_deadband_rad: float = 0.0
@@ -168,6 +179,8 @@ class VehicleSpec:
     #: タイヤの緩和長 [m]: 舵を切ってから曲率がついてくるまでの**走行距離**での遅れ
     #: （横力が立ち上がるまでタイヤが転がる距離）。時間にすると低速ほど長い。0＝即座に追従
     yaw_relaxation_m: float = 0.0
+    #: 後輪の横すべり角 [rad/(m/s²)]（後輪軸の進む向き = 車体の向き − 横加速度 × これ。モジュール docstring）。0＝無し
+    rear_slip_rad_per_m_s2: float = 0.0
     #: STM32 が `yaw_rate` に掛けているローパス（IMUのDLPF等）の時定数 [s]。観測専用。0＝無し
     yaw_rate_filter_s: float = 0.0
     #: 曲率の2次遅れ（車体の慣性とタイヤの横力による振動的なヨー応答）の固有角振動数 [rad/s]と
@@ -232,6 +245,7 @@ class VehicleSpec:
             steer_gain_cubic=dyn.get("steer_gain_cubic", 0.0),
             steer_offset_rad=dyn.get("steer_offset_rad", 0.0),
             steer_servo_hysteresis_rad=sim_only.get("steer_servo_hysteresis_rad", 0.0),
+            steer_load_droop_rad_per_m_s2=sim_only.get("steer_load_droop_rad_per_m_s2", 0.0),
             steer_link_hysteresis_rad=sim_only.get("steer_link_hysteresis_rad", 0.0),
             steer_link_deadband_rad=sim_only.get("steer_link_deadband_rad", 0.0),
             understeer_gradient=sim_only.get("understeer_gradient", 0.0),
@@ -244,6 +258,7 @@ class VehicleSpec:
             speed_kf_lag_s=dyn.get("speed_kf_lag_s", 0.0),
             speed_ff_filter_s=dyn.get("speed_ff_filter_s", dflt.speed_ff_filter_s),
             yaw_relaxation_m=sim_only.get("yaw_relaxation_m", 0.0),
+            rear_slip_rad_per_m_s2=sim_only.get("rear_slip_rad_per_m_s2", 0.0),
             yaw_rate_filter_s=sim_only.get("yaw_rate_filter_s", 0.0),
             yaw_natural_freq_rad_s=dyn.get("yaw_natural_freq_rad_s", 0.0),
             yaw_damping=dyn.get("yaw_damping", 1.0),
@@ -337,7 +352,8 @@ class DriveInput:
 
 
 class SteerServo:
-    """ステアサーボ: 参照舵角 → むだ時間 → ×定常ゲイン → 1次遅れ → 物理的な角速度上限 → ヒステリシス → 実舵角。
+    """ステアサーボ: 参照舵角 → むだ時間 → ×定常ゲイン − 横 G の押し戻し → 1次遅れ → 物理的な角速度上限
+    → ヒステリシス → 実舵角。
 
     ステアの校正は `tools/calib/simsteer.py` でこの `VehicleModel` を真値として確かめる。
 
@@ -347,8 +363,11 @@ class SteerServo:
     """
 
     def __init__(self, dead_time_s: float, tau_s: float, rate_cap: float,
-                 initial: float = 0.0, hysteresis_rad: float = 0.0, gain: float = 1.0) -> None:
+                 initial: float = 0.0, hysteresis_rad: float = 0.0, gain: float = 1.0,
+                 load_droop: float = 0.0) -> None:
         self.dead_time_s = dead_time_s
+        #: 横 G による押し戻し [rad/(m/s²)]（`VehicleSpec.steer_load_droop_rad_per_m_s2`）
+        self.load_droop = load_droop
         #: 位置ループの定常ゲイン（`VehicleSpec.steer_servo_gain`）
         self.gain = gain
         self.tau_s = tau_s
@@ -364,7 +383,8 @@ class SteerServo:
         #: (入力が始まった時刻, 値)
         self._hist: deque[tuple[float, float]] = deque([(-math.inf, initial)])
 
-    def step(self, ref: float, dt: float) -> float:
+    def step(self, ref: float, dt: float, a_lat: float = 0.0) -> float:
+        """:param a_lat: 今の横加速度 [m/s²]（左が正。舵と同じ向きの横力が舵を中立へ押し戻す）"""
         hist = self._hist
         if ref != hist[-1][1]:
             hist.append((self.t, ref))
@@ -373,7 +393,7 @@ class SteerServo:
             hist.popleft()
         u = hist[0][1]
         self.t += dt
-        self._z = self.lag_step(self._z, u * self.gain, dt, self.tau_s, self.rate_cap)
+        self._z = self.lag_step(self._z, u * self.gain - self.load_droop * a_lat, dt, self.tau_s, self.rate_cap)
         # 止まる位置は、近づいてきた側に幅の半分だけ手前（静止摩擦で位置制御が押し切れない）
         self.actual = backlash(self.actual, self._z, self.hysteresis_rad) \
             if self.hysteresis_rad > 0 else self._z
@@ -727,7 +747,7 @@ class VehicleModel:
         sp = self.spec
         self._servo = SteerServo(sp.dead_time_s, sp.tau_steer_s, sp.steer_rate_limit_rad_s,
                                  hysteresis_rad=sp.steer_servo_hysteresis_rad,
-                                 gain=sp.steer_servo_gain)
+                                 gain=sp.steer_servo_gain, load_droop=sp.steer_load_droop_rad_per_m_s2)
         self._link = SteerLink(sp.steer_link_hysteresis_rad, sp.steer_link_deadband_rad)
         #: リンクを通した後のタイヤ角（曲率はこれで決まる）
         self.steer_wheel = 0.0
@@ -778,7 +798,7 @@ class VehicleModel:
             self.steer_ref += max(-r, min(r, target - self.steer_ref))
         else:
             self.steer_ref = target
-        self.steer_actual = self._servo.step(self.steer_ref, dt)
+        self.steer_actual = self._servo.step(self.steer_ref, dt, self.speed * self.yaw_rate)
         self.steer_wheel = self._link.step(self.steer_actual)
 
         # ── 速度 ──
@@ -840,8 +860,10 @@ class VehicleModel:
         else:
             self.yaw_rate_measured = self.yaw_rate
         self.yaw = (self.yaw + self.yaw_rate * dt + math.pi) % (2 * math.pi) - math.pi
-        self.x += self.speed * math.cos(self.yaw) * dt
-        self.y += self.speed * math.sin(self.yaw) * dt
+        # 後輪軸の進む向きは、横すべり角のぶん車体の向きより旋回の外側（横加速度と逆向き）
+        course = self.yaw - sp.rear_slip_rad_per_m_s2 * self.speed * self.yaw_rate
+        self.x += self.speed * math.cos(course) * dt
+        self.y += self.speed * math.sin(course) * dt
 
         # 前輪の走行距離は 1/cos(δ) 倍（`uart_protocol.md` §5.3 の射影の逆）
         d_front = abs(self.speed) * dt / max(0.1, math.cos(self.steer_actual))
