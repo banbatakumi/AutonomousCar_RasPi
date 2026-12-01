@@ -497,6 +497,10 @@ def plan(path: RaceLine, index: int, pose: tuple[float, float, float], v_now: fl
             k = int(np.argmin(np.abs(s_full - 0.5 * (tr.s_lo + tr.s_hi))))
             u = _along_u(tr.src, nrm[full[k]])
             tracks.append(tr._replace(u=u, moving=u >= MOVING_MIN_SPEED))
+    # 経路に沿って近い順に並べる。`_collide` の「当たる最初の障害物」は並びの先頭から数えるので、`lead`（付いていく・
+    # 止まる相手）が線の上でいちばん近い物になる。★障害物は点の数の多い順に届く（`obstacles.detect`）ので、並べないと
+    # 遠くの大きな物が `lead` になり、"blocked" のとき近い物の手前で減速しなかった（`Slam2dRaceLine._overtake_hit`）
+    tracks.sort(key=lambda tr: tr.s_lo)
 
     start = (d_act, d1_act, 0.0)
     x_prev = None

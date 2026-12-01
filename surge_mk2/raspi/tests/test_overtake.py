@@ -185,6 +185,17 @@ class TestClosingRate(unittest.TestCase):
         self.assertEqual(res.status, "blocked")
         self.assertAlmostEqual(res.lead.u, 5.0, delta=0.05)
 
+    def test_lead_is_the_nearest_obstacle_on_the_line(self):
+        """線の上に複数居るとき、付いていく・止まる相手（`lead`）は経路に沿っていちばん近い物。★障害物は点の数の
+        多い順に並ぶ（`obstacles.detect`）ので、遠くの大きな物が先に来ても近い物を返す（遠い物を返すと、
+        "blocked" のとき近い物の手前で減速しない — `Slam2dRaceLine._overtake_hit`）。"""
+        near = _at(self.path, 1.5, vx_along=5.0)
+        far = _at(self.path, 4.0, r=0.3)
+        for obs in ([far, near], [near, far]):
+            res = _plan(self.path, obs, half=0.25)
+            self.assertIsNotNone(res.lead)
+            self.assertIs(res.lead.src, near)
+
     def test_slower_car_is_stretched_by_the_closing_rate(self):
         """前を進む相手は、追いつくまでに進むぶん先まで塞ぐ。抜き切るまで横に居る（戻るのが静止物より先）。"""
         a = _plan(self.path, [_at(self.path, 3.0)])
