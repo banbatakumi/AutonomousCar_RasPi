@@ -61,9 +61,9 @@
 
 ## 4. 場当たりの状態・定数
 
-- `getattr(self, "...", 既定)` で持つ状態が部品（`raceline_parts`）の外にある: `_wd_since`・`_wd_job`・`_kidnap_suspect`・`_tilt_n`・
+- **済**（`WatchState` に移した。`_grip_save` の 2 つは初期化前に呼ばれうるので残す）`getattr(self, "...", 既定)` で持つ状態が部品（`raceline_parts`）の外にある: `_wd_since`・`_wd_job`・`_kidnap_suspect`・`_tilt_n`・
   `wd_switches`・`_wd_scorer_seq`・`_reloc_race`・`_crawl_left`・`_loc_fine`・`_grip_name`。`reset` 漏れの温床。
-- `_WORKER_IS_PROCESS` は書くだけで読まれていない。
+- **済** `_WORKER_IS_PROCESS` は書くだけで読まれていない。
 - 1 か所でしか使わない特定事象合わせの定数: `_GRIP_SAT_HOLD_S`/`_CLEAR_M`/`_GROW_M`（`surge_20261031_053025`）、
   `LOCATE_MIN_SCORE_HINTED`/`_ROBUST_HINTED`（`surge_20261114_043625`）、`_SAT_CROSS_FRAC` は `GripConfig.cross_thr` と二重定義。
 - 定数化されていない数値: `_join_cap` の 0.08m/15°、`_off_route` の 1.5 倍/1.0s/3 回、`_blend_back` の `max(0.8, 6.0·d0)`、

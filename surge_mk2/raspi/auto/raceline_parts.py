@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from .park_to_point import ParkToPoint
 
 __all__ = ["Alias", "AvoidState", "DetourState", "FollowState", "GripState", "LapCounter", "LineState",
-           "LocateState", "MapPublish", "MapState", "ObstacleState", "RouteCache", "SafetyState"]
+           "LocateState", "MapPublish", "MapState", "ObstacleState", "RouteCache", "SafetyState", "WatchState"]
 
 
 class Alias:
@@ -209,6 +209,31 @@ class LocateState(_Part):
     locate_pose: tuple[float, float, float] | None = None
     #: `on_disengage` の種の周りを探す半径 [m]。解いてから止まるまでに転がる分（None = 既定）
     locate_seed_r: float | None = None
+
+
+@dataclass
+class WatchState(_Part):
+    """走行中の自己位置の見張り（全域の照合で取り違えを直す `_watch_pose`・傾き・見失いからの這い進み）の状態。"""
+
+    #: 走行中に見失って特定し直した（再特定の後の RACE）
+    reloc_race: bool = False
+    #: 見失った後、止まらずに這って進んでよい残りの距離 [m]
+    crawl_left: float = 0.0
+    #: 連れ去り（持ち上げて置き直された）の疑い
+    kidnap_suspect: bool = False
+    #: 車体の傾きが続いた周期数
+    tilt_n: int = 0
+    #: 全域の照合の計算（`globalmatch.MatchJob`）と、前に始めてからの経過 [s]
+    wd_job: object | None = None
+    wd_since: float = 0.0
+    #: 全域の照合の候補の採点器と、その地図の版
+    wd_scorer: object | None = None
+    wd_scorer_seq: int | None = None
+    #: 全域の照合で姿勢を直した回数（`sim.bench` が読む）と、その注記
+    wd_switches: int = 0
+    wd_note: str = ""
+    #: 自己位置の探索が細かい段に入っているか（`_locate`）
+    loc_fine: bool = False
 
 
 @dataclass

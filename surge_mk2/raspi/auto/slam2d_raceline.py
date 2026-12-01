@@ -57,7 +57,8 @@ from .base import CMD_HZ, ParamSpec, Planner
 from .follow_the_gap import FollowTheGap
 from .park_to_point import ParkToPoint
 from .raceline_parts import (Alias, AvoidState, DetourState, FollowState, GripState, LapCounter, LineState,
-                             LocateState, MapPublish, MapState, ObstacleState, RouteCache, SafetyState)
+                             LocateState, MapPublish, MapState, ObstacleState, RouteCache, SafetyState,
+                             WatchState)
 
 __all__ = ["Slam2dRaceLine"]
 
@@ -695,11 +696,10 @@ def mpc_config(p: dict[str, float], vehicle) -> MPCConfig:
 #   - 子は優先度を下げる（計画と SLAM のコアを奪わない）
 #   - プロセスを作れない環境ではスレッドに落ちる（走れないよりは遅い方がよい）
 #   - planner ごとに作らず使い回す（起動に約 1 秒かかる。同時に走る planner は 1 つ）
-#   - 仕上げの計算（ライン・道路グラフ。数秒〜十数秒）と、**急ぎの計算**（障害物を避ける線の
-#     引き直し・停止経路。数十〜数百ms）は別のワーカーに分ける。1本だと急ぎが仕上げの後ろに
+#   - 仕上げの計算（ライン・道路グラフ。数秒〜十数秒）と、**急ぎの計算**（停止経路。
+#     数十〜数百ms）は別のワーカーに分ける。1本だと急ぎが仕上げの後ろに
 #     並び、止まれる速度まで減速しながら待つ羽目になる（`submit_job(urgent=True)`）
 _WORKERS: dict[bool, Executor] = {}
-_WORKER_IS_PROCESS = False
 
 
 def _worker_init() -> None:
@@ -738,7 +738,6 @@ def kill_worker(urgent: bool) -> None:
 
 def worker_pool(urgent: bool = False) -> Executor:
     """重い計算を投げる先（仕上げ用と急ぎ用に1つずつを使い回す。上のコメント）。"""
-    global _WORKER_IS_PROCESS
     if urgent not in _WORKERS:
         try:
             if os.environ.get("SURGE_LINE_WORKER", "process") != "process":
@@ -746,12 +745,10 @@ def worker_pool(urgent: bool = False) -> Executor:
             _WORKERS[urgent] = ProcessPoolExecutor(
                 max_workers=1, mp_context=multiprocessing.get_context("spawn"),
                 initializer=_worker_init)
-            _WORKER_IS_PROCESS = True
         except (OSError, ValueError, ImportError) as e:
             print(f"# ライン生成を別プロセスで回せない（{e}）。スレッドで回す——計算中は plan() が"
                   "待たされる", file=sys.stderr, flush=True)
             _WORKERS[urgent] = ThreadPoolExecutor(max_workers=1, thread_name_prefix="line")
-            _WORKER_IS_PROCESS = False
         atexit.register(_shutdown_worker)
     return _WORKERS[urgent]
 
@@ -1081,6 +1078,19 @@ class Slam2dRaceLine(Planner):
     _locate_pose = Alias("_locc", "locate_pose")
     _locate_seed_r = Alias("_locc", "locate_seed_r")
 
+    # 走行中の自己位置の見張り（`WatchState`）
+    _reloc_race = Alias("_watchc", "reloc_race")
+    _crawl_left = Alias("_watchc", "crawl_left")
+    _kidnap_suspect = Alias("_watchc", "kidnap_suspect")
+    _tilt_n = Alias("_watchc", "tilt_n")
+    _wd_job = Alias("_watchc", "wd_job")
+    _wd_since = Alias("_watchc", "wd_since")
+    _wd_scorer = Alias("_watchc", "wd_scorer")
+    _wd_scorer_seq = Alias("_watchc", "wd_scorer_seq")
+    wd_switches = Alias("_watchc", "wd_switches")
+    _wd_note = Alias("_watchc", "wd_note")
+    _loc_fine = Alias("_watchc", "loc_fine")
+
     # 障害物の検出・止まる/抜ける判断（`ObstacleState`）
     _obs_free = Alias("_obsc", "obs_free")
     _obs_near = Alias("_obsc", "obs_near")
@@ -1180,6 +1190,7 @@ class Slam2dRaceLine(Planner):
         self._avoidc = AvoidState()
         self._followc = FollowState()
         self._locc = LocateState()
+        self._watchc = WatchState()
         self._obsc = ObstacleState()
         self._routec = RouteCache()
         self._safec = SafetyState()
@@ -1227,18 +1238,13 @@ class Slam2dRaceLine(Planner):
 
     def reset(self) -> None:
         self.phase = EXPLORE
-        self._reloc_race = False
-        self._crawl_left = 0.0
-        self._kidnap_suspect = False
-        self._wd_job = None
-        self._wd_since = 0.0
-        self._wd_note = ""
         # 部品を宣言どおりの初期値へ戻す（ワーカーの計算は下の `_drop_job` で取り消す）
         self._lapc.reset()
         self._mapc.reset()
         self._avoidc.reset()
         self._followc.reset()
         self._locc.reset()
+        self._watchc.reset()
         self._obsc.reset()
         self._routec.reset()
         self._safec.reset()
@@ -1413,7 +1419,7 @@ class Slam2dRaceLine(Planner):
         書かせないため。
         """
         mapstore.clear_grip(name)
-        if name != getattr(self, "_grip_name", ""):
+        if name != self._grip_name:
             return
         self._grip_name = ""
         self._grip_load(name)
@@ -1998,7 +2004,7 @@ class Slam2dRaceLine(Planner):
         段: 動いていれば待つ → 解く直前の姿勢で照合（1回だけ）→ 粗探索 → 候補を1周期に1つ仕上げる
         → 仕上げた候補から決める。
         """
-        crawl = getattr(self, "_crawl_left", 0.0)
+        crawl = self._crawl_left
         if crawl > 0.0:
             return self._locate_crawl(st, scan, p)
         if self._locate_wait_still(st):
@@ -2113,7 +2119,7 @@ class Slam2dRaceLine(Planner):
         #   仕上げるとはっきり差がつく（`slam2d/core/localize.py`参照）。
         #   1候補の仕上げは Pi で数十ms かかるので **1周期に1候補**（まとめると
         #   指令が `cmd_deadman_ms` を超えて途切れる。停止中なので点群は変わらない）
-        fine = getattr(self, "_loc_fine", False)
+        fine = self._loc_fine
         for _ in range(_LOCATE_REFINE_PER_CYCLE if fine else 1):
             if not self._loc_cands:
                 break
@@ -2138,7 +2144,7 @@ class Slam2dRaceLine(Planner):
             st.reason = "自己位置の候補を仕上げられなかった"
             return st
         best, why = pick_locate(scored, hinted=self._loc_hint is not None or seeded)
-        if why in ("ambiguous", "low") and self._engaged and getattr(self, "_reloc_race", False):
+        if why in ("ambiguous", "low") and self._engaged and self._reloc_race:
             # 走行の途中で見失った: クリックを待たず、少し這って見える物を変えてから探し直す
             self._locate_seed = None
             self._crawl_left = _CRAWL_M
@@ -3295,7 +3301,7 @@ class Slam2dRaceLine(Planner):
         # 実機で手に持つと、LiDAR は傾いて床や天井を拾うので空にはならない。車体の傾きで見る
         vs = self._last_vs
         tilted = vs is not None and max(abs(vs.pitch), abs(vs.roll)) > _TILT_RAD
-        self._tilt_n = getattr(self, "_tilt_n", 0) + 1 if tilted else 0
+        self._tilt_n = self._tilt_n + 1 if tilted else 0
         if self._tilt_n >= _TILT_CYCLES:
             self._kidnap_suspect = True
 
@@ -3310,8 +3316,8 @@ class Slam2dRaceLine(Planner):
         if not gm_mod.available() or self.phase != RACE:
             self._wd_job = None
             return False
-        self._wd_since = getattr(self, "_wd_since", 0.0) + self._dt
-        job = getattr(self, "_wd_job", None)
+        self._wd_since += self._dt
+        job = self._wd_job
         if job is None:
             suspicious = (u.lost or u.score < p["min_score"] + 0.1 or self.slam.filter_doubt
                           or self.slam.dropped_ratio > _WD_DROPPED)
@@ -3352,7 +3358,7 @@ class Slam2dRaceLine(Planner):
         if ref is None or ref.inlier < p["min_score"]:
             return False
         g = self.slam.grid
-        if getattr(self, "_wd_scorer_seq", None) != g.seq:
+        if self._wd_scorer_seq != g.seq:
             self._wd_scorer, self._wd_scorer_seq = LocateScorer(g), g.seq
         scored = [(locate_score(r), locate_score_robust(self._wd_scorer.fit(self._wd_pts, r.pose, self.slam.lidar_xy)), r)
                   for r in (ref, ref_cur) if r is not None]
@@ -3367,7 +3373,7 @@ class Slam2dRaceLine(Planner):
         bx, by, byaw = ref.pose
         cb, sb = math.cos(byaw), math.sin(byaw)
         self.slam.set_pose(bx + cb * dx - sb * dy, by + sb * dx + cb * dy, byaw + dyaw)
-        self.wd_switches = getattr(self, "wd_switches", 0) + 1
+        self.wd_switches += 1
         self._begin_race(st)
         st.pose_x, st.pose_y, st.pose_yaw = self.slam.pose
         self._wd_note = (f"自己位置を全域の探索で直した（{math.hypot(bx - x0, by - y0):.1f}m 離れた姿勢へ。"
@@ -3394,7 +3400,7 @@ class Slam2dRaceLine(Planner):
         # ★ 何も見えない点群（持ち上げられた）の後の見失いは、車を置き直された疑い。推測航法の姿勢は当てに
         #   ならないので続行せず止まって探す（基準値では続行の 1.5 秒で壁に当たっていた）
         if (self._joined and p["coast_s"] > 0.0 and self._coast_t <= p["coast_s"]
-                and not getattr(self, "_kidnap_suspect", False)):
+                and not self._kidnap_suspect):
             return True
         st.reason = (f"自己位置が信用できない（一致度 {st.match_score:.2f} < "
                      f"{p['min_score']:.2f}"
