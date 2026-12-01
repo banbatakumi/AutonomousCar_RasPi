@@ -40,8 +40,8 @@
 | `speed_preview` | note は「前倒し 0 のときだけ」だが、開いた経路（停止点へ向かう）と `e2e_fusion` でも効く | **済**（定数 `_SPEED_PREVIEW_S`） |
 | `tick` | hidden・常に 1 | **済**（削除） |
 | `us_learn` | hidden・常に 1 | **済**（削除、常に有効） |
-| `grip_reline` | hidden・既定 0、note 自身が「遅くなる」 | 一式を削除（`_grip_line_kw`・`_grip_worse`・`_grip_line_stale` 後半・route の `_cache_key` の項） |
-| `launch` | 既定 0、「手動操作でだけ使う方針（2026-10-10）」 | 自動運転側を削除（`_launch_ok`・`_LAUNCH_*`） |
+| `grip_reline` | hidden・既定 0、note 自身が「遅くなる」 | **済**（一式を削除。`_cache_key` の項は写しを無効にしないため `False` で残した） |
+| `launch` | 既定 0、「手動操作でだけ使う方針（2026-10-10）」 | **済**（自動運転側を削除。手動の `launch` は残る） |
 | `steer_ff`・`delay_trim`・`mpc_*`・`look_*` | hidden・既定のまま | **済**（MPC は `MPCConfig` の既定、Pure Pursuit は定数） |
 | `obstacle_predict`・`overtake`・`avoid_speed`・`avoid_len_min` | 障害物の旧方式 | **済**（§5.1） |
 

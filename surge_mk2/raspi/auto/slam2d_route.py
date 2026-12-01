@@ -529,15 +529,13 @@ class Slam2dRoute(Slam2dRaceLine):
         #: 今の計算が仕上げ込みなら、その条件の指紋（できたら地図の横へ写しを書く、`_poll`）
         self._job_cache_key = ""
         #: 今の計算に渡した学習値（`None` = 同定値で引く）。写しと一緒に残す
-        self._job_grip: tuple | None = None
 
     def plan(self, scan: Scan, vs: VehicleState | None,
              p: dict[str, float], dt: float) -> AutoState:
         self._p = p
         # ★ 速度・経路の設定が変わったら作り直す。できた版へは `_install` が乗れる場所で移る
         if (self._graph is not None and self._built_key is not None
-                and (self._line_key(p) != self._built_key
-                     or (self._job is None and self._race_started and self._grip_line_stale()))):
+                and self._line_key(p) != self._built_key):
             # `graph_margin` が変わったら道路グラフから作り直す（通れる道そのものが変わる）
             same_graph = float(p["graph_margin"]) == self._built_key[-1]
             self._submit(graph=self._graph if same_graph else None)
@@ -623,15 +621,15 @@ class Slam2dRoute(Slam2dRaceLine):
 
         ★ **学習した値そのものは入れない。** 値は走るたびに少しずつ変わるので、入れると写しが当たらず、
         起動のたびに仕上げ前の線で 2 周走った（会場の試走 `surge_20261031_055134`・`061401`: Pi の走行中は
-        仕上げに約 35 秒かかり 12.5/12.3s → 10.1s）。写しには引いたときの値を一緒に持たせ（`_job_grip`）、
-        読んだ後に値が 3% 以上違えば、走りながらいつもどおり引き直す（`_grip_line_stale`）。
+        仕上げに約 35 秒かかり 12.5/12.3s → 10.1s）。ラインは同定値で引く（学習値で引き直す `grip_reline` は 2026-12-01 に消した。
+        鍵の `False` はその名残で、保存済みの写しを無効にしないため残す）。
         """
         g = self.slam.grid
         h = hashlib.sha256()
         h.update(_CODE_DIGEST.encode())
         h.update(np.ascontiguousarray(g.trinary()).tobytes())
         h.update(repr((g.resolution, tuple(g.origin), self._cfg.to_json(), self._auto_start,
-                       self._auto_wps, self._line_key(p), float(p.get("grip_reline", 0)) > 0,
+                       self._auto_wps, self._line_key(p), False,
                        sorted(_line_kwargs(p, self.vehicle, True, None).items(),
                               key=lambda kv: kv[0]))).encode())
         return h.hexdigest()
@@ -662,7 +660,6 @@ class Slam2dRoute(Slam2dRaceLine):
         if mem is not None and mem[0] == key:
             self._built_key = self._line_key(p)
             self._refine_next = False
-            self._grip_line = mem[3]
             self._install(mem[1])
             self._built_avoid_ver = self._avoid_ver
             if not mem[2]:
@@ -670,19 +667,17 @@ class Slam2dRoute(Slam2dRaceLine):
             return True
         try:
             data = mapstore.load_line_cache(name, key)
-            out, grip = pickle.loads(data) if data else (None, None)
+            out = pickle.loads(data)[0] if data else None      # (経路, 引いたときの学習値。今は常に None)
         except Exception:                  # noqa: BLE001  壊れた写し・前の形式の写しは捨てて作り直す
-            out, grip = None, None
+            out = None
         if not isinstance(out, _BuildOut) or not out.routes:
             return False
         self._built_key = self._line_key(p)
         self._refine_next = False
-        # 引いたときの学習値（`None` = 同定値）。今の値と違えば走りながら引き直す（`_grip_line_stale`）
-        self._grip_line = grip if isinstance(grip, tuple) else None
         self._install(out)
         self._built_avoid_ver = self._avoid_ver        # 写しの指紋は経路の設定ごと（`_cache_key`）
         self._note = "仕上げた経路を地図から読んだ"
-        self._mem_lines = (key, out, True, self._grip_line)
+        self._mem_lines = (key, out, True, None)
         return True
 
     def _save_cached_lines(self, out: _BuildOut, key: str, grip: tuple | None) -> None:
@@ -796,11 +791,9 @@ class Slam2dRoute(Slam2dRaceLine):
             None if traj is None else traj.copy(), self._groups_to_build(), dict(p),
             self.vehicle, graph,
             auto_start=self._auto_start,
-            avoid=list(self._cfg.avoid), refine=refine, grip=self._grip_line_kw(),
+            avoid=list(self._cfg.avoid), refine=refine, grip=None,
             parallel=self._may_parallel(), k_us=self._us_k(p),
             auto_fallback=list(self._auto_wps) if self._auto_start is not None else None)
-        self._grip_line = self._grip_learned() if self._grip_line_kw() is not None else None
-        self._job_grip = self._grip_line
 
     def _abort_job(self) -> None:
         """経路の計算を止めて結果を捨てる。走っていればワーカーごと止める（`kill_worker`）。"""
@@ -874,10 +867,10 @@ class Slam2dRoute(Slam2dRaceLine):
                 self._install(out)
                 self._built_avoid_ver = self._job_avoid_ver
                 if not self._job_again and out.routes and not out.errors:
-                    self._mem_lines = (self._job_mem_key, out, self._job_refined, self._job_grip)
+                    self._mem_lines = (self._job_mem_key, out, self._job_refined, None)
                 key, self._job_cache_key = self._job_cache_key, ""
                 if key and not self._job_again:
-                    self._save_cached_lines(out, key, self._job_grip)
+                    self._save_cached_lines(out, key, None)
             if self._job_again:
                 self._job_again = False
                 self._submit(graph=None if self._regraph else self._graph)
@@ -920,15 +913,6 @@ class Slam2dRoute(Slam2dRaceLine):
         self._route_ver += 1
 
     def _install(self, out: _BuildOut) -> None:
-        if self._grip_line is not None:
-            # 学習値で引き直した版。曲がり切れない区間が増えた経路は、今の版のまま使う（`_grip_worse`）
-            for k, line in list(out.routes.items()):
-                old = self._routes.get(k)
-                if old is not None and self._grip_worse(old, line):
-                    out.routes[k] = old
-                    for src, dst in ((self._route_cls, out.centerlines), (self._route_paths, out.paths)):
-                        if k in src:
-                            dst[k] = src[k]
         self._graph = out.graph
         self._routes, self._route_cls, self._route_err = out.routes, out.centerlines, out.errors
         self._route_paths = out.paths

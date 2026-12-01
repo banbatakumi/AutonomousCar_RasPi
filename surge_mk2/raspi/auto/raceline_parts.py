@@ -174,8 +174,6 @@ class FollowState(_Part):
     #: 経路から外れて止まっている時間 [s] と、乗り直した回数（`_off_route`）
     off_t: float = 0.0
     rejoins: int = 0
-    #: 止まってから経路の速度に届くまで（＝発進の間）True（`_launch_ok`）
-    launch_armed: bool = False
     #: 直近の `plan()` の経過 [s]
     dt: float = 0.0
 
@@ -346,8 +344,6 @@ class GripState(_Part):
     grip_on: bool = False
     #: 読み込んだ地図の名前（学習した横グリップの保存先）
     grip_name: str = ""
-    #: 今のラインを引いたときの学習値 `(横, 加速, 減速)`（`None` = 同定値で引いた、`_grip_line_stale`）
-    grip_line: tuple | None = None
     #: 学習を止めている理由（空 = 学習してよい）と、それを決めた時刻 [ns]
     grip_gate: str = "走行していない"
     grip_gate_t: int = 0

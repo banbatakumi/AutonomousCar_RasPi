@@ -677,18 +677,14 @@ class TestSlam2dRoutePlanner(unittest.TestCase):
         finally:
             pl.close()
 
-    def test_lines_drawn_with_learned_grip_are_cached_on_disk(self):
-        # 学習値で引いた仕上げ済みの線もファイルに残し、学習値が少し違っても起動直後から使う
-        # （会場の試走: 写しが当たらず、起動のたびに仕上げ前の線で 2 周走った）
+    def test_cached_lines_survive_a_change_in_the_learned_grip(self):
+        # 仕上げ済みの線はファイルに残し、学習値が違っても起動直後から使う（ラインは同定値で引く。
+        # 会場の試走: 写しが当たらず、起動のたびに仕上げ前の線で 2 周走った）
         from raspi.auto.slam2d_route import Slam2dRoute
-
-        def learned(pl, lv):
-            pl._grip_learned = lambda: lv
-            pl._grip_line_kw = lambda: dict(a_lat=lv[0], a_grip=lv[0], a_accel=lv[1], a_brake=lv[2])
 
         pl = Slam2dRoute()
         try:
-            learned(pl, (2.5, 2.4, 2.2))
+            pl._grip_learned = lambda: (2.5, 2.4, 2.2)
             pl.request_load("m")
             self._wait(pl)
             self.assertTrue(pl._routes)
@@ -696,11 +692,10 @@ class TestSlam2dRoutePlanner(unittest.TestCase):
             pl.close()
         pl = Slam2dRoute()
         try:
-            learned(pl, (2.6, 2.4, 2.2))                 # 次の起動では学習値が少し違う
+            pl._grip_learned = lambda: (2.6, 2.4, 2.2)    # 次の起動では学習値が少し違う
             pl.request_load("m")
             self.assertEqual(pl._note, "仕上げた経路を地図から読んだ")
             self.assertIsNone(pl._job)                  # 仕上げ前の線から作り直さない
-            self.assertEqual(pl._grip_line, (2.5, 2.4, 2.2))   # 引いたときの値（違えば走りながら引き直す）
             self.assertEqual(pl._built_avoid_ver, pl._avoid_ver)
         finally:
             pl.close()

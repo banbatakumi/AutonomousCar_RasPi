@@ -128,8 +128,6 @@ _JOIN_MIN_CLEAR = 0.03
 #: 引き直したラインへ乗り移ってよい、今の姿勢とのずれ（横 [m]・向き [rad]、`_try_adopt_line`）
 _ADOPT_DIST = 0.04
 _ADOPT_YAW = math.radians(6.0)
-#: ローンチコントロールを要求する舵角の上限 [rad]（約7°。これより切っている発進は速度PIに任せる）
-_LAUNCH_STEER_MAX = 0.12
 #: 経路から「ずれた側の壁からの余裕 × `_SAT_CROSS_FRAC`」以上外れているとき、目標速度を今の速度の `_SAT_SLOW` 倍
 #: （`v_min` が下限）に抑える（`_cross_cap`）。速度を落とすと同じ舵でよく曲がる（アンダーステアは v² で効く）。
 #: ★ しきい値は壁からの余裕に合わせる。ラインは頂点や出口で壁から余裕ぶんの所を通るので、それ以上ずれたら
@@ -167,10 +165,6 @@ def steer_sat_hold(sat_ns: int, sat_cross: float, sat: bool, cross: float, t_ns:
         return 0, sat_cross
     return sat_ns, sat_cross
 _SAT_SLOW = 0.8
-#: 車速がこれ未満になったら「発進」と見なし、次に経路の速度へ届くまでローンチコントロールを要求する [m/s]
-_LAUNCH_ARM_SPEED = 0.3
-#: 車速が経路の速度のこれだけ手前に届いたら発進は終わり [m/s]
-_LAUNCH_DONE_GAP = 0.1
 
 #: 地図と経路の刻み・広さ（狭い分離帯コースを想定）
 MAP_RES = 0.025
@@ -900,13 +894,6 @@ class Slam2dRaceLine(Planner):
         ParamSpec(group=GROUP_SPEED, key="v_min", label="最低速度", min=0.1, max=1.0, default=0.35,
                   step=0.05, unit="m/s", note="いちばんきついコーナーでもこれ以下にしない"),
 
-        ParamSpec(group=GROUP_SPEED, key="launch", kind="bool", label="ローンチコントロール", min=0, max=1, step=1,
-                  default=0, unit="",
-                  note="★1で、発進（止まってから経路の速度に届くまで）を STM32 のローンチコントロールで行う"
-                       "（目標速度のランプと速度PIを迂回し、全開＋TCで経路の速度まで加速。PIの立ち上がり"
-                       "ぶん約0.2秒早い）。経路に乗っていて、前が空いていて、舵がほぼ真っすぐのときだけ"
-                       "要求する。既定は 0（速度PIで発進）——今は手動操作でだけ使う方針（2026-10-10）"),
-
         ParamSpec(group=GROUP_STEER, key="ctrl_mode", kind="choice", choices=("Pure Pursuit", "MPC"), label="追従方式", min=0, max=1,
                   step=1, default=1, unit="",
                   note="★1で舵をMPC（経路座標の線形化自転車モデル＋舵レート制約、`nav/mpc.py`。重みは `MPCConfig` の既定値）"
@@ -1010,11 +997,6 @@ class Slam2dRaceLine(Planner):
         ParamSpec(group=GROUP_GRIP, key="grip_max", show_if={"grip_learn": (1.0,)}, label="上げてよい上限", min=2.0, max=8.0, step=0.1,
                   default=6.0, unit="m/s²",
                   note="学習で横の限界をここより上げない"),
-        ParamSpec(group=GROUP_GRIP, key="grip_reline", hidden=True, label="学習値でラインを引き直す",
-                  min=0, max=1, step=1, default=0, unit="",
-                  note="★1 = 学習が落ち着いたら、学習した限界でラインを引き直して乗り移る。既定は 0: "
-                       "シムで衝突は出なくなった（15 本）が、路面によって遅くなる（μ0.70 で −1〜2%、"
-                       "μ0.30 で +2.5%）。`PROGRESS.md` 2026-10-12 夜の節"),
         ParamSpec(group=GROUP_GRIP, key="grip_down_only", kind="bool", show_if={"grip_learn": (1.0,)},
                   label="下げる方向だけ許す", min=0, max=1, step=1,
                   default=0, unit="",
@@ -1082,7 +1064,6 @@ class Slam2dRaceLine(Planner):
     _join_ok = Alias("_followc", "join_ok")
     _off_t = Alias("_followc", "off_t")
     _rejoins = Alias("_followc", "rejoins")
-    _launch_armed = Alias("_followc", "launch_armed")
     _dt = Alias("_followc", "dt")
 
     # 保存済み地図の上で自己位置を探す（`LocateState`）
@@ -1170,7 +1151,6 @@ class Slam2dRaceLine(Planner):
     _us_saved = Alias("_gripc", "us_saved")
     _grip_on = Alias("_gripc", "grip_on")
     _grip_name = Alias("_gripc", "grip_name")
-    _grip_line = Alias("_gripc", "grip_line")
     _grip_gate = Alias("_gripc", "grip_gate")
     _grip_gate_t = Alias("_gripc", "grip_gate_t")
     _grip_ax = Alias("_gripc", "grip_ax")
@@ -1445,11 +1425,9 @@ class Slam2dRaceLine(Planner):
             return
         g = self.slam.grid
         self._drop_job("_line_job")
-        kw = self._grip_line_kw()
-        self._grip_line = self._grip_learned() if kw is not None else None
         self._line_job = submit_job(
             _optimize_line, g.trinary().copy(), g.resolution, tuple(g.origin),
-            np.asarray(cl).copy(), dict(p), self.vehicle, True, kw, self._may_parallel(), self._us_k(p))
+            np.asarray(cl).copy(), dict(p), self.vehicle, True, None, self._may_parallel(), self._us_k(p))
         self._line_built = line_key(p)
 
     def _may_parallel(self) -> bool:
@@ -1475,9 +1453,6 @@ class Slam2dRaceLine(Planner):
             self._line_next = job.result()
         except Exception as e:                      # noqa: BLE001  今のラインで走り続ける
             self._load_error = f"ラインを引き直せなかった（今のラインで走る）: {e}"
-            return
-        if self._grip_line is not None and self._grip_worse(self.path, self._line_next):
-            self._line_next = None                  # 学習値で引いた線が曲がり切れない。今の線のまま
             return
         self._load_error = ""
         if self.phase != RACE or self.path is None:
@@ -1649,7 +1624,7 @@ class Slam2dRaceLine(Planner):
         速度を抑えた理由（推測航法・MD の異常・障害物の手前）は、抑えた値を上限として持ち越す。
         """
         path = self._tick_path
-        if (path is None or not st.ready or st.brake or st.launch
+        if (path is None or not st.ready or st.brake
                 or self.phase != RACE):
             return
         # 横グリップの前兆で落とした値は持ち越さない（`tick` が 100Hz の最新の値を直に読む）
@@ -2333,7 +2308,6 @@ class Slam2dRaceLine(Planner):
         if not path.closed:
             return self._race_open_end(st, path, pose, vs, p)
 
-        st.launch = self._launch_ok(st, vs, hit, coasting, md_note, p)
         grip_note = self._grip_end(st, vs, p, path, pp, hit, coasting, md_note)
         st.reason = (f"{self._race_label()}・速度 {st.target_speed:.2f} m/s・"
                      f"横偏差 {pp.cross_track * 100:+.0f}cm"
@@ -2352,7 +2326,7 @@ class Slam2dRaceLine(Planner):
         #   障害物の帯と回避の余裕は新しい値をすぐ使うので表示・線・判定が食い違う）。
         #   できるまでは今のラインで走る
         if (self._line_built is not None and self._line_job is None
-                and (line_key(p) != self._line_built or self._grip_line_stale())):
+                and line_key(p) != self._line_built):
             self._submit_line(p)
         self._try_adopt_line(vs, p)
         self._retime(p)
@@ -2405,29 +2379,6 @@ class Slam2dRaceLine(Planner):
             if path.unknown_short:
                 self._tight_msg += "・★未知を壁とみなすと車体の余裕が足りない所がある"
         return self._tight_msg
-
-    def _launch_ok(self, st: AutoState, vs: VehicleState, hit, coasting: bool, md_note: str,
-                   p: dict[str, float]) -> bool:
-        """ローンチコントロール（`AutoState.launch`）を要求してよいか。
-
-        要求している間、STM32 は `target_speed` が車速より 0.5m/s 以上速い加速を、目標速度のランプと
-        速度PIを迂回して全開＋TC で行う（1回の要求で1回。始める・終える判定は STM32）。
-
-        要求するのは**発進だけ**: 止まった（`_LAUNCH_ARM_SPEED` 未満）あと、経路の速度に届くまで。
-        周回中のコーナーの立ち上がりでは要求しない。全開で加速してよいのは、`target_speed` が経路の
-        速度そのもの（乗り直し・推測航法・障害物・MD の異常で抑えていない）で、舵がほぼ真っすぐの
-        ときだけ——TC が保つスリップ率では横グリップが4割しか残らない。走り出しは経路から外れていて
-        `join_speed` で乗りに行くので、実際に全開になるのは経路に乗った後（STM32 は車速を問わない）。
-        途中で条件が外れれば要求を下ろし、STM32 はその場で速度PIへ戻る。
-        """
-        if abs(vs.speed) < _LAUNCH_ARM_SPEED:
-            self._launch_armed = True
-        if not (p["launch"] > 0 and self._joined and not coasting and hit is None
-                and self._avoid is None and not md_note):
-            return False
-        if vs.speed >= st.target_speed - _LAUNCH_DONE_GAP:
-            self._launch_armed = False
-        return self._launch_armed and abs(st.target_steer) < _LAUNCH_STEER_MAX
 
     def _count_lap(self, path: rl_mod.RaceLine, index: int) -> None:
         """閉じた経路の最寄り点の添字から周回を数える（`slam2d_route` と共通）。
@@ -3617,50 +3568,13 @@ class Slam2dRaceLine(Planner):
             return None
         return dict(a_lat=lv[0], a_grip=lv[0], a_accel=lv[1], a_brake=lv[2])
 
-    def _grip_line_kw(self) -> dict | None:
-        """ラインを引く計算に渡す学習値。`grip_reline` が 0 なら `None`（同定値で引く）。"""
-        if (self._last_p or {}).get("grip_reline", 0) <= 0:
-            return None
-        return self._grip_scalar()
-
     def _lim(self, p: dict[str, float]) -> Limits:
         """今の走りの上限（学習中は学習した値）。"""
         return limits(p, self.vehicle, self._grip_learned())
 
     def _kappa_lim(self, p: dict[str, float]) -> float:
         """今の線が守るべき曲率の上限（`kappa_limit`。ラインを引くときと同じ横の上限・K で測る）。"""
-        kw = self._grip_line_kw()
-        return kappa_limit(p, self.vehicle, None if kw is None else kw.get("a_lat"), self._us_k(p))
-
-    def _grip_worse(self, old: rl_mod.RaceLine | None, new: rl_mod.RaceLine) -> bool:
-        """学習値で引き直した線 `new` が、今の線 `old` より「曲がり切れない区間」が長いか。
-
-        ★ 横の限界を高くして引くと、最小時間へ寄せた結果、車の曲がれる限界を超える所が残ることが
-        ある（真値 0.70 で 4.9m。そこへ乗り換えて壁に当たった、sim.bench）。そういう線は採らない。
-        """
-        if old is None:
-            return False
-        lim = self._kappa_lim(self._last_p or {})
-        return (rl_mod.tight_sections(new.xy, new.closed, lim)[0]
-                > rl_mod.tight_sections(old.xy, old.closed, lim)[0] + 0.05)
-
-    def _grip_line_stale(self) -> bool:
-        """今のラインが、学習した値と違う限界で引いたものか（＝引き直す）。
-
-        学習が落ち着いてから（横が収束し、減速も決まってから。「下げるだけ」のときは保存した
-        値を読んだ時点で）、ラインを引いたときの値と 3% 以上違えば引き直す。値が動いている間は
-        引き直さない（引き直しは数秒かかり、できた線へは乗れる場所で移る）。
-        """
-        lv = self._grip_learned()
-        if lv is None:
-            return self._grip_line is not None  # 学習を切った。同定値の線へ戻す
-        if (self._last_p or {}).get("grip_reline", 0) <= 0:
-            return False
-        g = self._grip
-        if not (g.down_only or (g.converged and g.long.dec_done)):
-            return False
-        built = self._grip_line
-        return built is None or any(abs(a - b) > 0.03 * b for a, b in zip(lv, built))
+        return kappa_limit(p, self.vehicle, None, self._us_k(p))
 
     def _grip_levels(self, path: rl_mod.RaceLine) -> tuple[np.ndarray, np.ndarray] | None:
         """経路の各点の `(求める横加速度, 限界の見積もり)` [m/s²]（学習していなければ `None` = 同定値）。"""

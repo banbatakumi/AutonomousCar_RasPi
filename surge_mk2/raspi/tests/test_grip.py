@@ -884,28 +884,6 @@ class TestPlannerWiring(unittest.TestCase):
         from raspi.auto.slam2d_raceline import FIXED_BRAKE_USE
         self.assertAlmostEqual(pl._lim(off).a_brake, FIXED_BRAKE_USE * pl.vehicle.a_decel_max)
 
-    def test_line_is_redrawn_only_after_learning_settles(self):
-        pl = self.pl
-        p = {**self.p, "grip_learn": 1.0}
-        self._retimed(p)
-        g = pl._grip
-        g.converged = True
-        g.long.settle()
-        pl._last_p = p
-        self.assertFalse(pl._grip_line_stale())         # 既定（`grip_reline` 0）では引き直さない
-        g.converged = False
-        g.long.dec.decisions = 0
-        p = {**p, "grip_reline": 1.0}
-        pl._last_p = p
-        self.assertFalse(pl._grip_line_stale())         # まだ値が動いている
-        g.converged = True
-        g.long.settle()
-        self.assertTrue(pl._grip_line_stale())          # 同定値で引いた線のまま
-        pl._grip_line = pl._grip_learned()
-        self.assertFalse(pl._grip_line_stale())
-        g.map.level *= 1.05
-        self.assertTrue(pl._grip_line_stale())          # 3% 以上変わった
-
     def test_values_are_saved_next_to_the_map_and_reloaded_lower(self):
         pl, ms = self.pl, self.mapstore
         ms.save_map("m", resolution=0.05, origin_x=0.0, origin_y=0.0,
