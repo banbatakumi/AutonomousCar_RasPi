@@ -448,7 +448,7 @@ class LongLearner:
         :param u: 今の場所の計画の横の使い具合（横加速度 ÷ 横の限界）
         :param gate: 空でなければ見ない理由（通常の周回でない・前兆で減速している）
         """
-        cfg, m = self.cfg, self.map
+        cfg = self.cfg
         self._dt, self._t = t - self._t, t
         if v_plan is not None and (a_plan, v_plan) != self._plan[:2]:
             self._plan = (a_plan, v_plan, t)
