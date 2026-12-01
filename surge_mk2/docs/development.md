@@ -138,7 +138,10 @@ sudo journalctl --list-boots                 # 勝手に再起動した形跡を
 sudo bash ~/surge_mk2/raspi/setup/install_services.sh --safe   # arm 封印で入れ直す（反映は --restart-io）
 ```
 
-surge-io は drop-in `surge-io.service.d/10-priority.conf` で `Nice=-10` にしてある。
+優先度は各 unit の drop-in `<unit>.service.d/10-priority.conf` で決めている（`install_services.sh` が書く）:
+surge-io は `Nice=-10`、指令の経路の surge-planning・surge-telemetry は `-5`、知覚系（stereo・arrow-signal・
+cam-e2e・e2e-fusion・stereo-e2e・line-perception・cam-track）と logger は `+5`、camera は 0 のまま
+（11-28 の試走で CPU の取り合いにより指令が 340ms 止まった対策）。
 
 **接続先は常に `surge-mk2.local`**（mDNS）。直結・Wi-Fi の生きている方を自動で選ぶ。
 GUI は `http://surge-mk2.local:8000/`。**Wi-Fi だけで繋いだ Mac では名前が引けなくなることがある**（§8.1）。
