@@ -80,10 +80,6 @@ LOCATED_LOST_CYCLES = 5
 DETOUR = "DETOUR"
 #: 同じ所で Hybrid A* を試す回数の上限（走り出せたら数え直す）
 DETOUR_TRIES = 2
-#: 避ける経路を引くとき、検出した障害物の半径を何倍に扱うか（`_plan_avoid`）
-_OBS_GROW = 1.4
-#: 同じく半径の下限 [m]
-_OBS_MIN_R = 0.12
 #: Hybrid A* で抜けるときの到着の許容。経路に戻れればよいので駐車ほど詰めない
 #: （既定の駐車の許容だと、目標の手前で前後の切り返しを繰り返して終わらなかった）
 _DETOUR_POS_TOL = 0.10
@@ -2677,7 +2673,7 @@ class Slam2dRaceLine(Planner):
         """塞がれていたら止まる。止まっても避けられなければ Hybrid A* で抜ける。止めたら True。
 
         「避ける」が有効なら、**減速して止まるのは開いた経路（停止点へ向かう経路）でも同じ**。
-        横へ避ける・Hybrid A* で抜けるのは閉じた経路だけ（`_plan_avoid`）。開いた経路で
+        横へ避ける（`_overtake_step`）・Hybrid A* で抜けるのは閉じた経路だけ。開いた経路で
         両方とも切ると、`obstacle_stop` が 0（既定）のとき障害物に減速も制動もしない。
         """
         slow_on = p["obstacle_avoid"] > 0
