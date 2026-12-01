@@ -280,7 +280,7 @@ class TestFailsafePowerOff(unittest.TestCase):
         t = 1_000_000_000
         cmd(sim, t, False)
         cmd(sim, t + 10_000_000, True, speed=32000)   # 32 m/s（u16/0.001 で表せる範囲）
-        self.assertLessEqual(sim._input.target_speed, 5.0)
+        self.assertLessEqual(sim._input.target_speed, 6.0)   # DRIVE_MAX_SPEED_M_S
 
 
 class TestBootGates(unittest.TestCase):
