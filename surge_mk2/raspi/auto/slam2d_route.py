@@ -1066,17 +1066,19 @@ class Slam2dRoute(Slam2dRaceLine):
             self.laps = 0
             self._race_clock(vs)               # engage から経った分をこの周期に入れる
 
-        # 学習のゲート（「走行を抑えている」）は、この先で止まる・抑える判断より前に閉じる。
-        # 自己位置が信用できずに止まる周期にも、学習が前の周期の判断のまま見続けないように
-        self._grip_begin(vs, p)
-        coasting = self._localization_ok(st, lost, p)
-        if coasting is None:
-            # 見失って止まっている間も時間の判定は続ける（戻ったときに停止経路ができている）
-            if self.path is not None and self.path.closed:
-                self._maybe_finish(self.slam.pose, vs, p)
-            return st
+        return self._race_drive(st, scan, vs, p, lost)
 
-        pose = self.slam.pose
+    # ── `Slam2dRaceLine._race_drive` のフック ──
+
+    def _race_prepare(self, vs: VehicleState, p: dict[str, float]) -> None:
+        """ラインの引き直しは経路の作り直し（`_cache_key`）が受け持つ。"""
+
+    def _race_lost(self, vs: VehicleState, p: dict[str, float]) -> None:
+        # 見失って止まっている間も時間の判定は続ける（戻ったときに停止経路ができている）
+        if self.path is not None and self.path.closed:
+            self._maybe_finish(self.slam.pose, vs, p)
+
+    def _race_path(self, vs: VehicleState, p: dict[str, float], coasting: bool, pose) -> rl_mod.RaceLine:
         if not coasting and self._avoid is None:
             # 推測航法で続行している間は乗り換えない（乗り換え位置の判定が自己位置頼み）。
             # 障害物を避けている間も乗り換えない（避ける経路の元が変わって外れる）
@@ -1094,58 +1096,33 @@ class Slam2dRoute(Slam2dRaceLine):
         # 横グリップを学習している間は、学習した限界で速度を付け直した版を追う（`_grip_timed`）
         path = self._grip_timed(path, p)
         self.path = path
-        if not self._joined and not self._join_tried and self._avoid is None:
-            # 走り出し・乗り直し: 今の位置と向きから経路へ合流する一時経路（`_join_back`）
-            self._join_tried = True
-            self._join_ok = self._join_back(path, p)
+        return path
 
+    def _race_hint(self, path: rl_mod.RaceLine, pose) -> None:
         if not path.closed and self._hint < 0:
             # 停止経路は 1 周回ってから止まると終わりの区間が始めの区間と重なるので、迂回・合流の後
             # （`_hint = -1`）に全体の最寄り点を探すと終わり側を拾って早く止まる。始点の側から探す
             k = _first_nearest(path, pose)
             if k >= 0:
                 self._hint = k
-        pp, hit, dist = self._track(st, scan, vs, p, path, pose)
 
+    def _race_lap(self, st: AutoState, path: rl_mod.RaceLine, pp, pose, vs: VehicleState,
+                  p: dict[str, float]) -> None:
+        super()._race_lap(st, path, pp, pose, vs, p)
         if path.closed:
-            self._count_lap(path, pp.index)
-            st.laps = self.laps
             self._maybe_finish(pose, vs, p)
 
-        if self._off_route(st, pp, vs, p, path):
-            return st
-
-        st.ready = True
-        st.target_speed = pp.speed
+    def _race_floor(self, st: AutoState, path: rl_mod.RaceLine, p: dict[str, float]) -> None:
         if not path.closed:
             # 停止点へ向かう経路: 速度の下限は上限（合流・coast）より**前**に掛ける
             st.target_speed = max(st.target_speed, min(p["creep_speed"], _STOP_APPROACH_MIN_M_S))
-        st.free_ahead = dist if hit is not None else math.inf
-        self._join_cap(st, pp, self._avoid_path or path, pose, p)
-        st.target_speed = min(st.target_speed, self._cross_cap(pp, self._tick_path or path, vs, p))
-        if coasting:
-            st.target_speed = min(st.target_speed, p["coast_speed"])
-        if self._low_batt(st, vs, p):
-            return st
-        md_note = self._md_fault(st, vs, p)
-        if md_note is None:
-            return st
 
-        if self._obstacle_response(st, hit, dist, vs, p, path, pp.index):
-            return st
+    def _race_open_end(self, st: AutoState, path: rl_mod.RaceLine, pose, vs: VehicleState,
+                       p: dict[str, float]) -> AutoState:
+        return self._approach_stop(st, path, pose, vs, p)
 
-        if not path.closed:
-            return self._approach_stop(st, path, pose, vs, p)
-
-        st.launch = self._launch_ok(st, vs, hit, coasting, md_note, p)
-        grip_note = self._grip_end(st, vs, p, path, pp, hit, coasting, md_note)
-        st.reason = (f"{self._switch.active_key} {self.laps}周・速度 {st.target_speed:.2f} m/s・"
-                     f"横偏差 {pp.cross_track * 100:+.0f}cm"
-                     + ("" if self._joined else "・経路に乗るまで減速")
-                     + self._avoid_note() + self._coast_note(coasting, p) + md_note
-                     + self._sight_note(path, p) + self._tight_note(path, p) + grip_note
-                     + self._us_note(p))
-        return st
+    def _race_label(self) -> str:
+        return f"{self._switch.active_key} {self.laps}周"
 
     def _race_clock(self, vs: VehicleState) -> None:
         """走行を開始してからの経過（`_race_t`）を**車両状態の時刻の差**で進める。

@@ -47,7 +47,7 @@
 
 ## 3. 同じ目的の仕組みが 2 つ以上
 
-1. **`_race` が 2 本**（raceline 2376〜2434、route 1017〜1146）。合流→追従→経路外れ→上限→推測航法→電池→MD→障害物→学習→
+1. **済** **`_race` が 2 本**（共通の本体 `_race_drive` と `_race_*` のフックにした）（raceline 2376〜2434、route 1017〜1146）。合流→追従→経路外れ→上限→推測航法→電池→MD→障害物→学習→
    reason の流れの丸写しで、§1 のずれを生んだ。共通部分を 1 メソッドに抜き、route は停止経路・切替・時計のフックだけにする。
 2. **速度指令が 3 世代**: 現行 `speedctl.ref_command`（`vehicle.toml` の `speed_ff_nm_per_m_s2 > 0` でファームの FF 前提）、
    残骸 `speedctl.SpeedFF`・`LEAD_RATIO`（★経験則）・`_sff`・`speed_fb`、さらに古い `speed_ff = 0` の経路。

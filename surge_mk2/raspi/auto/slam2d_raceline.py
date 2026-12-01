@@ -2338,37 +2338,42 @@ class Slam2dRaceLine(Planner):
         if self.path is None:
             st.reason = "経路がまだ無い"
             return st
-        # ★ `line_margin` はラインの形を決める。走行中に変えたら引き直す（速度だけ作り直すと、
-        #   障害物の帯と回避の余裕は新しい値をすぐ使うので表示・線・判定が食い違う）。
-        #   できるまでは今のラインで走る
-        self._grip_begin(vs, p)
-        if (self._line_built is not None and self._line_job is None
-                and (line_key(p) != self._line_built or self._grip_line_stale())):
-            self._submit_line(p)
-        self._try_adopt_line(vs, p)
-        self._retime(p)
+        return self._race_drive(st, scan, vs, p, lost)
 
+    def _race_drive(self, st: AutoState, scan: Scan, vs: VehicleState,
+                    p: dict[str, float], lost: bool) -> AutoState:
+        """RACE の 1 周期の本体（`slam2d_route` と共通）: 学習のゲート → 自己位置 → 走る経路 → 合流 → 追従と障害物 →
+        周回 → 経路外れ → 速度の上限（合流・経路外れ・推測航法・電池・MD）→ 障害物への反応 → 学習 → reason。
+        違いは `_race_*` のフックだけ（★以前は `slam2d_route` が丸写しで持ち、電池の低下での停止と 10Hz の経路外れの
+        減速が抜けていた）。"""
+        # 学習のゲート（「走行を抑えている」）は、この先で止まる・抑える判断より前に閉じる。
+        # 自己位置が信用できずに止まる周期にも、学習が前の周期の判断のまま見続けないように
+        self._grip_begin(vs, p)
+        self._race_prepare(vs, p)
         coasting = self._localization_ok(st, lost, p)
         if coasting is None:
+            self._race_lost(vs, p)
             return st
 
         pose = self.slam.pose
+        path = self._race_path(vs, p, coasting, pose)
         if not self._joined and not self._join_tried and self._avoid is None:
             # 走り出し・乗り直し: 今の位置と向きから経路へ合流する一時経路を引き、周回と同じ速度の計画で乗りに行く
             self._join_tried = True
-            self._join_ok = self._join_back(self.path, p)
-        pp, hit, dist = self._track(st, scan, vs, p, self.path, pose)
-        self._count_lap(self.path, pp.index)
-        st.laps = self.laps
+            self._join_ok = self._join_back(path, p)
+        self._race_hint(path, pose)
+        pp, hit, dist = self._track(st, scan, vs, p, path, pose)
+        self._race_lap(st, path, pp, pose, vs, p)
 
-        if self._off_route(st, pp, vs, p, self.path):
+        if self._off_route(st, pp, vs, p, path):
             return st
 
         st.ready = True
         st.target_speed = pp.speed
+        self._race_floor(st, path, p)
         st.free_ahead = dist if hit is not None else math.inf
-        self._join_cap(st, pp, self._avoid_path or self.path, pose, p)
-        st.target_speed = min(st.target_speed, self._cross_cap(pp, self._tick_path or self.path, vs, p))
+        self._join_cap(st, pp, self._avoid_path or path, pose, p)
+        st.target_speed = min(st.target_speed, self._cross_cap(pp, self._tick_path or path, vs, p))
         if coasting:
             st.target_speed = min(st.target_speed, p["coast_speed"])
         if self._low_batt(st, vs, p):
@@ -2377,19 +2382,63 @@ class Slam2dRaceLine(Planner):
         if md_note is None:
             return st
 
-        if self._obstacle_response(st, hit, dist, vs, p, self.path, pp.index):
+        if self._obstacle_response(st, hit, dist, vs, p, path, pp.index):
             return st
 
+        if not path.closed:
+            return self._race_open_end(st, path, pose, vs, p)
+
         st.launch = self._launch_ok(st, vs, hit, coasting, md_note, p)
-        grip_note = self._grip_end(st, vs, p, self.path, pp, hit, coasting, md_note)
-        st.reason = (f"{self.laps}周走行中・速度 {st.target_speed:.2f} m/s・"
+        grip_note = self._grip_end(st, vs, p, path, pp, hit, coasting, md_note)
+        st.reason = (f"{self._race_label()}・速度 {st.target_speed:.2f} m/s・"
                      f"横偏差 {pp.cross_track * 100:+.0f}cm"
                      + ("" if self._joined else "・経路に乗るまで減速")
                      + self._avoid_note() + self._coast_note(coasting, p) + md_note
-                     + self._sight_note(self.path, p) + self._tight_note(self.path, p) + grip_note
+                     + self._sight_note(path, p) + self._tight_note(path, p) + grip_note
                      + self._us_note(p)
                      + (f"・★{self._load_error}" if self._load_error else ""))
         return st
+
+    # ── `_race_drive` のフック（`slam2d_route` が上書きする）──
+
+    def _race_prepare(self, vs: VehicleState, p: dict[str, float]) -> None:
+        """自己位置を見る前の準備: ラインの引き直し・乗り移り・速度の付け直し。"""
+        # ★ `line_margin` はラインの形を決める。走行中に変えたら引き直す（速度だけ作り直すと、
+        #   障害物の帯と回避の余裕は新しい値をすぐ使うので表示・線・判定が食い違う）。
+        #   できるまでは今のラインで走る
+        if (self._line_built is not None and self._line_job is None
+                and (line_key(p) != self._line_built or self._grip_line_stale())):
+            self._submit_line(p)
+        self._try_adopt_line(vs, p)
+        self._retime(p)
+
+    def _race_lost(self, vs: VehicleState, p: dict[str, float]) -> None:
+        """自己位置が信用できず止まった周期。"""
+
+    def _race_path(self, vs: VehicleState, p: dict[str, float], coasting: bool, pose) -> rl_mod.RaceLine:
+        """この周期に走る経路。"""
+        return self.path
+
+    def _race_hint(self, path: rl_mod.RaceLine, pose) -> None:
+        """追従の前に最寄り点の探し始めを直す（開いた経路だけ）。"""
+
+    def _race_lap(self, st: AutoState, path: rl_mod.RaceLine, pp, pose, vs: VehicleState,
+                  p: dict[str, float]) -> None:
+        """周回を数える（閉じた経路だけ）。"""
+        if path.closed:
+            self._count_lap(path, pp.index)
+            st.laps = self.laps
+
+    def _race_floor(self, st: AutoState, path: rl_mod.RaceLine, p: dict[str, float]) -> None:
+        """速度の下限（上限より前に掛ける）。"""
+
+    def _race_open_end(self, st: AutoState, path: rl_mod.RaceLine, pose, vs: VehicleState,
+                       p: dict[str, float]) -> AutoState:
+        """開いた経路（停止点へ向かう経路）の終わりの扱い。"""
+        return st
+
+    def _race_label(self) -> str:
+        return f"{self.laps}周走行中"
 
     def _tight_note(self, path: rl_mod.RaceLine, p: dict[str, float]) -> str:
         """経路に「車が曲がり切れない区間」が残っていれば、その注記（経路ごとに1回だけ測る）。
