@@ -155,10 +155,12 @@ class TestGripMapJson(unittest.TestCase):
 
 
 class TestMpcWithUndersteer(unittest.TestCase):
-    def _corner_bias(self, k_true, k_used, v=3.0):
-        """K の車をスタジアム（半径 1.5m、a_y = 6m/s²）で MPC に追わせ、2 周目のコーナーの外向きの横偏差の平均 [m]。"""
+    def _corner_bias(self, k_true, k_used, v=3.0, tau=0.0):
+        """K の車をスタジアム（半径 1.5m、a_y = 6m/s²）で MPC に追わせ、2 周目のコーナーの外向きの横偏差の平均 [m]。
+        :param tau: MPC のずれの推定の時定数（`MPCConfig.dist_tau_s`。0 = 推定しない＝K の換算だけを見る）"""
         path = _line(stadium(r=1.5, straight=4.0), v=v)
-        cfg = MPCConfig(wheelbase=L, delay_s=0.0, steer_map=SteerMap(wheelbase=L, understeer=k_used))
+        cfg = MPCConfig(wheelbase=L, delay_s=0.0, steer_map=SteerMap(wheelbase=L, understeer=k_used),
+                        dist_tau_s=tau)
         mpc = MPCFollower()
         x, y, yaw = 0.0, -1.5, 0.0
         steer, dt, out = 0.0, 0.02, []
@@ -181,6 +183,14 @@ class TestMpcWithUndersteer(unittest.TestCase):
         fixed = self._corner_bias(k, k)
         self.assertGreater(biased - base, 0.01)      # K を知らないと外へ 1cm 以上余計に
         self.assertAlmostEqual(fixed, base, delta=0.002)
+
+    def test_disturbance_estimate_removes_the_bias_without_knowing_k(self):
+        """MPC のずれの推定（`dist_tau_s`）を入れると、K を知らなくても膨らみがほぼ消える。"""
+        k = 0.003
+        base = self._corner_bias(0.0, 0.0, tau=0.3)
+        biased = self._corner_bias(k, 0.0, tau=0.0)
+        observed = self._corner_bias(k, 0.0, tau=0.3)
+        self.assertLess(observed - base, 0.3 * (biased - base))
 
 
 if __name__ == "__main__":

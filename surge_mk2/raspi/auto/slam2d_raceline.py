@@ -2528,6 +2528,10 @@ class Slam2dRaceLine(Planner):
         """reason の注記: 学習したアンダーステア勾配（使っていなければ空）と、MPC を使えなかった理由。"""
         if p["ctrl_mode"] >= 0.5 and self._mpc.fallback:
             return f"・MPC の代わりに Pure Pursuit（{self._mpc.fallback}）" + self._us_note_k(p)
+        if p["ctrl_mode"] >= 0.5 and (self._mpc.slip or self._mpc.dkappa):
+            # MPC が推定しているモデルに無いずれ（`nav/mpc.py` の外乱オブザーバ）。実機で値を確かめるため
+            return (f"・横すべり {math.degrees(self._mpc.slip):+.1f}°・曲がりのずれ {self._mpc.dkappa:+.2f}/m"
+                    + self._us_note_k(p))
         return self._us_note_k(p)
 
     def _us_note_k(self, p: dict[str, float]) -> str:

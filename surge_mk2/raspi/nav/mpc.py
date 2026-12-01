@@ -30,6 +30,23 @@ planner が差し替えるだけで比較できる。
 届く範囲）を**射影ニュートン法**（有効制約を固定して残りを解く）で解く。FISTA は条件数が悪く40反復でも収束せず、舵が振動した。scipy・cvxpy は Pi の依存に無いので使わない。
 まず制約なしの解析解を箱へ射影して初期値にするので、制約が効かない場面（ほとんど）は
 その場で収束する。前回解は1つずらして次周期の初期値の候補にする。
+
+## モデルに無いずれの推定（外乱オブザーバ、`dist_tau_s`）
+
+上のモデルは「後輪軸は車体の向きに進む」「舵は効きの換算どおりに曲げる」前提で、実機はどちらも外れる。
+コーナーで後輪が横に滑ると後輪軸は車体より外へ進み（横すべり角。実機 `surge_20261128_072613` で横 G 4m/s² で
+約 3.6°）、ステアは横力に押されて指令より少し戻る。MPC から見ると「車体は内を向いているので戻れる」と映り、
+舵を足さないまま外へずれて釣り合っていた（全カーブで外へ中央 7.5cm）。
+
+そこで、呼ばれるたびに「前回の偏差＋モデル＋今の推定」から今の偏差を予測し、実際の偏差との差で次の 2 つを
+更新して、予測（遅延の補償と最適化の両方）に足す:
+
+    e_y'   = v·(sin(e_psi) + β)          β  … 横の流れ（横すべり角 [rad]）
+    e_psi' = v·(tan(δ)/L − κ_ref + Δκ)   Δκ … 曲がり方のずれ [1/m]
+
+学習ではない（保存しない・その場の推定だけ）。値の形（横 G に比例する等）も仮定しない。時定数 `dist_tau_s` は
+推定の速さで、位置の補正が点群の周期（0.1s）ごとにしか入らないので、その数周期ぶんにする。偏差の測り方は
+planner が渡す姿勢しだいで、推測航法で経路をずらすモード（e2e 系）では横すべりが見えず効かない（悪さもしない）。
 """
 
 from __future__ import annotations
@@ -66,7 +83,20 @@ class MPCConfig(NamedTuple):
     servo_gain: float = 1.0                #: 指令→実舵角の定常ゲイン（箱の上限に使う）
     #: 速度を読む先読み時間 [s]（`PursuitConfig.speed_preview_s`）
     speed_preview_s: float | None = None
+    #: モデルに無いずれ（横すべり・曲がり方）の推定の時定数 [s]（モジュール docstring）。0 = 推定しない。
+    #: 位置の補正は点群の周期（0.1s）ごとにしか入らないので、その 3 周期ぶん
+    dist_tau_s: float = 0.3
 
+
+#: 外乱の推定値の上限（壊れた入力で舵が振り切れないための保険）。横すべり角 [rad]・曲がり方のずれ [1/m]
+SLIP_MAX = 0.15
+DKAPPA_MAX = 0.5
+#: 推定を更新する条件: 車速の下限 [m/s]、呼び出しの間隔の上限 [s]、1 回の予測の外れの上限 [m]・[rad]
+#: （これを超える外れは再特定・経路の乗り換えによる飛びで、ずれの推定に入れない）
+DIST_V_MIN = 0.5
+DIST_DT_MAX = 0.2
+DIST_JUMP_Y = 0.10
+DIST_JUMP_PSI = 0.2
 
 #: 舵レートの制限が無い（`cmd_steer_rate_limit_rad_s = 0`）ときに箱制約へ入れる値 [rad/s]。0 を渡すと舵が動かなくなる
 NO_STEER_RATE_LIMIT = 1.0e3
@@ -98,11 +128,84 @@ class MPCFollower:
         self.last_cost = 0.0
         #: 直近の呼び出しで MPC を使わず Pure Pursuit の舵を返した理由（使ったら空文字）。planner が理由の表示に使う
         self.fallback = ""
+        #: モデルに無いずれの推定（モジュール docstring）: 横すべり角 [rad]・曲がり方のずれ [1/m]
+        self.slip = 0.0
+        self.dkappa = 0.0
+        #: 前回の偏差の測定 `(時刻, 経路の xy の id, e_y, e_psi, 車速, 実効舵角, 経路の曲率)`
+        self._obs: tuple | None = None
 
     def reset(self) -> None:
         self._warm = None
         self._sent = []
         self._clock = 0.0
+        self.slip = 0.0
+        self.dkappa = 0.0
+        self._obs = None
+
+    @staticmethod
+    def _errors(path: RaceLine, px: float, py: float, pyaw: float, hint: int):
+        """姿勢の経路に対する偏差 `(i, e_y, e_psi, s_off, κ_i)`。接線が取れなければ None。
+
+        ★ 偏差は「最寄りの点」ではなく、**経路上へ射影した位置**で測る。点 `i` から経路に沿って
+        `s_off` 進んだ所では、経路の向きは `κ·s_off` だけ回っている。最寄りの点の接線のまま測ると、
+        点と点の間（10cm）を進む間に向きの偏差が `κ·刻み`（κ 1.85 で 0.1rad）だけ直線的に増え、
+        次の点へ移った瞬間に跳ね戻る**のこぎり波**になる。10Hz で回していた間は 1 周期に 1 点以上
+        進むので隠れていたが、50Hz では 1 点を 2〜5 周期かけて通るので舵指令がそのまま振れた
+        （実機の記録、ヘアピン 1.1m/s で約 11Hz・±0.05rad。走行中の学習の誤検出の元にもなった）
+        """
+        n = len(path)
+        i = nearest_index(path, px, py, hint, window=n // 4 if hint >= 0 else 0)
+        if path.closed:
+            t = path.xy[(i + 1) % n] - path.xy[i - 1]
+        else:
+            t = path.xy[min(i + 1, n - 1)] - path.xy[max(i - 1, 0)]
+        tn = math.hypot(*t)
+        if tn < 1e-9 or len(path.kappa) != n:
+            return None
+        ty = math.atan2(t[1], t[0])
+        e_y = (t[0] * (py - path.xy[i, 1]) - t[1] * (px - path.xy[i, 0])) / tn
+        dx, dy = px - path.xy[i, 0], py - path.xy[i, 1]
+        s_off = (t[0] * dx + t[1] * dy) / tn
+        k_i = float(path.kappa[i])
+        if not path.closed and (i == 0 or i == n - 1):
+            s_off = 0.0                           # 端点の外側へは延ばさない
+        s_lim = path.length / max(1, n)           # 射影が隣の点を大きく越えることは無い（保険）
+        s_off = max(-s_lim, min(s_lim, s_off))
+        e_y -= 0.5 * k_i * s_off * s_off          # 円弧は接線から κ·s²/2 だけ内側にある
+        e_psi = (pyaw - (ty + k_i * s_off) + math.pi) % (2.0 * math.pi) - math.pi
+        return i, e_y, e_psi, s_off, k_i
+
+    def _observe(self, path: RaceLine, pose, v: float, delta_now: float, cfg: MPCConfig,
+                 now: float, hint: int) -> None:
+        """今の姿勢の偏差を測り、前回からの予測との差でずれの推定（`slip`・`dkappa`）を更新する。"""
+        if cfg.dist_tau_s <= 0.0:
+            self.slip = self.dkappa = 0.0
+            return
+        m = self._errors(path, pose[0], pose[1], pose[2], hint)
+        if m is None:
+            self._obs = None
+            return
+        _, e_y, e_psi, _, k_i = m
+        cur = (now, id(path.xy), e_y, e_psi, v, delta_now, k_i)
+        prev, self._obs = self._obs, cur
+        if prev is None or prev[1] != cur[1]:
+            return                                # 経路が替わった（偏差の基準が違う）
+        dt = now - prev[0]
+        vm = 0.5 * (v + prev[4])
+        if not (1e-3 < dt <= DIST_DT_MAX) or vm < DIST_V_MIN:
+            return
+        L = cfg.wheelbase
+        ey0, epsi0, d0, k0 = prev[2], prev[3], 0.5 * (prev[5] + delta_now), prev[6]
+        ey_pred = ey0 + vm * dt * (math.sin(epsi0) + self.slip)
+        epsi_pred = epsi0 + vm * dt * (math.tan(d0) / L - k0 / max(1.0 - k0 * ey0, 0.2) + self.dkappa)
+        r_y = e_y - ey_pred
+        r_psi = (e_psi - epsi_pred + math.pi) % (2.0 * math.pi) - math.pi
+        if abs(r_y) > DIST_JUMP_Y or abs(r_psi) > DIST_JUMP_PSI:
+            return                                # 再特定・乗り換えの飛び
+        # r/(v·dt) がその間の外れの大きさ。時定数 `dist_tau_s` のローパスで推定に入れる（ゲイン dt/τ）
+        g = 1.0 / (vm * cfg.dist_tau_s)
+        self.slip = max(-SLIP_MAX, min(SLIP_MAX, self.slip + g * r_y))
+        self.dkappa = max(-DKAPPA_MAX, min(DKAPPA_MAX, self.dkappa + g * r_psi))
 
     def _predict_delay(self, pose, v, delta_now, cfg: MPCConfig, now: float):
         """`delay_s` 先の姿勢。まだ効いていない自分の指令を順に当てはめる（Smith 予測器）。
@@ -121,6 +224,12 @@ class MPCFollower:
                 t = te
             if d is not None:
                 delta = d
+        if self.slip or self.dkappa:
+            # モデルに無いずれ（`_observe`）も遅延の間ぶん進める: 横へ v·τ·β、向きは v·τ·Δκ
+            dd = v * cfg.delay_s
+            x -= dd * self.slip * math.sin(yaw)
+            y += dd * self.slip * math.cos(yaw)
+            yaw += dd * self.dkappa
         return x, y, yaw
 
     # ── 経路の切り出し ──
@@ -171,36 +280,19 @@ class MPCFollower:
         base = follow(path, pose, v_now, steer_now, pcfg, hint=hint)
 
         delta_now = sm.effective(steer_now, v_now)
-        px, py, pyaw = self._predict_delay(pose, v_now, delta_now, cfg, now)
         n = len(path)
-        i = nearest_index(path, px, py, hint, window=n // 4 if hint >= 0 else 0)
-        if path.closed:
-            t = path.xy[(i + 1) % n] - path.xy[i - 1]
-        else:
-            t = path.xy[min(i + 1, n - 1)] - path.xy[max(i - 1, 0)]
-        tn = math.hypot(*t)
         # 接線が取れない・曲率の列が経路と合わない（曲率なしで作った経路）なら Pure Pursuit の舵で返す
         self.fallback = ""
-        if tn < 1e-9 or len(path.kappa) != n:
+        if len(path.kappa) != n:
             self.fallback = "経路の接線・曲率が取れない"
             return base
-        ty = math.atan2(t[1], t[0])
-        e_y = (t[0] * (py - path.xy[i, 1]) - t[1] * (px - path.xy[i, 0])) / tn
-        # ★ 偏差は「最寄りの点」ではなく、**経路上へ射影した位置**で測る。点 `i` から経路に沿って
-        #   `s_off` 進んだ所では、経路の向きは `κ·s_off` だけ回っている。最寄りの点の接線のまま測ると、
-        #   点と点の間（10cm）を進む間に向きの偏差が `κ·刻み`（κ 1.85 で 0.1rad）だけ直線的に増え、
-        #   次の点へ移った瞬間に跳ね戻る**のこぎり波**になる。10Hz で回していた間は 1 周期に 1 点以上
-        #   進むので隠れていたが、50Hz では 1 点を 2〜5 周期かけて通るので舵指令がそのまま振れた
-        #   （実機の記録、ヘアピン 1.1m/s で約 11Hz・±0.05rad。走行中の学習の誤検出の元にもなった）
-        dx, dy = px - path.xy[i, 0], py - path.xy[i, 1]
-        s_off = (t[0] * dx + t[1] * dy) / tn
-        k_i = float(path.kappa[i])
-        if not path.closed and (i == 0 or i == n - 1):
-            s_off = 0.0                           # 端点の外側へは延ばさない
-        s_lim = path.length / max(1, n)           # 射影が隣の点を大きく越えることは無い（保険）
-        s_off = max(-s_lim, min(s_lim, s_off))
-        e_y -= 0.5 * k_i * s_off * s_off          # 円弧は接線から κ·s²/2 だけ内側にある
-        e_psi = (pyaw - (ty + k_i * s_off) + math.pi) % (2.0 * math.pi) - math.pi
+        self._observe(path, pose, v_now, delta_now, cfg, now, hint)
+        px, py, pyaw = self._predict_delay(pose, v_now, delta_now, cfg, now)
+        m = self._errors(path, px, py, pyaw, hint)
+        if m is None:
+            self.fallback = "経路の接線・曲率が取れない"
+            return base
+        i, e_y, e_psi, s_off, k_i = m
         if abs(e_psi) > E_PSI_LINEAR_MAX:
             # 線形化（sin ψ ≈ ψ）の範囲外。値を切って解くと静かに誤った舵を出すので、向きの大きなずれでも
             # 幾何で正しい Pure Pursuit の舵にする（レビュー L12）
@@ -218,19 +310,23 @@ class MPCFollower:
         # 予測行列 X = F·e0 + G·u（u = δ − δ_ref、X は k=1..N の (e_y, e_psi)）
         F = np.zeros((2 * N, 2))
         G = np.zeros((2 * N, N))
+        Dv = np.zeros(2 * N)                      # モデルに無いずれ（`_observe`）が予測に足す偏差
         a_prev = np.eye(2)
         g_prev = np.zeros((2, N))
+        d_prev = np.zeros(2)
         for k in range(N):
             A = np.array([[1.0, a_dt[k]], [-a_dt[k] * kap[k] ** 2, 1.0]])
             a_prev = A @ a_prev
             g_prev = A @ g_prev
             g_prev[1, k] += a_dt[k] * sec2[k] / L
+            d_prev = A @ d_prev + a_dt[k] * np.array([self.slip, self.dkappa])
             F[2 * k:2 * k + 2] = a_prev
             G[2 * k:2 * k + 2] = g_prev
+            Dv[2 * k:2 * k + 2] = d_prev
 
         w = np.tile([float(cfg.q_y), float(cfg.q_psi)], N)
         w[-2:] *= cfg.terminal
-        x_off = F @ np.array([e_y, e_psi]) - G @ d_ref
+        x_off = F @ np.array([e_y, e_psi]) - G @ d_ref + Dv
         GtW = G.T * w
         D = np.eye(N) - np.eye(N, k=-1)
         c = np.zeros(N)
@@ -299,7 +395,7 @@ class MPCFollower:
         steer = sm.command(float(d[0]), cfg.max_steer, v_now)
 
         # GUI に描く点: 予測軌道の中ほど（経路の点を横偏差ぶん法線へずらす）
-        X = (F @ np.array([e_y, e_psi]) + G @ (d - d_ref)).reshape(N, 2)
+        X = (F @ np.array([e_y, e_psi]) + G @ (d - d_ref) + Dv).reshape(N, 2)
         m = N // 2
         j = idx[m]
         tj = path.xy[(j + 1) % n] - path.xy[j - 1] if path.closed else \
