@@ -58,7 +58,7 @@ POWER_SETTLE_S = 2.0
 
 #: 比較表に出す設定（auto/ctrl.params）。変わったものは別に全部出す
 KEY_PARAMS = ("v_max", "line_margin", "line_margin_out", "kappa_track", "grip_learn", "grip_init", "grip_max",
-              "ctrl_mode", "speed_ff", "speed_fb", "launch")
+              "ctrl_mode", "launch")
 
 TOPICS = ("/vehicle_state", "/auto/state", "/auto/ctrl", "/diag/link")
 

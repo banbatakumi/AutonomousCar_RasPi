@@ -95,21 +95,8 @@ class TestVehicleEnvelope(unittest.TestCase):
         self.assertGreater(steer_delay(p, veh), veh.steer_delay_s)
 
 
-class TestSpeedFF(unittest.TestCase):
-    CFG = speedctl.SpeedFFConfig(tau_v=0.16, reset_s=0.5, lead_s=0.1, lead_acc_s=0.05, k_fb=1.0)
-
-    def test_constant_speed_passes_through(self):
-        path = ring(v=2.0)
-        ff = speedctl.SpeedFF()
-        for i in range(5):
-            self.assertAlmostEqual(ff.command(path, 10.0 + i, 2.0, 0.02, self.CFG), 2.0)
-
-    def test_disabled_returns_profile(self):
-        path = ring()
-        path = rl.RaceLine(**{**path._asdict(), "v": np.linspace(1.0, 3.0, len(path))})
-        ff = speedctl.SpeedFF()
-        got = ff.command(path, 20.5, 1.0, 0.02, speedctl.SpeedFFConfig())
-        self.assertAlmostEqual(got, 0.5 * (path.v[20] + path.v[21]))
+class TestPathHelpers(unittest.TestCase):
+    """経路の加速度・弧長の位置・追いつく速度（`speedctl`）。"""
 
     def _ramp(self, a: float) -> rl.RaceLine:
         """点 60 から 100 まで加速度 `a` で速度が変わる経路（手前は一定: 減速なら 3.0、加速なら 1.0m/s）。"""
@@ -120,64 +107,6 @@ class TestSpeedFF(unittest.TestCase):
             v[i] = math.sqrt(v[i - 1] ** 2 + 2 * a * 0.1)
         v[100:] = v[99]
         return rl.RaceLine(**{**path._asdict(), "v": v})
-
-    def test_braking_starts_before_the_profile_does(self):
-        """減速は `lead_s` ぶん手前から始め、比例項ぶん（`tau_v`×減速度）低い目標を送る。"""
-        path = self._ramp(-1.0)
-        ff = speedctl.SpeedFF()
-        before = ff.command(path, 54.0, 3.0, 0.02, self.CFG)      # 0.5m 手前（lead 0.3m の外）
-        self.assertAlmostEqual(before, 3.0, places=6)
-        ff.reset()
-        early = ff.command(path, 58.0, 3.0, 0.02, self.CFG)       # 0.1m 手前。プロファイルはまだ 3.0
-        self.assertLess(early, 3.0 - 0.05)
-        ff.reset()
-        mid = ff.command(path, 80.0, float(path.v[80]), 0.02, self.CFG)
-        self.assertLess(mid, float(path.v[80]) - 0.12)            # ≒ −tau_v×1.0 = −0.16
-
-    def test_acceleration_is_not_led_as_far(self):
-        """加速は早めない: 立ち上がりの手前 `lead_s` の点ではまだ元の速度のまま。"""
-        path = self._ramp(+1.0)
-        ff = speedctl.SpeedFF()
-        # 加速の始まり（点 59→60 の区間）の 0.14m 手前。`lead_s`（0.1m 先）の点はもう加速度の
-        # 立ち上がりに掛かっている（そのまま使えば +0.1m/s）が、採るのは目標が低い `lead_acc_s` の側
-        got = ff.command(path, 57.6, 1.0, 0.02, self.CFG)
-        self.assertLess(got, 1.03)
-        ff.reset()
-        self.assertGreater(ff.command(path, 80.0, float(path.v[80]), 0.02, self.CFG),
-                           float(path.v[80]) + 0.12)
-
-    def test_integral_takeover_fades_the_lead(self):
-        """等加速度が続くと、比例項の上乗せは時定数 `reset_s` で抜ける（PI の積分が引き継ぐ）。"""
-        path = self._ramp(+1.0)
-        ff = speedctl.SpeedFF()
-        first = ff.command(path, 70.0, float(path.v[70]), 0.02, self.CFG) - float(path.v[70])
-        extra = first
-        for _ in range(50):                                        # 同じ所で 1 秒
-            extra = ff.command(path, 70.0, float(path.v[70]), 0.02, self.CFG) - float(path.v[70])
-        self.assertGreater(first, 0.1)
-        self.assertLess(extra, 0.5 * first)
-
-    def test_overspeed_pulls_the_target_down(self):
-        path = ring(v=1.0)
-        ff = speedctl.SpeedFF()
-        self.assertAlmostEqual(ff.command(path, 5.0, 1.5, 0.02, self.CFG), 0.5)
-        self.assertEqual(ff.command(path, 5.0, 3.0, 0.02, self.CFG), 0.0)   # 負にはしない
-
-    def test_catch_up_is_limited_by_the_grip_left(self):
-        """車速がプロファイルよりずっと低いとき、目標は「摩擦円の残りで出せる加速」までに抑える。"""
-        path = ring(v=3.0)
-        ff = speedctl.SpeedFF()
-        free = ff.command(path, 5.0, 1.0, 0.02, self.CFG)                 # 抑えなし: 全開を要求
-        self.assertGreater(free, 4.0)
-        ff.reset()
-        some = ff.command(path, 5.0, 1.0, 0.02, self.CFG, a_room=2.0)
-        self.assertAlmostEqual(some, 1.0 + 0.16 * 2.0)
-        ff.reset()
-        none = ff.command(path, 5.0, 1.0, 0.02, self.CFG, a_room=0.0)     # 横で使い切っている
-        self.assertAlmostEqual(none, 1.0)
-        # プロファイルどおりなら効かない
-        ff.reset()
-        self.assertAlmostEqual(ff.command(path, 5.0, 3.0, 0.02, self.CFG, a_room=2.0), 3.0)
 
     def test_catch_up_accelerates_inside_the_friction_circle(self):
         """低い車速から追いつく速度は、直線では `a_accel` で伸び、曲がっている所では伸びが細る。"""
@@ -194,12 +123,6 @@ class TestSpeedFF(unittest.TestCase):
         self.assertLess(float(out.v[30]), 2.0 + 0.02)              # 限界の速度（2m/s）で頭打ち
         self.assertLess(float(out.v[20]), math.sqrt(1.0 + 2 * 2.0 * 1.0) - 0.05)
         self.assertEqual(len(out), len(curve))
-
-    def test_path_change_does_not_kick_the_highpass(self):
-        ff = speedctl.SpeedFF()
-        a, b = self._ramp(-1.0), ring(v=2.0)
-        ff.command(a, 80.0, float(a.v[80]), 0.02, self.CFG)
-        self.assertAlmostEqual(ff.command(b, 80.0, 2.0, 0.02, self.CFG), 2.0)
 
     def test_arc_index_interpolates_between_points(self):
         path = ring()
@@ -252,11 +175,6 @@ class TestRefCommand(unittest.TestCase):
         tau = Vehicle.load().speed_loop_tau_s
         _, ramp = speedctl.ref_command(path, 5.0, 2.0, lead_s=0.0, catch_s=tau)
         self.assertAlmostEqual(ramp, 1.0 / tau)
-
-    def test_planner_uses_it_only_when_the_firmware_feeds_forward(self):
-        veh = Vehicle.load()
-        self.assertIsInstance(veh.speed_ff_firmware, bool)
-        self.assertFalse(replace(veh, speed_ff_firmware=False).speed_ff_firmware)
 
 
 class TestRefineTime(unittest.TestCase):

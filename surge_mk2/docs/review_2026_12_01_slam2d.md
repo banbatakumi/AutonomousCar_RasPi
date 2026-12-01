@@ -36,7 +36,7 @@
 | キー | 状態 | 案 |
 |---|---|---|
 | `ctrl_mode` | 既定 0（Pure Pursuit）、運用 1（MPC） | 既定を MPC に。Pure Pursuit は MPC の退避 |
-| `speed_ff`・`speed_fb` | hidden・常に 1。0 はテストだけ | 削除して一本化（§3-2） |
+| `speed_ff`・`speed_fb` | hidden・常に 1。0 はテストだけ | **済**（§3-2） |
 | `speed_preview` | note は「前倒し 0 のときだけ」だが、開いた経路（停止点へ向かう）と `e2e_fusion` でも効く | note を直し、定数化 |
 | `tick` | hidden・常に 1 | 削除（常に 50Hz で追従） |
 | `us_learn` | hidden・常に 1 | 削除（常に有効）。`p.get("us_learn", 0)` の分岐 5 か所が消える |
@@ -49,7 +49,7 @@
 
 1. **済** **`_race` が 2 本**（共通の本体 `_race_drive` と `_race_*` のフックにした）（raceline 2376〜2434、route 1017〜1146）。合流→追従→経路外れ→上限→推測航法→電池→MD→障害物→学習→
    reason の流れの丸写しで、§1 のずれを生んだ。共通部分を 1 メソッドに抜き、route は停止経路・切替・時計のフックだけにする。
-2. **速度指令が 3 世代**: 現行 `speedctl.ref_command`（`vehicle.toml` の `speed_ff_nm_per_m_s2 > 0` でファームの FF 前提）、
+2. **済**（`ref_command` だけにした。`SpeedFF`・`LEAD_RATIO`・`Vehicle.speed_ff_firmware` も消した）**速度指令が 3 世代**: 現行 `speedctl.ref_command`（`vehicle.toml` の `speed_ff_nm_per_m_s2 > 0` でファームの FF 前提）、
    残骸 `speedctl.SpeedFF`・`LEAD_RATIO`（★経験則）・`_sff`・`speed_fb`、さらに古い `speed_ff = 0` の経路。
 3. **経路への合流が 3 段**（`_join_back` → `_blend_back`＋`join_speed` → `_join_cap`）＋`_off_route` の 2 系統
    （Hybrid A* で戻る／止まって `join_speed` で乗り直す）。`_launch_ok`・`_join_cap` の docstring は 2026-11-09 以降の事実と違う。

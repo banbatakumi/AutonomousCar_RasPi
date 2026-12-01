@@ -1173,10 +1173,12 @@ class TestAvoidSurvivesRetime(unittest.TestCase):
         p._detect_obstacles = lambda st, scan, prm: None
         p._avoid_passed = lambda i: False
         p._blocking = lambda *a: (None, math.inf)
-        p._follow = lambda *a: SimpleNamespace(index=3, steer=0.0, speed=1.0, cross_track=0.0,
-                                               target=(0.0, 0.0), _replace=lambda **k: None)
+        pp = SimpleNamespace(index=3, steer=0.0, speed=1.0, cross_track=0.0, target=(0.0, 0.0))
+        pp._replace = lambda **k: pp
+        p._follow = lambda *a: pp
         p.slam.pose_now = lambda v: (0.0, 0.0, 0.0)
-        prm = Slam2dRaceLine.merged({"speed_ff": 0}, hidden=True)
+        p._speed_cmd = lambda *a: (1.0, 0.0)
+        prm = Slam2dRaceLine.merged({}, hidden=True)
         p._track(AutoState(), None, vs(), prm, path, (0.0, 0.0, 0.0))
 
     def test_same_shape_keeps_the_avoid_path(self):

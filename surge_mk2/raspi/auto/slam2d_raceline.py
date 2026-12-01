@@ -888,14 +888,6 @@ class Slam2dRaceLine(Planner):
                        "（180 rad/s）が 50ms 続くと止まってラッチする（空転込みで後輪は車速の 1.25 倍前後まで回る）"),
         ParamSpec(group=GROUP_SPEED, key="v_min", label="最低速度", min=0.1, max=1.0, default=0.35,
                   step=0.05, unit="m/s", note="いちばんきついコーナーでもこれ以下にしない"),
-        ParamSpec(group=GROUP_SPEED, key="speed_ff", hidden=True, label="速度指令の前倒し", min=0, max=1, step=1,
-                  default=1, unit="",
-                  note="★1で、STM32 の速度PIの遅れ（同定値から約0.16s）を見込んで目標速度を前倒しする"
-                       "（`nav/speedctl.py`）。0 だと経路の速度をそのまま送り、コーナーへ 0.3〜0.5m/s"
-                       "速く入る（『速度の先読み』だけが効く）"),
-        ParamSpec(group=GROUP_SPEED, key="speed_fb", hidden=True, label="速度のずれの戻し", min=0.0, max=2.0,
-                  default=1.0, step=0.1, unit="",
-                  note="車速が経路の速度から外れたぶんを、この倍率で目標へ足し戻す（前倒しが 1 のとき）"),
 
         ParamSpec(group=GROUP_SPEED, key="launch", kind="bool", label="ローンチコントロール", min=0, max=1, step=1,
                   default=0, unit="",
@@ -1114,7 +1106,6 @@ class Slam2dRaceLine(Planner):
 
     # 周期ごとの追従・経路への合流（`FollowState`）
     _hint = Alias("_followc", "hint")
-    _sff_t = Alias("_followc", "sff_t")
     _tick_ctx = Alias("_followc", "tick_ctx")
     _tick_raw = Alias("_followc", "tick_raw")
     _tick_path = Alias("_followc", "tick_path")
@@ -1254,8 +1245,6 @@ class Slam2dRaceLine(Planner):
         #: `set_engaged` を呼ばない呼び出し元（ベンチ・テスト）では従来どおり FTG で走る
         self._engaged = True
         self._mpc = MPCFollower()
-        self._sff = speedctl.SpeedFF()
-        self._sff_catch = speedctl.SpeedFF()        # 追いつく間の速度指令（経路を毎回作るので別に持つ）
         #: `speedctl.ref_command` に渡すプロファイルの加速度と、それを作った `path.v`
         self._ref_acc: np.ndarray | None = None
         self._ref_acc_src: np.ndarray | None = None
@@ -1313,7 +1302,6 @@ class Slam2dRaceLine(Planner):
         self.centerline: cl_mod.Centerline | None = None
         self.path: rl_mod.RaceLine | None = None
         self._mpc.reset()
-        self._sff.reset()
         #: LiDAR から車体の外形を出るまでの距離（`body_mask.body_ranges`）。障害物の判定で車体のすぐ脇の点を使わない。
         #: 部品にせず毎回ここで作る: `self.vehicle` は作った後に差し替えられることがある（`sim.bench --assume`）
         self._body_rng = body_ranges(self.vehicle.footprint, self.vehicle.lidar_x, self.vehicle.lidar_y)
@@ -1715,7 +1703,7 @@ class Slam2dRaceLine(Planner):
         path, p, cap, hint = ctx
         pose = self.slam.pose_now(vs)
         pp = self._follow(path, pose, vs, p, pursuit_config(p, self.vehicle), hint)
-        if not path.closed or p["speed_ff"] <= 0:
+        if not path.closed:
             return pp.steer, None, self._ramp(p, 0.0)   # 停止点へ向かう経路の速度は `plan()` が決める
         speed, ramp = self._speed_cmd(path, pp.index, pose, vs, p)
         sat = self._cross_cap(pp, path, vs, p)
@@ -1754,16 +1742,10 @@ class Slam2dRaceLine(Planner):
                    p: dict[str, float]) -> tuple[float, float]:
         """`(目標速度 [m/s], 目標車速のランプ [m/s²])`（`nav/speedctl.py`）。ランプ 0 は指定なし。
 
-        STM32 の加速度フィードフォワードが有効（`Vehicle.speed_ff_firmware`、★v0.21）なら、
-        プロファイルの速度とその傾きをそのまま渡す（`speedctl.ref_command`）。無効なら、速度PIの
-        遅れを Pi 側で見込んで前倒しした目標速度（`speedctl.SpeedFF`、ランプは指定しない）。
+        プロファイルの速度とその傾きをそのまま渡す（`speedctl.ref_command`。STM32 の加速度フィードフォワード、★v0.21）。
         """
         j = nearest_index(path, pose[0], pose[1], index, window=8)
         pos = speedctl.arc_index(path, j, pose[0], pose[1])
-        t = int(vs.t_capture)
-        dt = (t - self._sff_t) / 1e9 if self._sff_t and t else 0.0
-        self._sff_t = t
-        cfg = speedctl.config_from_vehicle(self.vehicle, k_fb=p["speed_fb"], cmd_delay_s=self._cmd_delay())
         # 今ここで前へ使ってよい加速度（摩擦円の残り）
         n = len(path)
         kap = float(np.abs(path.kappa[j])) if len(path.kappa) == n else 0.0
@@ -1795,17 +1777,13 @@ class Slam2dRaceLine(Planner):
             # 摩擦円の中で追いつく速度へ置き換えてから前倒しする（`speedctl.catch_up`）
             local = speedctl.catch_up(path, j, vs.speed, a_accel=lim.a_accel,
                                       a_grip=grip if grip is not None else fixed_grip(p, self.vehicle))
-            if self.vehicle.speed_ff_firmware:
-                return _room_cap(speedctl.ref_command(local, pos, vs.speed, lead_s=self._ref_lead(),
-                                                      catch_s=self.vehicle.speed_loop_tau_s), vs.speed, a_room)
-            return self._sff_catch.command(local, pos, vs.speed, dt, cfg, a_room=a_room), 0.0
-        if self.vehicle.speed_ff_firmware:
-            if self._ref_acc_src is not path.v:
-                self._ref_acc, self._ref_acc_src = speedctl.path_accel(path), path.v
-            return _room_cap(speedctl.ref_command(path, pos, vs.speed, lead_s=self._ref_lead(),
-                                                  acc=self._ref_acc, catch_s=self.vehicle.speed_loop_tau_s),
-                             vs.speed, a_room)
-        return self._sff.command(path, pos, vs.speed, dt, cfg, a_room=a_room), 0.0
+            return _room_cap(speedctl.ref_command(local, pos, vs.speed, lead_s=self._ref_lead(),
+                                                  catch_s=self.vehicle.speed_loop_tau_s), vs.speed, a_room)
+        if self._ref_acc_src is not path.v:
+            self._ref_acc, self._ref_acc_src = speedctl.path_accel(path), path.v
+        return _room_cap(speedctl.ref_command(path, pos, vs.speed, lead_s=self._ref_lead(),
+                                              acc=self._ref_acc, catch_s=self.vehicle.speed_loop_tau_s),
+                         vs.speed, a_room)
 
     def _cmd_delay(self) -> float:
         """指令を決めてから STM32 が受理するまでの時間 [s]: 次の指令までの半周期（`CMD_HZ`）＋
@@ -2572,7 +2550,7 @@ class Slam2dRaceLine(Planner):
         if hit is not None and ot is None and self._still_clear(hit, pp.index):
             hit, dist = None, math.inf
         self._hit_now = hit is not None
-        if p["speed_ff"] > 0 and followed.closed:
+        if followed.closed:
             speed, st.accel_limit = self._speed_cmd(followed, pp.index, now, vs, p)
             pp = pp._replace(speed=speed)
         self._tick_path, self._tick_raw = followed, pp.speed

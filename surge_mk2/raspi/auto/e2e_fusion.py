@@ -28,8 +28,7 @@
     → `speed_profile`（横の限界 → 減速 → 加速）で今の車速から引き直す
     → 経路の終わりの速度: モデルの速度を使うならその最後の点の値、使わないなら「どんなコーナーでも曲がれる速度」
 
-速度指令は `slam2d_raceline` と同じく、STM32 の加速度フィードフォワードが有効なら `speedctl.ref_command`、
-無効なら `speedctl.SpeedFF`（速度 PI の遅れの前倒し）。
+速度指令は `slam2d_raceline` と同じく `speedctl.ref_command`（STM32 の加速度フィードフォワード）。
 """
 
 from __future__ import annotations
@@ -159,11 +158,7 @@ class E2EFusion(Planner):
     def __init__(self) -> None:
         self.vehicle = Vehicle.load()
         self.track = PoseTrack()
-        self._sff = speedctl.SpeedFF()
         self._mpc = MPCFollower()
-        self._sff_cfg = speedctl.config_from_vehicle(
-            self.vehicle, cmd_delay_s=0.5 / CMD_HZ + self._cmd_latency())
-        self._sff_t = 0
         #: `tick()` が使う、今追っている経路と設定
         self._ctx: tuple[rl_mod.RaceLine, dict[str, float]] | None = None
         #: 今の経路の上で最後に居た点の添字。**最寄りの点はこの近くだけで探す**——経路が折り返して
@@ -172,9 +167,7 @@ class E2EFusion(Planner):
 
     def reset(self) -> None:
         self.track.reset()
-        self._sff.reset()
         self._mpc.reset()
-        self._sff_t = 0
         self._ctx = None
         self._idx = 0
 
@@ -267,15 +260,8 @@ class E2EFusion(Planner):
         self._idx = pp.index
         j = nearest_index(path, pose[0], pose[1], pp.index, window=4)
         pos = speedctl.arc_index(path, j, pose[0], pose[1])
-        t = int(vs.t_capture)
-        dt = (t - self._sff_t) / NS if self._sff_t and t else 0.0
-        self._sff_t = t
-        if self.vehicle.speed_ff_firmware:
-            lead = 0.5 / CMD_HZ + self._cmd_latency() + self.vehicle.speed_ff_filter_s
-            speed, ramp = speedctl.ref_command(path, pos, vs.speed, lead_s=lead,
-                                               catch_s=self.vehicle.speed_loop_tau_s)
-        else:
-            speed, ramp = self._sff.command(path, pos, vs.speed, dt, self._sff_cfg), 0.0
+        lead = 0.5 / CMD_HZ + self._cmd_latency() + self.vehicle.speed_ff_filter_s
+        speed, ramp = speedctl.ref_command(path, pos, vs.speed, lead_s=lead, catch_s=self.vehicle.speed_loop_tau_s)
         return pp.steer, min(speed, p["max_speed"]), ramp, pp.cross_track
 
     # ── 判断 ──

@@ -1,9 +1,8 @@
-"""速度指令の前倒し（`raspi/nav/speedctl.py`）を、ファームの速度制御の写し
+"""速度指令（`raspi/nav/speedctl.ref_command`）と STM32 の車速PIの加速度フィードフォワードを、ファームの速度制御の写し
 （`sim.vehicle.SpeedController`）に通して確かめる。
 
-直線と一定速のコーナーが並ぶ 1 次元の周回を、指令 50Hz・遅れ 25ms で走らせる。
-**経路の速度をそのまま送る**（旧方式、先読み 0.1s）とコーナーへ 0.4m/s 以上速く入るのに対し、
-前倒しすると出過ぎと追従の誤差が小さくなること、同定値がずれた車でも壊れないことを見る。
+直線と一定速のコーナーが並ぶ 1 次元の周回を、指令 50Hz・遅れ 25ms で走らせる。**経路の速度をそのまま送る**
+（FF の無いファーム、先読み 0.1s）より出過ぎと追従の誤差が小さいこと、FF の値がずれても壊れないことを見る。
 """
 
 import math
@@ -48,18 +47,16 @@ def make_track(veh: Vehicle, use: float = 0.95) -> tuple[np.ndarray, RaceLine]:
     return lim, RaceLine(xy=xy, v=v, kappa=np.zeros(n), length=n * DS)
 
 
-def run(spec: VehicleSpec, veh: Vehicle, *, feedforward: bool, laps: int = 3):
-    """戻り値 `(コーナーの上限からの出過ぎの最大 [m/s], 速度の誤差の RMS [m/s])`（2周目以降）。"""
+def run(spec: VehicleSpec, veh: Vehicle, *, laps: int = 3):
+    """経路の速度をそのまま送る（FF の無いファーム・先読み 0.1s）。戻り値 `(コーナーの上限からの出過ぎの最大 [m/s], 速度の誤差の RMS [m/s])`（2周目以降）。"""
     lim, path = make_track(veh)
     n = len(path)
     length = n * DS
     ctl = SpeedController(spec)
     v = float(path.v[0])
     ctl.reset(v=v, ref=v)
-    ff = speedctl.SpeedFF()
     s = t = 0.0
     dt, period, latency = 0.002, 0.02, 0.025
-    cfg = speedctl.config_from_vehicle(veh, cmd_delay_s=0.5 * period + latency)
     next_cmd, target, queue = 0.0, v, []
     over, err2, cnt = 0.0, 0.0, 0
 
@@ -72,10 +69,7 @@ def run(spec: VehicleSpec, veh: Vehicle, *, feedforward: bool, laps: int = 3):
         if t >= next_cmd:
             next_cmd += period
             vm = ctl.v_meas
-            if feedforward:
-                tgt = ff.command(path, s / DS, vm, period, cfg)
-            else:
-                tgt = at(path.v, s + vm * 0.1)
+            tgt = at(path.v, s + vm * 0.1)
             queue.append((t + latency, tgt))
         while queue and queue[0][0] <= t:
             target = queue.pop(0)[1]
@@ -141,8 +135,8 @@ class TestFirmwareFeedForward(unittest.TestCase):
         cls.spec = VehicleSpec.load()
         cls.veh = Vehicle.load()
 
-    def test_tracks_better_than_the_pi_side_lead(self):
-        over_pi, rms_pi = run(self.spec, self.veh, feedforward=True)
+    def test_tracks_better_than_sending_the_profile(self):
+        over_pi, rms_pi = run(self.spec, self.veh)
         over_fw, rms_fw = run_firmware_ff(self.spec, self.veh)
         self.assertLess(over_fw, 0.12)
         self.assertLess(rms_fw, 0.04)
@@ -183,39 +177,6 @@ class TestFirmwareFeedForward(unittest.TestCase):
         self.assertGreater(lag["off"], 0.08)           # 積分が効き始めても 0.1m/s 前後残る
         self.assertLess(abs(lag["on"]), 0.03)
         self.assertLess(abs(lag["on"]), 0.3 * lag["off"])
-
-
-class TestSpeedFeedForward(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.spec = VehicleSpec.load()
-        cls.veh = Vehicle.load()
-
-    def test_feedforward_enters_corners_on_speed(self):
-        # 校正で PI が強くなり（2026-10-19 以降）、旧方式でも出過ぎが約 0.1m/s まで減った。差は縮んだが向きは変わらない
-        over_old, rms_old = run(self.spec, self.veh, feedforward=False)
-        over_new, rms_new = run(self.spec, self.veh, feedforward=True)
-        self.assertGreater(over_old, 0.08)          # 旧方式は上限より速く入る
-        self.assertLess(over_new, 0.1)
-        self.assertLess(over_new, 0.8 * over_old)
-        self.assertLess(rms_new, 0.04)
-        self.assertLess(rms_new, 0.6 * rms_old)
-
-    def test_robust_to_a_different_pi_gain(self):
-        """ファームの kp/ki が toml と違っていても（0.25/0.5 → 0.3/0.6）壊れない。"""
-        spec = replace(self.spec, speed_kp=self.spec.speed_kp * 1.2, speed_ki=self.spec.speed_ki * 1.2)
-        over, rms = run(spec, self.veh, feedforward=True)
-        self.assertLess(over, 0.25)
-        self.assertLess(rms, 0.1)
-
-    def test_robust_to_a_weaker_car(self):
-        """加減速が同定値の 85% しか出ない車でも、旧方式より出過ぎない。"""
-        spec = replace(self.spec, drive_accel_m_s2=self.spec.drive_accel_m_s2 * 0.85,
-                       speed_decel_m_s2=self.spec.speed_decel_m_s2 * 0.85)
-        over_old, _ = run(spec, self.veh, feedforward=False)
-        over_new, _ = run(spec, self.veh, feedforward=True)
-        self.assertLess(over_new, 0.3)
-        self.assertLess(over_new, over_old)
 
 
 if __name__ == "__main__":

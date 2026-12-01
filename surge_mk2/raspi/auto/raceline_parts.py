@@ -160,8 +160,6 @@ class FollowState(_Part):
 
     #: 追っている経路の最寄り点の添字（-1 = まだ無い）
     hint: int = -1
-    #: 速度指令を前回計算した時刻 [ns]（`VehicleState.t_capture`）
-    sff_t: int = 0
     #: 点群の合間の追従（`tick`）に使う、直近の `plan()` の結果:
     #: (追っている経路, 設定, 速度の上限, 追従の起点の添字)。`None` = 合間は更新しない
     tick_ctx: tuple | None = None
