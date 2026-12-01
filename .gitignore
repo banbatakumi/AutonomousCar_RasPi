@@ -90,3 +90,6 @@ surge_mk2/config/secret.txt
 # sim.park_bench --plot の出力（デバッグ用の生成物）
 surge_mk2/park_bench_result.png
 
+
+# 技術交流の準備メモ（個人用。公開リポジトリに入れない）
+surge_mk2/docs/exchange_qa.md
