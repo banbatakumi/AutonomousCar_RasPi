@@ -1015,6 +1015,10 @@ class Slam2dRaceLine(Planner):
                   note="★1 で、障害物・他車の今と先の位置（速度から予測）に重ならない横ずれの候補を毎周期まとめて"
                        "作り、いちばん速いものに乗る（`nav/overtake.py`）。避ける間に速度を抑えない。抜けない前の車には"
                        "止まらず付いていく。0 で従来の横ずらし（`avoid.plan_offset`）"),
+        ParamSpec(group=GROUP_AVOID, key="ot_static", hidden=True, label="障害物を今の位置で止まっていると見て避ける",
+                  min=0, max=1, step=1, default=0, unit="",
+                  note="★A/B 用（比べ終えたら消す）。1 で、追い抜きの計画を速度・予測・学習なしの静的な部分経路"
+                       "（`overtake.plan_static`）にする。前の車には『その手前で止まれる速度』だけで付いていく"),
         ParamSpec(group=GROUP_AVOID, key="obstacle_predict", hidden=True, label="動く障害物の通り道を見込む", min=0, max=1,
                   step=1, default=0, unit="",
                   note="★実験。1で、速度のある障害物（等速で動くと見る）の通り道ぜんぶを避ける。"
@@ -2922,16 +2926,23 @@ class Slam2dRaceLine(Planner):
         # 前後に出せる加速度は速度プロファイルと同じモデル・同じ値（学習した包絡、無ければ摩擦円）
         kw = self._spd(p, path)
         a_lat = kw.get("a_lat", lim.a_lat)
-        obs = self._ot_opponents(path)
-        self._ot_calibrate(path)
-        cfg = replace(cfg, follow_keep=_STOP_GAP + lim.react_s * max(float(vs.speed), 0.0),
-                      env=kw.get("env"), a_accel=float(kw.get("a_accel", lim.a_accel)),
-                      a_brake=float(kw.get("a_brake", lim.a_brake)), grow_learned=self._ot_spread)
-        res = ot_mod.plan(path, idx, pose, float(vs.speed), base.v, a_lat, self._avoid_room(path, p),
-                          obs, cfg, prev=self._ot_prev if mine else None,
-                          s_cum=self._ot_scum,
-                          trail=np.asarray(self._opp_trail) if self._opp_trail else None,
-                          a_grip=kw.get("a_grip"))
+        if p.get("ot_static", 0) > 0:
+            cfg = replace(cfg, env=kw.get("env"), a_accel=float(kw.get("a_accel", lim.a_accel)),
+                          a_brake=float(kw.get("a_brake", lim.a_brake)))
+            res = ot_mod.plan_static(path, idx, pose, float(vs.speed), base.v, a_lat, self._avoid_room(path, p),
+                                     list(self._obs), cfg, prev=self._ot_prev if mine else None,
+                                     s_cum=self._ot_scum, a_grip=kw.get("a_grip"))
+        else:
+            obs = self._ot_opponents(path)
+            self._ot_calibrate(path)
+            cfg = replace(cfg, follow_keep=_STOP_GAP + lim.react_s * max(float(vs.speed), 0.0),
+                          env=kw.get("env"), a_accel=float(kw.get("a_accel", lim.a_accel)),
+                          a_brake=float(kw.get("a_brake", lim.a_brake)), grow_learned=self._ot_spread)
+            res = ot_mod.plan(path, idx, pose, float(vs.speed), base.v, a_lat, self._avoid_room(path, p),
+                              obs, cfg, prev=self._ot_prev if mine else None,
+                              s_cum=self._ot_scum,
+                              trail=np.asarray(self._opp_trail) if self._opp_trail else None,
+                              a_grip=kw.get("a_grip"))
         status = self._ot_apply(path, idx, res, mine, p)
         self._ot_status, self._ot_lead, self._ot_lead_u = status, res.lead, res.lead_u
         self._avoid_ms = (time.perf_counter() - t0) * 1000.0
@@ -3147,8 +3158,9 @@ class Slam2dRaceLine(Planner):
         base = body.clearance(path.xy[ext])
         if bool((wall < np.minimum(p["avoid_clear"], base - 0.02)).any()):
             return f"壁{float(wall.min()) * 100:.0f}cm"
+        static = p.get("ot_static", 0) > 0
         for o in self._obs:
-            if o.speed < obs_mod.MOVING_MIN_SPEED and o.pts is not None:
+            if (static or o.speed < obs_mod.MOVING_MIN_SPEED) and o.pts is not None:
                 c = av_mod.clearance_to_points(wxy, self._footprint(), o.pts)
                 if c < p["avoid_clear"]:
                     return f"障害物{c * 100:.0f}cm"

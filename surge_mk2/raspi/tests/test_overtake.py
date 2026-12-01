@@ -177,6 +177,97 @@ class TestOvertake(unittest.TestCase):
         self.assertLess(ms, 15.0, f"{ms:.1f}ms")
 
 
+def _plan_static(path, obs, v_now=3.0, pose=None, prev=None, half=0.7, **kw):
+    pose = pose or (R, 0.0, math.pi / 2)
+    return ot.plan_static(path, 0, pose, v_now, path.v, 6.0, _room(path, half), obs, _cfg(**kw), prev=prev)
+
+
+class TestStaticPlan(unittest.TestCase):
+    """`plan_static`: その瞬間の障害物の位置と、経路に沿って進む速さ（車間の変化率）だけで引く。"""
+
+    def setUp(self):
+        self.path = _ring()
+
+    def test_clear_when_nothing_on_the_line(self):
+        self.assertEqual(_plan_static(self.path, []).status, "clear")
+        self.assertEqual(_plan_static(self.path, [_at(self.path, 3.0, d=0.6)]).status, "clear")
+
+    def test_obstacle_is_avoided_with_margin(self):
+        cfg = _cfg()
+        o = _at(self.path, 4.0)
+        res = _plan_static(self.path, [o])
+        self.assertEqual(res.status, "avoid")
+        self.assertGreater(_min_gap(self.path, res, o, cfg), cfg.margin_lat - 0.02)
+
+    def test_car_we_cannot_catch_is_followed_not_dropped(self):
+        """今は自車より速い相手も消さず、横へ出ずに付いていく（カーブで減速する相手に追突しない）。"""
+        res = _plan_static(self.path, [_at(self.path, 2.0, vx_along=5.0)])
+        self.assertEqual(res.status, "blocked")
+        self.assertAlmostEqual(res.lead.u, 5.0, delta=0.05)
+
+    def test_slower_car_is_stretched_by_the_closing_rate(self):
+        """前を進む相手は、追いつくまでに進むぶん先まで塞ぐ。抜き切るまで横に居る（戻るのが静止物より先）。"""
+        a = _plan_static(self.path, [_at(self.path, 3.0)])
+        b = _plan_static(self.path, [_at(self.path, 3.0, vx_along=1.5)])
+        self.assertEqual(b.status, "avoid")
+        self.assertGreater(b.cand.S2, a.cand.S2 + 1.0)
+
+    def test_pass_that_cannot_finish_in_the_room_is_not_started(self):
+        """横の道幅が途中で尽き、その手前で相手の前に出られないなら横へ出ない（"blocked" で付いていく）。"""
+        n = len(self.path)
+        s = np.arange(n) * self.path.length / n
+        room_l = np.where(s > 7.0, 0.15, 0.7)
+        room_r = room_l.copy()
+        pose = (R, 0.0, math.pi / 2)
+        res = ot.plan_static(self.path, 0, pose, 3.0, self.path.v, 6.0, (room_l, room_r),
+                             [_at(self.path, 3.0, vx_along=1.5)], _cfg())
+        self.assertEqual(res.status, "blocked")
+        self.assertIsNotNone(res.lead)
+        self.assertAlmostEqual(res.lead.u, 1.5, delta=0.05)
+        self.assertAlmostEqual(res.lead.s_lo, 3.0 - 0.10, delta=0.08)   # 返す相手は実際の位置
+        # 止まっている物なら同じ道幅で避けられる
+        res2 = ot.plan_static(self.path, 0, pose, 3.0, self.path.v, 6.0, (room_l, room_r),
+                              [_at(self.path, 3.0)], _cfg())
+        self.assertEqual(res2.status, "avoid")
+
+    def test_narrow_road_is_blocked_and_reports_the_lead(self):
+        o = _at(self.path, 3.0)
+        res = _plan_static(self.path, [o], half=0.25)
+        self.assertEqual(res.status, "blocked")
+        self.assertIsNotNone(res.lead)
+        self.assertAlmostEqual(res.lead.s_lo, 3.0 - 0.10, delta=0.08)
+
+    def test_unseen_depth_is_added_behind_the_visible_face(self):
+        """見えているのは手前の面だけ。奥へ `opp_length` の厚みを足して、その先で戻る。"""
+        cfg = _cfg()
+        res = _plan_static(self.path, [_at(self.path, 4.0)])
+        self.assertEqual(res.status, "avoid")
+        self.assertGreaterEqual(res.cand.S2, 4.0 - 0.10 + cfg.opp_length + cfg.margin_long - cfg.rear - 0.25)
+
+    def test_replanning_on_the_previous_plan_is_continuous(self):
+        o = _at(self.path, 4.0)
+        r1 = _plan_static(self.path, [o])
+        a = 1.0 / R
+        d, d1, _ = r1.cand.at(1.0)
+        rr = R - d
+        pose = (rr * math.cos(a), rr * math.sin(a), a + math.pi / 2 + math.atan(d1))
+        n = len(self.path)
+        idx = int(round(a / (2 * math.pi) * n))
+        r2 = ot.plan_static(self.path, idx, pose, 3.0, self.path.v, 6.0, _room(self.path), [o], _cfg(),
+                            prev=r1.cand)
+        self.assertEqual(r2.status, "avoid")
+        self.assertEqual(math.copysign(1, r2.cand.dT), math.copysign(1, r1.cand.dT))
+
+    def test_fast_enough(self):
+        obs = [_at(self.path, 3.0), _at(self.path, 6.0, d=-0.2), _at(self.path, 8.0, d=0.2)]
+        _plan_static(self.path, obs)
+        t0 = time.perf_counter()
+        for _ in range(20):
+            _plan_static(self.path, obs)
+        ms = (time.perf_counter() - t0) / 20 * 1000
+        self.assertLess(ms, 15.0)
+
+
 class TestOpponentModel(unittest.TestCase):
     """他車の予測: 経路に沿った進め方・速度プロファイル・カーブで横の速度を使わない。"""
 
