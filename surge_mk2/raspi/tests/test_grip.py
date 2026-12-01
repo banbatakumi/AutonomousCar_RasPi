@@ -781,7 +781,7 @@ class TestParamsAndModes(unittest.TestCase):
         shown = {q["key"] for q in ids["slam2d_route"]["params"]}
         self.assertIn("v_max", shown)
         self.assertIn("line_margin", shown)
-        self.assertNotIn("look_k", shown)
+        self.assertNotIn("join_speed", shown)
         # 同時に出る数で数える（`show_if`: 学習 ON なら学習の設定、OFF なら手で決める上限だけが出る）
         params = ids["slam2d_route"]["params"]
         for learn in (0.0, 1.0):
@@ -791,8 +791,8 @@ class TestParamsAndModes(unittest.TestCase):
         manual = {q["key"] for q in params if q["show_if"] == {"grip_learn": [0.0]}}
         self.assertEqual(manual, {"lat_max", "accel_max", "brake_max"})
         # 隠した項目は、保存済みの設定・GUI から来た値を読まない（bench だけ上書きできる）
-        self.assertEqual(merged_params("slam2d_route", {"look_k": 1.5})["look_k"], 0.45)
-        self.assertEqual(merged_params("slam2d_route", {"look_k": 1.5}, hidden=True)["look_k"], 1.5)
+        self.assertEqual(merged_params("slam2d_route", {"join_speed": 1.0})["join_speed"], 0.5)
+        self.assertEqual(merged_params("slam2d_route", {"join_speed": 1.0}, hidden=True)["join_speed"], 1.0)
         self.assertEqual(merged_params("slam2d_route", {"v_max": 3.0})["v_max"], 3.0)
         self.assertIsNotNone(merged_params("slam2d_raceline", {}))     # bench 用には残っている
 

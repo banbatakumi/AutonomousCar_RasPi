@@ -11,7 +11,7 @@ import unittest
 
 import numpy as np
 
-from raspi.auto.registry import PLANNERS
+from raspi.auto.registry import PLANNERS, merged_params
 from raspi.nav.mpc import MPCConfig, MPCFollower
 from raspi.nav.purepursuit import SteerMap
 from raspi.tests.test_laptime import _line, stadium
@@ -199,8 +199,8 @@ class TestMPC(unittest.TestCase):
 
     def test_plannerの切替パラメータ(self):
         keys = {s.key for s in PLANNERS["slam2d_raceline"].params}
-        self.assertTrue({"ctrl_mode", "mpc_horizon", "mpc_dt", "mpc_q_y", "mpc_q_psi",
-                         "mpc_r_d"} <= keys)
+        self.assertIn("ctrl_mode", keys)
+        self.assertEqual(merged_params("slam2d_raceline", {})["ctrl_mode"], 1.0)   # 既定は MPC
 
 
 if __name__ == "__main__":

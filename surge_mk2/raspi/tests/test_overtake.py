@@ -248,7 +248,7 @@ class TestRecordState(unittest.TestCase):
 
         lead = ot.Track(s_lo=1.2, s_hi=1.5, d_lo=-0.1, d_hi=0.1, u=0.8, moving=True, src=None)
         st = AutoState(grip={"lat": 5.0})
-        p = {"obstacle_avoid": 1.0, "us_learn": 1.0}
+        p = {"obstacle_avoid": 1.0}
         Slam2dRaceLine._record_state(self._planner("blocked", lead), st, p)
         self.assertEqual(st.overtake, "blocked")
         self.assertEqual((st.ot_lead_s, st.ot_lead_d, st.ot_lead_u), (1.2, 0.0, 0.8))
@@ -256,14 +256,14 @@ class TestRecordState(unittest.TestCase):
         self.assertEqual(st.grip["lat"], 5.0)               # 横グリップの学習の値は消さない
         self.assertEqual((st.grip["us_k"], st.grip["us_ready"], st.grip["us_lock"]), (0.0021, 1.0, 4.8))
 
-    def test_nothing_when_features_are_off(self):
+    def test_overtake_is_empty_when_avoidance_is_off(self):
         from raspi.auto.slam2d_raceline import Slam2dRaceLine
         from raspi.msgs import AutoState
 
         st = AutoState()
-        Slam2dRaceLine._record_state(self._planner("blocked", None), st,
-                                     {"obstacle_avoid": 0.0, "us_learn": 0.0})
-        self.assertEqual((st.overtake, st.avoid_ms, st.grip), ("", 0.0, {}))
+        Slam2dRaceLine._record_state(self._planner("blocked", None), st, {"obstacle_avoid": 0.0})
+        self.assertEqual((st.overtake, st.avoid_ms), ("", 0.0))
+        self.assertIn("us_k", st.grip)                      # アンダーステアの学習は常に載る
 
 
 class TestPathLength(unittest.TestCase):

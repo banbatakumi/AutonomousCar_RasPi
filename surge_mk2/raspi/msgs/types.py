@@ -799,7 +799,7 @@ class AutoState(MsgBase):
     #: `events`・`trials`・`passes`＝前兆・試行・通過の数、`win`＝減速を判断した周の数、
     #: `lag_dec`＝直近の周の、制動区間の終わりで車速が計画より速かったぶん [m/s]
     grip: dict[str, float] = msgspec.field(default_factory=dict)
-    #: `us_learn` が 1 の間、`grip` には `us_k`（アンダーステア勾配 K [rad/(m/s²)]）・`us_ready`（推定を使っているか）・
+    #: RACE の間、`grip` には `us_k`（アンダーステア勾配 K [rad/(m/s²)]）・`us_ready`（推定を使っているか）・
     #: `us_lock`（舵の上限で出せる横加速度 [m/s²]、無ければ 0）も入る（`raspi/nav/understeer.py`）
 
     # ── 追い抜き（`raspi/nav/overtake.py`）。記録から判定を追うためのもので、GUI は使わない ──

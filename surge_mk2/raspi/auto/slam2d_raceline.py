@@ -652,21 +652,33 @@ def _optimize_line(trinary: np.ndarray, resolution: float, origin: tuple[float, 
     return rl_mod.optimize(grid, cl, **line_kwargs(p, vehicle, refine, grip, parallel, k_us))
 
 
+#: Pure Pursuit の前方注視 `Ld = _LOOK_K × 速度 + _LOOK_MIN`。★0.7 は狭いコースで内を切りすぎた（2m/s の toyota で
+#: 衝突 10 回・横偏差 16cm、0.45 にすると衝突 0・6.2cm で舵も滑らかになった）。経験則
+_LOOK_K = 0.45
+_LOOK_MIN = 0.30
+#: Pure Pursuit の曲率フィードフォワードの重み（注視区間で平均した曲率を足元の経路の曲率に差し替える割合）。
+#: ★0 だと S 字で内側を切り続けた（3m/s で ±15cm）。0.5 ではチケイン（circuit_chicane_a）で内を切って衝突、0.8 で 0 回。経験則
+_STEER_FF = 0.8
+#: 速度を読む先読み時間 [s]（開いた経路・`e2e_fusion` など、`speedctl.ref_command` を通さない所の速度指令。
+#: 遅延補償の位置からこの時間ぶん先の経路の速度）。経験則
+_SPEED_PREVIEW_S = 0.1
+
+
 def pursuit_config(p: dict[str, float], vehicle) -> PursuitConfig:
     return PursuitConfig(
         wheelbase=vehicle.wheelbase, max_steer=vehicle.max_steer,
-        lookahead_k=p["look_k"], lookahead_min=p["look_min"], delay_s=steer_delay(p, vehicle),
-        speed_preview_s=p["speed_preview"], ff_gain=p["steer_ff"],
+        lookahead_k=_LOOK_K, lookahead_min=_LOOK_MIN, delay_s=steer_delay(p, vehicle),
+        speed_preview_s=_SPEED_PREVIEW_S, ff_gain=_STEER_FF,
         steer_map=vehicle.steer_map)
 
 
 def steer_delay(p: dict[str, float], vehicle) -> float:
-    """舵の遅延補償の時間 [s] = 同定した舵・ヨーの遅れ ＋ 指令が届くまで ＋ 手の補正 `delay_trim`。
+    """舵の遅延補償の時間 [s] = 同定した舵・ヨーの遅れ ＋ 指令が届くまで（どれも同定値）。
 
     追従に使う姿勢は車速とジャイロで「今」へ進めてある（`Slam2dNav.pose_now`）ので、
     姿勢の古さの手当ては要らず、指令を出してから曲率に効くまでの遅れだけを見込む。
     """
-    return max(0.0, vehicle.steer_delay_s + cmd_latency(vehicle) + p["delay_trim"])
+    return max(0.0, vehicle.steer_delay_s + cmd_latency(vehicle))
 
 
 def mpc_config(p: dict[str, float], vehicle) -> MPCConfig:
@@ -674,10 +686,9 @@ def mpc_config(p: dict[str, float], vehicle) -> MPCConfig:
     return MPCConfig(
         wheelbase=vehicle.wheelbase, max_steer=vehicle.max_steer,
         steer_rate=steer_rate_for(vehicle.cmd_steer_rate_limit_rad_s),
-        horizon=int(p["mpc_horizon"]), dt=p["mpc_dt"], delay_s=steer_delay(p, vehicle),
-        q_y=p["mpc_q_y"], q_psi=p["mpc_q_psi"], r_d=p["mpc_r_d"],
+        delay_s=steer_delay(p, vehicle),
         steer_map=vehicle.steer_map, servo_gain=vehicle.steer_servo_gain,
-        speed_preview_s=p["speed_preview"])
+        speed_preview_s=_SPEED_PREVIEW_S)
 
 
 # ── 重い計算（ライン・道路グラフ）を回す別プロセス ──
@@ -897,48 +908,9 @@ class Slam2dRaceLine(Planner):
                        "要求する。既定は 0（速度PIで発進）——今は手動操作でだけ使う方針（2026-10-10）"),
 
         ParamSpec(group=GROUP_STEER, key="ctrl_mode", kind="choice", choices=("Pure Pursuit", "MPC"), label="追従方式", min=0, max=1,
-                  step=1, default=0, unit="",
-                  note="★1で舵をMPC（経路座標の線形化自転車モデル＋舵レート制約、`nav/mpc.py`）で決める。"
-                       "速度は経路のプロファイルのまま。既定は0（Pure Pursuit）。MPCは実機で検証済み"),
-        ParamSpec(group=GROUP_STEER, key="mpc_horizon", hidden=True, label="MPC 予測ステップ数", min=5, max=40, step=1,
-                  default=20, unit="",
-                  note="予測区間 = ステップ数×刻み。長いほど先のコーナーに備えるが重い"),
-        ParamSpec(group=GROUP_STEER, key="mpc_dt", hidden=True, label="MPC 刻み", min=0.03, max=0.2, step=0.01,
-                  default=0.1, unit="s", note="1ステップの時間"),
-        ParamSpec(group=GROUP_STEER, key="mpc_q_y", hidden=True, label="MPC 横偏差の重み", min=1, max=1000, step=10,
-                  default=100, unit="", note="上げると経路に寄るが舵が忙しくなる"),
-        ParamSpec(group=GROUP_STEER, key="mpc_q_psi", hidden=True, label="MPC 向き偏差の重み", min=0, max=200, step=1,
-                  default=30, unit="",
-                  note="経路の向きからのずれの重み。上げると進入で向きを早く揃える"),
-        ParamSpec(group=GROUP_STEER, key="mpc_r_d", hidden=True, label="MPC 舵の変化の重み", min=0.01, max=20, step=0.1,
-                  default=5.0, unit="", note="上げると舵が滑らかで遅れる"),
-        ParamSpec(group=GROUP_STEER, key="look_k", hidden=True, label="前方注視の速度係数", min=0.0, max=2.0,
-                  default=0.45, step=0.05, unit="s",
-                  note="Ld = 係数×速度 + 最小値。上げると滑らかだがコーナーで内を切る。"
-                       "★既定0.7は狭いコースで内を切りすぎた（2m/sのtoyotaで衝突10回・"
-                       "横偏差16cm、0.45にすると衝突0・6.2cmで舵も滑らかになった）"),
-        ParamSpec(group=GROUP_STEER, key="look_min", hidden=True, label="前方注視の最小値", min=0.15, max=1.5,
-                  default=0.30, step=0.05, unit="m",
-                  note="低速時の注視距離。小さすぎると舵が振動する"),
-        ParamSpec(group=GROUP_STEER, key="delay_trim", hidden=True, label="遅延補償の補正", min=-0.05, max=0.3,
-                  default=0.0, step=0.01, unit="s",
-                  note="★舵の遅延補償は同定値（舵のむだ時間＋ヨーの遅れ＋通信、約0.05s）から決まる（Pure Pursuit・MPC 共通）。"
-                       "ここはそれに足す補正。追従に使う姿勢は車速とジャイロで『今』へ進めてあるので、"
-                       "以前の『遅延補償』（`delay_s`、0.15 前後。姿勢の古さの手当て込み）とは意味が違うので、"
-                       "キーを変えてある（保存済みの `delay_s` は読まない）"),
-        ParamSpec(group=GROUP_STEER, key="tick", hidden=True, label="点群の合間も追従を更新", min=0, max=1, step=1,
-                  default=1, unit="",
-                  note="★1で、点群（10Hz）の合間も 50Hz で舵と速度を計算し直す（姿勢は車速とジャイロで"
-                       "進める）。0 だと 10Hz——3m/s では 1 周期に 30cm 進む間、同じ舵のまま"),
-        ParamSpec(group=GROUP_STEER, key="steer_ff", hidden=True, label="曲率フィードフォワード", min=0.0, max=1.0, default=0.8,
-                  step=0.1, unit="",
-                  note="★Pure Pursuit は注視区間で平均した曲率で曲がるので、S字で内側を切り続ける"
-                       "（3m/sで±15cm）。足元の経路の曲率に差し替える重み。0で従来どおり。"
-                       "0.5ではチケイン（circuit_chicane_a）で内を切って衝突、0.8で0回"),
-        ParamSpec(group=GROUP_SPEED, key="speed_preview", hidden=True, label="速度の先読み（前倒し 0 のとき）", min=0.0,
-                  max=1.0, default=0.1, step=0.05, unit="s",
-                  note="『速度指令の前倒し』が 0 のときだけ効く。遅延補償の位置からこの時間ぶん先の"
-                       "速度をそのまま指令する（旧方式）"),
+                  step=1, default=1, unit="",
+                  note="★1で舵をMPC（経路座標の線形化自転車モデル＋舵レート制約、`nav/mpc.py`。重みは `MPCConfig` の既定値）"
+                       "で決める（既定・実機で検証済み）。0 は Pure Pursuit（MPC が解けないときの退避と同じ）"),
         ParamSpec(group=GROUP_SAFETY, key="join_speed", hidden=True, label="経路に乗るまでの速度", min=0.2, max=1.5,
                   default=0.5, step=0.05, unit="m/s",
                   note="★合流の一時経路（`_join_back`）を作れなかったときだけ使う上限。普段は走り出し・乗り直しも"
@@ -1043,10 +1015,6 @@ class Slam2dRaceLine(Planner):
                   note="★1 = 学習が落ち着いたら、学習した限界でラインを引き直して乗り移る。既定は 0: "
                        "シムで衝突は出なくなった（15 本）が、路面によって遅くなる（μ0.70 で −1〜2%、"
                        "μ0.30 で +2.5%）。`PROGRESS.md` 2026-10-12 夜の節"),
-        ParamSpec(group=GROUP_STEER, key="us_learn", hidden=True, label="舵の効きの低下を走りながら決める", min=0,
-                  max=1, step=1, default=1, unit="",
-                  note="★1 = 速く曲がると同じ舵でも曲がり方が足りなくなる度合い（アンダーステア勾配 K、床で変わる）を周回中に"
-                       "推定し、MPC・Pure Pursuit の舵の換算に入れる（`nav/understeer.py`）。地図と一緒に保存する。0 = 使わない"),
         ParamSpec(group=GROUP_GRIP, key="grip_down_only", kind="bool", show_if={"grip_learn": (1.0,)},
                   label="下げる方向だけ許す", min=0, max=1, step=1,
                   default=0, unit="",
@@ -1257,7 +1225,7 @@ class Slam2dRaceLine(Planner):
         #: 横グリップの学習（`nav/grip.py`、`grip_learn` が 1 の間だけ働く）。舵角から出る曲率に
         #: 掛ける遅れはヨーの応答ぶん（舵そのものの遅れは実舵角に入っている）
         self._grip = self._grip_make()
-        #: アンダーステア勾配の学習（`nav/understeer.py`、`us_learn` が 1 の間だけ働く）。遅れはヨーの応答ぶん
+        #: アンダーステア勾配の学習（`nav/understeer.py`）。遅れはヨーの応答ぶん
         self._us = UndersteerLearner(
             self.vehicle.steer_map,
             lag_s=(2.0 * self.vehicle.yaw_damping / self.vehicle.yaw_natural_freq_rad_s
@@ -1331,7 +1299,7 @@ class Slam2dRaceLine(Planner):
         self.slam.on_vehicle_state(vs)
         if self._grip_on and self.phase == RACE:
             self._grip_observe(vs)
-        if self.phase == RACE and (self._last_p or {}).get("us_learn", 0) > 0:
+        if self.phase == RACE:
             self._us_observe(vs)
 
     def set_engaged(self, engaged: bool) -> None:
@@ -1658,7 +1626,7 @@ class Slam2dRaceLine(Planner):
         """記録（MCAP）から判断を追うための内部状態を `AutoState` に載せる（RACE 段）。GUI は使わない。
 
         - 追い抜き（`nav/overtake.py`）の判定と先行車。使っていない（`obstacle_avoid` が 0）間は空
-        - アンダーステアの学習（`nav/understeer.py`）の K と舵の上限の横加速度を `grip` に（`us_learn` が 1 の間だけ）
+        - アンダーステアの学習（`nav/understeer.py`）の K と舵の上限の横加速度を `grip` に
         """
         if p.get("obstacle_avoid", 0) > 0:
             st.overtake = self._ot_status
@@ -1668,10 +1636,9 @@ class Slam2dRaceLine(Planner):
                 st.ot_lead_s = round(float(lead.s_lo), 3)
                 st.ot_lead_d = round(0.5 * (float(lead.d_lo) + float(lead.d_hi)), 3)
                 st.ot_lead_u = round(float(lead.u), 3)
-        if p.get("us_learn", 0) > 0:
-            us = self._us
-            st.grip = {**st.grip, "us_k": round(us.k, 6), "us_ready": 1.0 if us.ready else 0.0,
-                       "us_lock": round(us.a_lock or 0.0, 3)}
+        us = self._us
+        st.grip = {**st.grip, "us_k": round(us.k, 6), "us_ready": 1.0 if us.ready else 0.0,
+                   "us_lock": round(us.a_lock or 0.0, 3)}
 
     # ── 点群の合間の追従 ──
 
@@ -1682,7 +1649,7 @@ class Slam2dRaceLine(Planner):
         速度を抑えた理由（推測航法・MD の異常・障害物の手前）は、抑えた値を上限として持ち越す。
         """
         path = self._tick_path
-        if (path is None or p["tick"] <= 0 or not st.ready or st.brake or st.launch
+        if (path is None or not st.ready or st.brake or st.launch
                 or self.phase != RACE):
             return
         # 横グリップの前兆で落とした値は持ち越さない（`tick` が 100Hz の最新の値を直に読む）
@@ -2576,8 +2543,8 @@ class Slam2dRaceLine(Planner):
         return follow(path, pose, vs.speed, vs.steer_actual, cfg, hint=hint)
 
     def _us_k(self, p: dict[str, float]) -> float:
-        """追従の舵の換算に入れるアンダーステア勾配 K [rad/(m/s²)]（`us_learn` が 0 なら 0）。"""
-        return self._us.k if p.get("us_learn", 0) > 0 else 0.0
+        """追従の舵の換算に入れるアンダーステア勾配 K [rad/(m/s²)]（`nav/understeer.py`。学習前は保存値か 0）。"""
+        return self._us.k
 
     def _us_note(self, p: dict[str, float]) -> str:
         """reason の注記: 学習したアンダーステア勾配（使っていなければ空）と、MPC を使えなかった理由。"""
@@ -2586,8 +2553,6 @@ class Slam2dRaceLine(Planner):
         return self._us_note_k(p)
 
     def _us_note_k(self, p: dict[str, float]) -> str:
-        if p.get("us_learn", 0) <= 0:
-            return ""
         us = self._us
         if us.ready:
             note = f"・舵の効き K {us.k * 1000:.2f}e-3"
@@ -3619,8 +3584,8 @@ class Slam2dRaceLine(Planner):
         return rl
 
     def _lock_a(self, p: dict[str, float]) -> float | None:
-        """速度の計画に使う、舵の上限で出せる横加速度（`us_learn` が 0 なら `None`）。鍵に使うので 0.1 刻みに丸める。"""
-        a = self._us.a_lock if p.get("us_learn", 0) > 0 else None
+        """速度の計画に使う、舵の上限で出せる横加速度（まだ測れていなければ `None`）。鍵に使うので 0.1 刻みに丸める。"""
+        a = self._us.a_lock
         return None if a is None else round(a, 1)
 
     def _lock_capped(self, path: rl_mod.RaceLine, p: dict[str, float],
