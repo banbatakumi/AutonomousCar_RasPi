@@ -205,3 +205,41 @@ class TestMPC(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDisturbanceObserver(unittest.TestCase):
+    """モデルに無いずれの推定（`MPCConfig.dist_tau_s`、`MPCFollower._observe`）。"""
+
+    def test_lateral_drift_is_estimated_and_cancelled(self):
+        """車が横へ一定の角度 β で流れる（後輪の横すべり）なら、推定がβに近づき、横偏差が残らない。"""
+        beta = 0.04
+        path = straight(30.0)
+        cfg = MPCConfig()
+        mpc = MPCFollower()
+        x, y, yaw, steer, v, dt = 0.0, 0.0, 0.0, 0.0, 2.0, 0.02
+        cross = []
+        for k in range(int(8.0 / dt)):
+            pp = mpc.follow(path, (x, y, yaw), v, steer, cfg, now=k * dt)
+            steer = pp.steer
+            x += v * (math.cos(yaw) - beta * math.sin(yaw)) * dt
+            y += v * (math.sin(yaw) + beta * math.cos(yaw)) * dt
+            yaw += v / L * math.tan(steer) * dt
+            cross.append(pp.cross_track)
+        self.assertAlmostEqual(mpc.slip, beta, delta=0.01)
+        self.assertLess(abs(np.mean(cross[-50:])), 0.01)
+
+    def test_rebuilt_path_is_not_compared(self):
+        """毎回作り直す経路（同じ形でも別の配列）では推定しない。★`id()` で比べていた頃は、解放された前の配列の
+        id を新しい配列が再利用すると、別の経路に対する偏差の差を「ずれ」として推定に入れえた。"""
+        from raspi.nav.raceline import RaceLine
+        cfg = MPCConfig()
+        mpc = MPCFollower()
+        base = np.c_[np.arange(200) * 0.05, np.zeros(200)]
+        kap, v = np.zeros(200), np.full(200, 2.0)
+        for k in range(100):
+            xy = base.copy()
+            xy[:, 1] += 0.004 * k                      # 作り直すたびに横へずらす（前の配列を手放すと同じ id になりやすい）
+            path = RaceLine(xy=xy, v=v, kappa=kap, length=9.95, closed=False)
+            mpc.follow(path, (1.0, 0.0, 0.0), 2.0, 0.0, cfg, now=k * 0.02)
+            del path, xy
+        self.assertEqual((mpc.slip, mpc.dkappa), (0.0, 0.0))

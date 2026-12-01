@@ -131,7 +131,9 @@ class MPCFollower:
         #: モデルに無いずれの推定（モジュール docstring）: 横すべり角 [rad]・曲がり方のずれ [1/m]
         self.slip = 0.0
         self.dkappa = 0.0
-        #: 前回の偏差の測定 `(時刻, 経路の xy の id, e_y, e_psi, 車速, 実効舵角, 経路の曲率)`
+        #: 前回の偏差の測定 `(時刻, 経路の xy, e_y, e_psi, 車速, 実効舵角, 経路の曲率)`。★経路は `id()` ではなく
+        #: 配列そのものを持って `is` で比べる。毎周期作り直す経路（e2e 系・追い抜きの一時経路）は前の配列が解放され、
+        #: 新しい配列が同じ id を再利用しうる（CPython）。そうなると別の経路に対する偏差の差を「ずれ」として推定に入れる
         self._obs: tuple | None = None
 
     def reset(self) -> None:
@@ -186,9 +188,9 @@ class MPCFollower:
             self._obs = None
             return
         _, e_y, e_psi, _, k_i = m
-        cur = (now, id(path.xy), e_y, e_psi, v, delta_now, k_i)
+        cur = (now, path.xy, e_y, e_psi, v, delta_now, k_i)
         prev, self._obs = self._obs, cur
-        if prev is None or prev[1] != cur[1]:
+        if prev is None or prev[1] is not cur[1]:
             return                                # 経路が替わった（偏差の基準が違う）
         dt = now - prev[0]
         vm = 0.5 * (v + prev[4])
