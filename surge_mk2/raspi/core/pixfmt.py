@@ -46,20 +46,36 @@ def yuv420_planes(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray
     return frame[:h], u, v
 
 
-def _yuv420_to_bgr(frame: np.ndarray) -> np.ndarray:
+def _yuv420_to_bgr(frame: np.ndarray, rows: tuple[int, int] | None = None) -> np.ndarray:
     import cv2
 
     y, u, v = yuv420_planes(frame)
+    if rows is not None:
+        # 色差は縦が半分なので、偶数行に広げ、さらに上下 2 行（色差 1 行）の余白を付けて切る。
+        # 色差の拡大（線形補間）は隣の行を見るので、余白があれば帯の中は全面の変換と同じ値になる
+        r0, r1 = rows
+        a0, a1 = max(0, (r0 & ~1) - 2), min(y.shape[0], ((r1 + 1) & ~1) + 2)
+        y, u, v = y[a0:a1], u[a0 // 2:a1 // 2], v[a0 // 2:a1 // 2]
     h, w = y.shape
     cr = cv2.resize(v, (w, h), interpolation=cv2.INTER_LINEAR)
     cb = cv2.resize(u, (w, h), interpolation=cv2.INTER_LINEAR)
-    return cv2.cvtColor(cv2.merge([np.ascontiguousarray(y), cr, cb]), cv2.COLOR_YCrCb2BGR)
+    bgr = cv2.cvtColor(cv2.merge([np.ascontiguousarray(y), cr, cb]), cv2.COLOR_YCrCb2BGR)
+    if rows is not None:
+        bgr = bgr[r0 - a0:r1 - a0]
+    return bgr
 
 
-def to_bgr(frame: np.ndarray, fmt: str) -> np.ndarray:
-    """共有メモリの生フレーム → BGR の `(H, W, 3)`。"""
+def to_bgr(frame: np.ndarray, fmt: str, rows: tuple[int, int] | None = None) -> np.ndarray:
+    """共有メモリの生フレーム → BGR の `(H, W, 3)`。
+
+    :param rows: 画像の行 `(上, 下)` だけを返す（`0 <= 上 < 下 <= H`）。YUV420 は**その帯だけ変換する**
+        （矢印信号のように画面の一部しか見ない側が、全面の変換を払わないため）。値は全面を変換して
+        切り出したものと同じ
+    """
     if is_yuv420(fmt):
-        return _yuv420_to_bgr(frame)
+        return _yuv420_to_bgr(frame, rows)
+    if rows is not None:
+        frame = frame[rows[0]:rows[1]]
     if fmt.startswith("BGR"):
         return frame[..., :3]
     return np.ascontiguousarray(frame[..., 2::-1])

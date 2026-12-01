@@ -67,6 +67,16 @@ class PixfmtTest(unittest.TestCase):
         np.testing.assert_array_equal(rgb, bgr[..., ::-1])
         np.testing.assert_array_equal(preproc_to_rgb(self.i420, "YUV420"), rgb)
 
+    def test_rows_crop_matches_full_conversion(self) -> None:
+        # 帯だけの変換は、全面を変換して切り出したものと同じ（色差に余白を付けて拡大するため）
+        full = pixfmt.to_bgr(self.i420, "YUV420")
+        for r0, r1 in ((5, 30), (4, 30), (0, H), (7, 8)):
+            crop = pixfmt.to_bgr(self.i420, "YUV420", (r0, r1))
+            self.assertEqual(crop.shape, (r1 - r0, W, 3))
+            np.testing.assert_array_equal(crop, full[r0:r1])
+        np.testing.assert_array_equal(pixfmt.to_bgr(self.bgr, "BGR888", (5, 30)), self.bgr[5:30])
+        np.testing.assert_array_equal(pixfmt.to_bgr(self.bgr[..., ::-1], "RGB888", (5, 30)), self.bgr[5:30])
+
     def test_bgr_formats_unchanged(self) -> None:
         np.testing.assert_array_equal(pixfmt.to_rgb(self.bgr, "BGR888"), self.bgr[..., ::-1])
         np.testing.assert_array_equal(pixfmt.to_bgr(self.bgr, "BGR888"), self.bgr)

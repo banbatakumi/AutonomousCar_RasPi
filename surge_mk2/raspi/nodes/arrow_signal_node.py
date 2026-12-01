@@ -94,6 +94,7 @@ from raspi.core.arrow_yolo import YoloArrowDetector
 from raspi.core.auto_gate import IdlePacer, vehicle_armed
 from raspi.core.runner import run_node
 from raspi.core.frame_reader import FrameReader
+from raspi.core.pixfmt import image_hw, to_bgr
 from raspi.msgs import ImageRef, SignalConfig, VehicleState
 from raspi.msgs import Heartbeat as HbMsg
 from raspi.msgs.types import (
@@ -162,6 +163,27 @@ class ArrowResult:
         self.label = label
 
 
+def _signal_mask_u8(frame: np.ndarray, *,
+                    hue_bands: tuple[tuple[int, int], ...] = _DEFAULT_HUE_BANDS,
+                    sat_range: tuple[int, int] = _DEFAULT_SAT_RANGE,
+                    val_min: int = _DEFAULT_VAL_MIN) -> np.ndarray:
+    """`signal_mask` の中身。点灯画素を 255 にした uint8 のマスク（OpenCV の `inRange` で作る）。
+
+    numpy の比較を 8 回重ねていた頃は Pi で 1 フレーム約 4.7ms（30fps で 1 コアの 14%）かかっていた。
+    `inRange`（境界はどちらも含む＝numpy の `>=`・`<=` と同じ）なら同じ結果が約 1/3 の時間で出る
+    """
+    hsv = cv2.cvtColor(np.ascontiguousarray(frame[..., :3]), cv2.COLOR_BGR2HSV)
+    sv_ok = cv2.inRange(hsv, (0, int(sat_range[0]), int(val_min)), (255, int(sat_range[1]), 255))
+    hue = hsv[..., 0]
+    hue_ok = None
+    for lo, hi in hue_bands:
+        m = cv2.inRange(hue, int(lo), int(hi))
+        hue_ok = m if hue_ok is None else cv2.bitwise_or(hue_ok, m)
+    if hue_ok is None:
+        return np.zeros(hue.shape, dtype=np.uint8)
+    return cv2.bitwise_and(hue_ok, sv_ok)
+
+
 def signal_mask(frame: np.ndarray, *,
                 hue_bands: tuple[tuple[int, int], ...] = _DEFAULT_HUE_BANDS,
                 sat_range: tuple[int, int] = _DEFAULT_SAT_RANGE,
@@ -172,14 +194,7 @@ def signal_mask(frame: np.ndarray, *,
     色相帯を複数OR合成する——矢印の色そのものに意味はなく、青/紫/緑いずれかの
     薄い帯で光っていれば点灯とみなす（モジュールdocstring参照）。
     """
-    hsv = cv2.cvtColor(frame[..., :3], cv2.COLOR_BGR2HSV)
-    h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-    sat_ok = (s >= sat_range[0]) & (s <= sat_range[1])
-    val_ok = v >= val_min
-    hue_ok = np.zeros(h.shape, dtype=bool)
-    for lo, hi in hue_bands:
-        hue_ok |= (h >= lo) & (h <= hi)
-    return hue_ok & sat_ok & val_ok
+    return _signal_mask_u8(frame, hue_bands=hue_bands, sat_range=sat_range, val_min=val_min) > 0
 
 
 class ArrowSignalDetector:
@@ -198,26 +213,33 @@ class ArrowSignalDetector:
         self.min_lit_frac = min_lit_frac
         self.center_deadband_frac = center_deadband_frac
 
+    def roi_rows(self, h: int) -> tuple[int, int]:
+        """画像の高さ `h` に対する ROI 帯の行 `(上, 下)`。空なら `上 >= 下`。"""
+        return max(0, int(self.roi_band[0] * h)), min(h, int(self.roi_band[1] * h))
+
     def process_frame(self, frame: np.ndarray) -> ArrowResult:
-        h, w = frame.shape[:2]
-        v0 = max(0, int(self.roi_band[0] * h))
-        v1 = min(h, int(self.roi_band[1] * h))
+        """BGR の全画面 → 判定。"""
+        v0, v1 = self.roi_rows(frame.shape[0])
         if v1 <= v0:
             return ArrowResult(None)
-        roi = frame[v0:v1, :, :]
+        return self.process_roi(frame[v0:v1, :, :])
 
-        mask = signal_mask(roi, hue_bands=self.hue_bands, sat_range=self.sat_range,
-                           val_min=self.val_min)
-        lit_frac = float(mask.mean())
-        if lit_frac < self.min_lit_frac:
+    def process_roi(self, roi: np.ndarray) -> ArrowResult:
+        """BGR の ROI 帯だけ → 判定（ノードは帯だけを色に直して渡す。`ArrowSignalNode.run`）。"""
+        if roi.shape[0] == 0:
+            return ArrowResult(None)
+        mask = _signal_mask_u8(roi, hue_bands=self.hue_bands, sat_range=self.sat_range,
+                               val_min=self.val_min)
+        lit_frac = cv2.countNonZero(mask) / float(mask.size)
+        if lit_frac < self.min_lit_frac or lit_frac <= 0.0:
             return ArrowResult(None, lit_frac=lit_frac)
 
         # 重心のROI中心からの水平偏差で方向を判定する（矢印は指す側にドットが
         # 偏るドットマトリクス表示という前提。実物看板での最終確認が要る——
         # `line_perception_node.py`が白線の形状フィルタについて書いているのと
         # 同じ理由で、実コース以外での検証が原理的に当たらない領域）
+        weights = cv2.reduce(mask, 0, cv2.REDUCE_SUM, dtype=cv2.CV_64F).ravel()
         cols = np.arange(mask.shape[1])
-        weights = mask.sum(axis=0).astype(np.float64)
         centroid_u = float((cols * weights).sum() / weights.sum())
         offset_frac = (centroid_u - mask.shape[1] / 2.0) / mask.shape[1]
 
@@ -314,13 +336,18 @@ class ArrowSignalNode:
 
     # ── 1周期ぶんの処理（純粋関数。バスを知らない） ──
 
-    def process_cycle(self, frame: np.ndarray | None) -> RouteSelect | None:
+    def process_cycle(self, frame: "np.ndarray | _RoiFrame | None") -> RouteSelect | None:
         """`frame`が`None`（DISARM中・読み取り失敗）ならconfirm状態は動かさず、
         既に確定済みの値があればそのまま流し続ける（`RouteSelect`は繰り返し
         publishしてよい契約——モジュールdocstring参照）。
         """
-        if frame is not None:
+        result: ArrowResult | None = None
+        if isinstance(frame, _RoiFrame):
+            # `run()` が古典CVのために ROI 帯だけを色に直したもの
+            result = self.detector.process_roi(frame.bgr)
+        elif frame is not None:
             result = self._active_detector().process_frame(frame)
+        if result is not None:
             self.last_result = result
             raw = result.value
             if raw in ("left", "right"):
@@ -433,8 +460,14 @@ class ArrowSignalNode:
                     else:
                         got = self.read_frame(ref)
                         if got is not None:
-                            frame, _t_capture = got
-                            frame = _to_bgr(frame, ref.fmt)
+                            raw, _t_capture = got
+                            if self.active_method == "yolo":
+                                frame = _to_bgr(raw, ref.fmt)
+                            else:
+                                # 古典CVは ROI 帯しか見ないので、帯だけを色に直す（全面の変換を払わない）
+                                rows = self.detector.roi_rows(image_hw(raw, ref.fmt)[0])
+                                frame = (_RoiFrame(_to_bgr(raw, ref.fmt, rows))
+                                         if rows[1] > rows[0] else None)
                             self._last_ring_seq = ref.ring_seq
 
             if skip_same_frame:
@@ -479,11 +512,19 @@ class ArrowSignalNode:
             pacer.idle_sleep(active)
 
 
-def _to_bgr(frame: np.ndarray, fmt: str) -> np.ndarray:
-    """共有メモリの生フレーム → BGR の (H, W, 3)。`fmt` は `ImageRef.fmt`（メモリ上のバイト順）。"""
-    from raspi.core.pixfmt import to_bgr
+class _RoiFrame:
+    """`run()` が ROI 帯だけを BGR に直したもの（`process_cycle` が全画面と見分ける）。"""
 
-    return to_bgr(frame, fmt)
+    __slots__ = ("bgr",)
+
+    def __init__(self, bgr: np.ndarray) -> None:
+        self.bgr = bgr
+
+
+def _to_bgr(frame: np.ndarray, fmt: str, rows: tuple[int, int] | None = None) -> np.ndarray:
+    """共有メモリの生フレーム → BGR の (H, W, 3)。`fmt` は `ImageRef.fmt`（メモリ上のバイト順）。
+    `rows` を渡すとその行だけ（`pixfmt.to_bgr`）。"""
+    return to_bgr(frame, fmt, rows)
 
 
 def _parse_band(s: str) -> tuple[float, float]:

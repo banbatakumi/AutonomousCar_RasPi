@@ -56,6 +56,36 @@ class TestSignalMask(unittest.TestCase):
         self.assertFalse(bool(mask[0, 2]), "無点灯の背景が点灯扱いになっている")
 
 
+class TestSignalMaskMatchesNumpy(unittest.TestCase):
+    """`inRange` に置き換えた `signal_mask` が、元の numpy の比較と画素ごとに一致する。"""
+
+    @staticmethod
+    def _numpy_mask(frame, hue_bands, sat_range, val_min):
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+        hue_ok = np.zeros(h.shape, dtype=bool)
+        for lo, hi in hue_bands:
+            hue_ok |= (h >= lo) & (h <= hi)
+        return hue_ok & (s >= sat_range[0]) & (s <= sat_range[1]) & (v >= val_min)
+
+    def test_random_frames(self):
+        rng = np.random.default_rng(0)
+        det = ArrowSignalDetector()
+        for _ in range(5):
+            frame = rng.integers(0, 256, (60, 80, 3), dtype=np.uint8)
+            got = signal_mask(frame, hue_bands=det.hue_bands, sat_range=det.sat_range,
+                              val_min=det.val_min)
+            np.testing.assert_array_equal(
+                got, self._numpy_mask(frame, det.hue_bands, det.sat_range, det.val_min))
+
+    def test_process_roi_equals_process_frame(self):
+        det = ArrowSignalDetector()
+        frame = _frame_with_arrow(240, 320, lit_col=60, lit_width=40)
+        v0, v1 = det.roi_rows(240)
+        a, b = det.process_frame(frame), det.process_roi(frame[v0:v1])
+        self.assertEqual((a.value, a.lit_frac), (b.value, b.lit_frac))
+
+
 class TestArrowSignalDetector(unittest.TestCase):
     def test_no_lit_pixels_means_not_applicable(self):
         det = ArrowSignalDetector()
