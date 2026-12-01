@@ -368,7 +368,7 @@ Type=oneshot
 ExecStart=/usr/bin/find $ROOT/logs -name '*.sfl' -mtime +7 -delete
 ExecStart=/usr/bin/find $ROOT/logs -name '*.mcap' -mtime +7 -delete
 ExecStart=/usr/bin/find $ROOT/logs -name '*.mcap.bak' -mtime +7 -delete
-# 合計が上限を超えている間、古い順に消す（`mcap_repair --inplace` の `.mcap.bak` も対象）。
+# 合計が上限を超えている間、古い順に消す（mcap_repair --inplace の .mcap.bak も対象）。
 # **最終更新が1分以内のもの（記録中）は消さない**——残りが記録中の1本だけになったとき、それを消すと
 # 書き手は消えた実体へ書き続け、何も残らない。消せるものが無ければやめる
 ExecStart=/bin/sh -c 'cd $ROOT/logs || exit 0; \
@@ -380,7 +380,8 @@ ExecStart=/bin/sh -c 'cd $ROOT/logs || exit 0; \
     [ -n "\$f" ] || break; \
     echo "上限 ${MAX_LOG_MB}MB 超過のため削除: \$f"; rm -f "\$f"; \
   done'
-# 各サービスの標準出力（`logs/<名前>.out`、unit の `StandardOutput=append:`）は追記だけで、
+# 各サービスの標準出力（logs/<unit 名>.out、unit の StandardOutput=append:）は追記だけで、
+# ★ このコメントは <<EOF の中なのでバッククォートを書かない（コマンドとして実行される）
 # 放っておくと際限なく伸びる（カメラの再起動ループや LOG の連発で数十MB）。
 # ${OUT_MAX_MB}MB を超えたら末尾 ${OUT_KEEP_MB}MB だけ残す。書き手は O_APPEND で開いているので、
 # その場で中身を差し替えても続きは末尾に付く（ファイルを消すと書き手は消えたファイルに書き続ける）
