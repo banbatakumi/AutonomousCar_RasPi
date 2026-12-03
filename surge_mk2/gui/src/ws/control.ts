@@ -285,7 +285,7 @@ export class ControlChannel {
   }
 
   /**
-   * 「地図を確定」。**周回の自動判定が滑ったときの逃げ道**（`nav/slam.py`）。
+   * 「地図を確定」。**周回の自動判定が滑ったときの逃げ道**（`raspi/auto/_slam2d_nav.py` の `freeze()`）。
    *
    * 真偽値ではなく**回数**でサーバへ渡る（`AutoCtrl.freeze_seq`）。あちらは
    * 現在の意思を繰り返し流す設計なので、`true` を立てると押していないのに

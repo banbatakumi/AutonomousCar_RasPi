@@ -1,6 +1,6 @@
 """`raspi/auto/slam2d_raceline.py`（slam2d版レーシングライン）の統合テスト。
 
-`test_raceline.py`と同じ流儀。`slam2d`のFrontendが実際にraspi側の型
+`slam2d`のFrontendが実際にraspi側の型
 （`Scan`/`VehicleState`）を受け取って動くこと、既存の`raspi/nav/`（経路生成・
 追従・障害物検出）がダックタイピングでそのまま動くことを確認する。
 """

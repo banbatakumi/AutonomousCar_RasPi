@@ -123,7 +123,7 @@ def make_room_points(x: float, y: float, yaw: float, *, n_angles: int = 360,
                      rng: np.random.Generator | None = None) -> ScanPoints:
     """姿勢`(x, y, yaw)`から部屋`segs`を見た点群を、既に脱スキュー済みの体で作る。
 
-    `slam2d.core`は脱スキューをテストする`test_deskew.py`とは別に、grid/scanmatch
+    `slam2d.core`は脱スキューをテストする`test_deskew.py`とは別に、grid・照合
     単体は「既に共通フレームへ変換された点群」を入力に取るので、ここでは
     センサ座標→base_link変換や時刻処理を省いて直接`ScanPoints`を作る。
     """

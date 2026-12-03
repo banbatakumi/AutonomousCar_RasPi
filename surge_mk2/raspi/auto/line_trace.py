@@ -42,7 +42,7 @@ class LineTrace(Planner):
 
     #: `line_perception_node.py` が publish する擬似目標点を使う
     input_topic = TOPIC_LINE_CAM
-    #: カメラ側の推論ケイデンスに余裕を持たせる（`follow_the_gap_cam.py` と同じ理由）
+    #: カメラ側の推論ケイデンス（LiDAR の 10Hz より遅く揺れる）に余裕を持たせる
     stale_ms = 500
     #: 地図もLiDARも使わないので `free_ahead`/`nearest`/`gap` は書かない。
     #: `valid_ratio` だけ白線の検出割合として使う（`plan()` 参照）

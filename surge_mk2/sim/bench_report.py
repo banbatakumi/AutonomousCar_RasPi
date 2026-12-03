@@ -38,8 +38,6 @@ class Result:
         #: EXPLORE段が終わった瞬間（地図構築完了時点）の自己位置・向き誤差。
         #: RACE段の誤差は「凍結地図に対する追跡精度」でしかなく、地図自体が
         #: 歪んでいるかどうかはこの数字でしか直接見えない
-        #: （`/Users/banbatakumi/.claude/plans/slam2d-slam-slam2d-imu-slam-slam2d-imu-nifty-aurora.md`
-        #: フェーズ1参照）
         self.explore_end_pose_err: float | None = None
         self.explore_end_yaw_err: float | None = None
         #: 経路選択走行（`slam2d_route`）の検証。周回ごとに真値で通った道路グラフの

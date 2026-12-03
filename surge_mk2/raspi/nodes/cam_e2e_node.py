@@ -166,7 +166,7 @@ def load_model(onnx_path: Path) -> RegressionModel:
     **契約が合わないモデルは読まない。** 出力が2個でない（操舵だけの旧モデル、
     セグメンテーション用を置き間違えた等）、前処理の版が違う、物理量へ戻す
     基準が無い——どれも「読めてしまうが走りがおかしい」になるので例外にする。
-    `ml_cam_e2e/eval.py` も同じ関数で読む（実車と同じ経路で評価するため）。
+    `ml_cam_e2e/eval_model.py` も同じ関数で読む（実車と同じ経路で評価するため）。
     """
     if not onnx_path.exists():
         raise FileNotFoundError(f"モデルが見つかりません: {onnx_path}")

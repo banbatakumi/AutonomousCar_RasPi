@@ -79,7 +79,7 @@ const MINI_ZOOM_MAX_M = 8
 const PAD_ARM_TOGGLE = 0
 /** □ — クラクション */
 const PAD_HORN = 2
-/** △ — サイドブレーキの ON/OFF トグル。走行中でも ON にできる（`AuxPanel.tsx` の ON/OFF ボタンと同じ）。
+/** △ — サイドブレーキの ON/OFF トグル。走行中でも ON にできる（`DriveControls.tsx` の ON/OFF ボタンと同じ）。
  * **押した瞬間だけ** 反転する */
 const PAD_SIDE_BRAKE = 3
 /** L1 — Rレンジ（パッドのブレーキは L2（アナログ、下記）だけ）。
@@ -222,7 +222,7 @@ export function useCommandLoop(
       if (pads.rose(pad, PAD_LIDAR_EXPAND)) ui.set({ lidarExpanded: !ui.lidarExpanded })
 
       // △＝サイドブレーキの ON/OFF トグル。
-      // **走行中でも ON にできる**（`AuxPanel.tsx` の画面ボタンと同じ。ハンドブレーキ
+      // **走行中でも ON にできる**（`DriveControls.tsx` の画面ボタンと同じ。ハンドブレーキ
       // ターンのような使い方を妨げない）。STM32 側は速度に関わらず
       // 即座に後輪を位置制御へ切り替えて固定するので（`protocol.toml` flags2）、
       // 高速走行中に踏むとロックしてスピン/スリップする点は使う側の判断に委ねる
@@ -506,7 +506,7 @@ export function useCommandLoop(
         // 進行方向の超音波が 20cm 未満なら STM32 が単独で最大制動する。
         // **GUI は許可を出すだけで、判定にも制動にも関与しない**（二重制御にしない）
         auto_stop: s.autoStop,
-        // `braking`等と違いトグル。`AuxPanel.tsx` の ON/OFF で切り替える
+        // `braking`等と違いトグル。`DriveControls.tsx` の ON/OFF で切り替える
         side_brake: ui.sideBrakeRequested,
         // ウィンカーも `side_brake` と同じくトグル。灯火系なので未 ARM でも送る
         winker_left: ui.winkerLeftRequested,

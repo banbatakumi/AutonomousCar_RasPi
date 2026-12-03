@@ -23,7 +23,7 @@ from slam2d.tests.helpers import make_room_points  # noqa: E402
 
 def _build_room_grid() -> OccGrid:
     g = OccGrid(resolution=0.05, size_m=12.0, origin=(-1.0, -1.0))
-    # 部屋の中を少し動き回って地図を育てる（`test_scanmatch.py`と同じ手順）
+    # 部屋の中を少し動き回って地図を育てる
     for x, y, yaw in [(3.0, 2.0, 0.0), (3.05, 2.0, 0.05), (3.0, 2.05, -0.05),
                       (2.95, 2.0, 0.0), (3.0, 1.95, 0.02)]:
         g.integrate(make_room_points(x, y, yaw), Pose2D(x, y, yaw))
@@ -49,8 +49,7 @@ class TestGlobalLocalizerUnambiguousRoom(unittest.TestCase):
 
     #: **既定の`spacing=0.3m`は実運用の16m級コース向けの粗さ**——6x4mの
     #: この合成テスト部屋にそのまま使うと、量子化誤差で離れた候補が偶然
-    #: 僅差になり`ambiguous`が誤検出される（実測済み）。`test_scanmatch.py`が
-    #: `DEFAULT_STAGES`をテスト用に広げているのと同じ理由で、部屋の大きさに
+    #: 僅差になり`ambiguous`が誤検出される（実測済み）。部屋の大きさに
     #: 合わせて細かく刻む
     _FINE = LocalizeConfig(spacing=0.1, angle_step=math.radians(10.0))
 

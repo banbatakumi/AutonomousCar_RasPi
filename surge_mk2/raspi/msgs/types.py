@@ -327,8 +327,7 @@ class LineScan(MsgBase):
     `raspi/auto/line_trace.py` は `follow_the_gap.py` と同じ
     `nav.purepursuit.steer_for_target()` をそのまま使える。
 
-    `Scan`（距離配列）とは形が違う情報のため専用の型にしてある
-    （`follow_the_gap_cam.py` が `Scan` を再利用できたのとは対照的）。
+    `Scan`（距離配列）とは形が違う情報のため専用の型にしてある。
     """
     #: 失敗・未選択は `t_capture=0` で出す（`Publisher` は埋めない）
     ZERO_T_CAPTURE_IS_FAILURE: ClassVar[bool] = True

@@ -82,7 +82,7 @@ export function AssistLamps() {
       </span>
       {/* ここから下は自分の操作なのでラッチ不要。押している間だけ光ればよい。
           **ボタンではなくランプにしてある** — マウスで押しっぱなしにすると、
-          カーソルが外れた瞬間に取り残されてクラクションが鳴り続ける（`AuxPanel.tsx` 参照） */}
+          カーソルが外れた瞬間に取り残されてクラクションが鳴り続ける */}
       <span className={`lamp lamp-warn ${ui.braking ? 'on' : ''}`} title="Space / パッド L2">
         BRAKE
       </span>

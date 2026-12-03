@@ -90,7 +90,7 @@
  *
  * **サイドブレーキとウィンカーだけは例外でトグル。**
  * `ui.sideBrakeRequested`/`ui.winkerLeftRequested`/`ui.winkerRightRequested` を
- * `AuxPanel.tsx` の ON/OFF ボタン、またはゲームパッドの**△（サイドブレーキ、
+ * `DriveControls.tsx`（ウィンカーは `rc/WinkerHazard.tsx`）の ON/OFF ボタン、またはゲームパッドの**△（サイドブレーキ、
  * `PAD_SIDE_BRAKE`）・十字キー左/右（ウィンカー、
  * `PAD_WINKER_LEFT`/`PAD_WINKER_RIGHT`）**で切り替え、ここでは毎フレームその値を
  * そのまま送るだけ（`brake`/`horn` のようにキー・パッドの押下状態からは作らない）。
