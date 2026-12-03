@@ -427,7 +427,7 @@ def _lengths(delta: float, v: float, kappa_budget: float, kappa_max: float) -> l
 
 
 def _along_u(o: Obstacle, nrm_k: np.ndarray) -> float:
-    """障害物が経路に沿って進む速さ [m/s]（`plan_static` が使う唯一の速度。動かない物・逆へ進む物は 0）。
+    """障害物が経路に沿って進む速さ [m/s]（`plan` が使う唯一の速度。動かない物・逆へ進む物は 0）。
 
     カーブでは追跡の速度の向きが遅れるので（`_track` の ★）、前へ進んでいれば大きさを使う。"""
     if math.isfinite(o.sv) and o.moved:
