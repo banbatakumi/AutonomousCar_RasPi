@@ -9,7 +9,11 @@
 | [calibration.md](calibration.md) | 車両の校正（試験 `raspi/auto/calib_*`・解析 `tools/calib`）、カメラの校正、車速 KF の調整の設計と手順 |
 | [control_constants.md](control_constants.md) | 制御定数の出どころ（物理・同定・式・方針・経験則） |
 | [competition_plan.md](competition_plan.md) | 大会に向けた計画 |
+| [stereo_plan.md](stereo_plan.md) | 前方ステレオ視（同期・校正・照合・ステレオ E2E）の段階と測定値 |
+| [overtake.md](overtake.md) | 他車の追い抜き（静的な部分経路＋車間の変化率）と toyota2 で抜ける相手の上限 |
 | [review_2026_11_17.md](review_2026_11_17.md) | 横断レビュー（2026-11-17 時点の記録。バグ・認識差・対策の優先度順。対策を入れたら項目を消す） |
+| [techdebt_2026_11_18.md](techdebt_2026_11_18.md) | 技術的負債の棚卸し（2026-11-18 時点の記録。対策を入れたら項目を消す） |
+| [review_2026_12_01_slam2d.md](review_2026_12_01_slam2d.md) | slam2d 系の複雑化のレビュー（2026-12-01 時点の記録。対策を入れたら項目を消す） |
 | [../sim/README.md](../sim/README.md) | シミュレータ（Mac 専用）・コースの作り方・ベンチ |
 | [../gui/README.md](../gui/README.md) | GUI のコード地図 |
 | [../slam2d/README.md](../slam2d/README.md) | 車体非依存の 2D LiDAR SLAM ライブラリ |
