@@ -3,7 +3,7 @@
 自分より遅い車・静止物を避けて抜くための、追跡（`raspi/nav/obstacles.py` の `VelocityTracker`）・追い抜きの計画
 （`raspi/nav/overtake.py`）・付いていく制御（`raspi/auto/slam2d_raceline.py`）の設計。
 2026-12-01 に「その瞬間の地図と障害物の位置から引く静的な部分経路」に作り替えた（経緯と A/B は
-[`review_2026_12_01_slam2d.md`](review_2026_12_01_slam2d.md) §5）。進み具合の正は [`../PROGRESS.md`](../PROGRESS.md)。
+[`archive/review_2026-12-01_slam2d.md`](archive/review_2026-12-01_slam2d.md) §5）。進み具合の正は [`../PROGRESS.md`](../PROGRESS.md)。
 
 ## 1. 結論（どこまで抜けるか）
 

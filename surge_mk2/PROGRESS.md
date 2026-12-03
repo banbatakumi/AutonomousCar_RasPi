@@ -39,7 +39,7 @@
 - **障害物・他車**は `nav/overtake.py`（その瞬間の地図と位置から引く静的な部分経路＋車間の変化率。2026-12-01 に予測つきの計画から置き換えた）、
   抜けない静止物は Hybrid A*。設計と toyota2 で抜ける相手の上限（自分の線上の相手には約 0.65 倍が形の上限）は [`docs/overtake.md`](docs/overtake.md)。
   経路への合流は走り出し・乗り直し・Hybrid A* の後のどれも `_join_back`（作れなければ `join_speed`）の 1 本。**実機・他車では未確認**
-- **slam2d 系の整理（2026-12-01）**: レビューは [`docs/review_2026_12_01_slam2d.md`](docs/review_2026_12_01_slam2d.md)。
+- **slam2d 系の整理（2026-12-01）**: レビューは `docs/archive/review_2026-12-01_slam2d.md`。
   常に同じ値の hidden 設定を削除した。Pi の `config/auto.json` に消した設定のキーが残っても読み飛ばす（害は無い）
 - **走行中の学習**: `raspi/nav/grip.py`（`GripLearner`＝横の上限をタイムで、`LongLearner`＝前後の包絡）と `raspi/nav/understeer.py`（アンダーステア勾配 K）
 - **全域の再特定**は分枝限定法（`slam2d/core/globalmatch.py`＋`_native.c` の `bb_match`、2026-11-20）。
@@ -87,8 +87,7 @@
 - **省電力（2026-11-17、制御系電流 `batt_current[1]` の A-B-A、各 40s）**: DISARM 待機 429mA（ファンの固着修正後）・ARM（mode なし・止めた車）約 820mA。
   ARM の内訳（1.5GHz 固定）はステレオ照合 57・カメラ2台の撮影 111・カメラ無しでも DISARM より +130（STM32/LiDAR 側）。
   未採用の候補: ARM 上限 1.8GHz（−25mA、ステレオ遅れ p50 +2ms）・1.5GHz（−95mA、p90 49.5ms で合格線ぎりぎり）・ARM 中カメラ 15fps（−31mA、GUI 設定だけで可）
-- **未対処のレビュー指摘**: [`docs/review_2026_11_17.md`](docs/review_2026_11_17.md)・[`docs/techdebt_2026_11_18.md`](docs/techdebt_2026_11_18.md)・
-  [`docs/review_2026_12_01_slam2d.md`](docs/review_2026_12_01_slam2d.md)
+- **過去のレビュー**（11-17 横断・11-18 技術的負債・12-01 slam2d）は `docs/archive/` に移した。対処済みでない項目もそこに残っている
 
 ## 実機で確かめること
 
