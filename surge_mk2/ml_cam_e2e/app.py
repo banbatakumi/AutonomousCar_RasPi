@@ -489,7 +489,7 @@ class App(JobPanelBase):
                  foreground="gray").grid(row=7, column=2, sticky="w", pady=(8, 0))
 
         # 既定で反転しない。左右2台の反転は「左右を入れ替えてそれぞれ鏡像」（dataset.py）で、車体の写り方が
-        # 左右対称でないと実機で起きない見え方になる。対称か確かめるまで切っておく（docs/stereo_plan.md 段階5）
+        # 左右対称でないと実機で起きない見え方になる。対称か確かめるまで切っておく（docs/archive/stereo_plan.md 段階5）
         no_flip_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(frame, text="左右反転の水増しを使わない（カメラの映りが左右対称でないとき・片側通行のコース）",
                         variable=no_flip_var).grid(row=8, column=0, columnspan=3, sticky="w",

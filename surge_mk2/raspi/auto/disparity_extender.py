@@ -18,7 +18,7 @@ F1TENTH で広く使われている手法（Nathan Otterness, 2019）。
 FTG は「どれだけ広く空いているか」しか見ないので、**奥まで抜けているかを
 問わない**。Disparity Extender は通れない隙間を先に消したうえで奥行きで選ぶ。
 
-実測（真値で周回計測・180秒・いずれも衝突 0。`PROGRESS.md`）:
+実測（真値で周回計測・180秒・いずれも衝突 0。`docs/PROGRESS.md`）:
 
     circuit  FTG 37.2s → DE 16.9s
     oval     FTG 36.5s → DE 15.8s
@@ -138,7 +138,7 @@ class DisparityExtender(Planner):
         ParamSpec(key="max_speed", label="最高速度", min=0.05, max=3.0, step=0.05,
                   default=0.60, unit="m/s",
                   note="★実車で上げるのは点群の遅延を測ってから。"
-                       "シムでは 1.5 まで衝突なしを確認済み（`PROGRESS.md`）"),
+                       "シムでは 1.5 まで衝突なしを確認済み（`docs/PROGRESS.md`）"),
         ParamSpec(key="min_speed", label="最低速度", min=0.0, max=1.0, step=0.01,
                   default=0.12, unit="m/s",
                   note="減速しきってもこれ以下にはしない。0 にすると詰まった所で動けなくなる"),

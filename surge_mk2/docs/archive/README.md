@@ -14,6 +14,10 @@
 | `ml_lidar_v2_prompt_2026-09.md` | 2026-09 の ML LiDAR v2 向けプロンプト |
 | `stm32_interface_history.md` | `stm32_interface.md` の旧版・変更経緯 |
 | `uart_protocol_history.md` | `uart_protocol.md` の旧版・変更経緯 |
+| `competition_plan.md` | 自動運転ミニカーバトル2026 の出場計画（2026-12-04 に移動。§5 は 12/4 時点の残り） |
+| `control_constants.md` | 制御定数の出どころ（物理・同定・式・方針・経験則）の棚卸し（2026-12-04 に移動） |
+| `stereo_plan.md` | 前方ステレオ視の段階ごとの計画と測定値（2026-12-04 に移動） |
+| `PROTOPEDIA.md` | ProtoPedia 掲載用の紹介文（2026-12-04 に移動） |
 
 ## コードレビュー報告
 

@@ -249,7 +249,7 @@ enc_right_h1c = 0.009826
 enc_right_h2s = -0.040774
 enc_right_h2c = 0.018354
 # ── 車速のカルマンフィルタの調整値（★v0.27。STM32 `src/control/speed_kf.h`）──
-# 下の値の一部は 2026-10-16・17 の記録1本から決めた経験値（`docs/control_constants.md`）。
+# 下の値の一部は 2026-10-16・17 の記録1本から決めた経験値（`docs/archive/control_constants.md`）。
 # 検定は `raspi/tools/kf_consistency.py`（NIS≈1・相関≈0 になること）
 kf_sigma_s_m = 0.0008           # 走行距離の測定ノイズ [m]（★周期誤差を白色雑音として逃がすための水増し。校正後に下げる）
 kf_sigma_a_m_s2 = 0.6           # 加速度の測定ノイズ [m/s²]（車速 0 のとき）
@@ -307,7 +307,7 @@ persist_m = 0.08
 intensity_min = 0
 
 # ── カメラ ───────────────────────────────────────────────────────────────
-# 前方に左右2台のステレオ（基線 75mm。計画と経緯は `docs/stereo_plan.md`）。
+# 前方に左右2台のステレオ（基線 75mm。計画と経緯は `docs/archive/stereo_plan.md`）。
 # **`cam_front` は右＝主カメラ**（libcamera 0 番、バスの `image/front`。推論・前方映像・記録が使う）、
 # `cam_left` は左（libcamera 1 番、`image/left`）。番号と役割の対応は `raspi/core/vehicle.py` の `CAMERA_DEVICES`
 [sensors.cam_front]

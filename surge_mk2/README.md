@@ -4,7 +4,7 @@ Raspberry Pi 5 を上位計算機に使う、自律走行ミニカー **SURGE Ma
 
 センサの取得、自己位置推定、経路計画、自動運転、遠隔操縦用 GUI、走行ログの記録・再生、Mac 上のシミュレーションまでを一体で開発しています。リアルタイム性と安全性が必要な低レベル制御は STM32 側で実行し、Raspberry Pi は認知と判断を担当します。
 
-> **開発中のプロジェクトです。** 実車を動かす前に、必ず [システム全体像](docs/system_overview.md) と [開発ガイド](docs/development.md) を確認してください。現在の実装状況は [PROGRESS.md](PROGRESS.md) を参照してください。
+> **開発中のプロジェクトです。** 実車を動かす前に、必ず [システム全体像](docs/system_overview.md) と [開発ガイド](docs/development.md) を確認してください。現在の実装状況は [docs/PROGRESS.md](docs/PROGRESS.md) を参照してください。
 
 ## システム概要
 
@@ -131,16 +131,29 @@ tools/deploy.sh --test       # 配備後に Raspberry Pi 側のテストを実�
 
 ## ドキュメント
 
-| 目的 | 文書 |
+| 文書 | 内容 |
 | --- | --- |
-| システム全体と設計理由を把握する | [docs/system_overview.md](docs/system_overview.md) |
-| 開発・配備・トラブルシューティング | [docs/development.md](docs/development.md) |
-| UART プロトコル仕様 | [docs/uart_protocol.md](docs/uart_protocol.md) |
-| STM32 とのインターフェース | [docs/stm32_interface.md](docs/stm32_interface.md) |
-| 現在の進捗・実測値 | [PROGRESS.md](PROGRESS.md) |
-| 車両の校正 | [docs/calibration.md](docs/calibration.md) |
-| 文書の一覧 | [docs/README.md](docs/README.md) |
-| 大会に向けた計画 | [docs/competition_plan.md](docs/competition_plan.md) |
+| [docs/system_overview.md](docs/system_overview.md) | システム概要（構成・プロセスとトピック・安全・自動運転・GUI・記録・シム）と設計理由。**まずこれ** |
+| [docs/development.md](docs/development.md) | 開発ガイド。何を直したら何を再起動するか、コマンド集、安全ルール、トラブルシューティング、ログ、学習系の動かし方 |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | 現在の状態・実測値 |
+| [docs/uart_protocol.md](docs/uart_protocol.md) | **UART プロトコル仕様**（**v0.31**）の説明 |
+| [docs/stm32_interface.md](docs/stm32_interface.md) | STM32 側が満たすべき実装要件（送受信・安全・再立ち上げ時の確認） |
+| [docs/calibration.md](docs/calibration.md) | 車両の校正（試験 `raspi/auto/calib_*`・解析 `tools/calib`）、カメラの校正、車速 KF の調整の設計と手順 |
+| [docs/overtake.md](docs/overtake.md) | 他車の追い抜き（静的な部分経路＋車間の変化率）と toyota2 で抜ける相手の上限 |
+| [sim/README.md](sim/README.md) | シミュレータ（Mac 専用）・コースの作り方・ベンチ |
+| [gui/README.md](gui/README.md) | GUI のコード地図 |
+| [slam2d/README.md](slam2d/README.md) | 車体非依存の 2D LiDAR SLAM ライブラリ |
+| [docs/setup_credentials.md](docs/setup_credentials.md) | Pi の SSH・Wi-Fi 等の設定値（`.gitignore` 対象・機密） |
+| [docs/archive/](docs/archive/README.md) | **過去の記録（旧 PROGRESS・計画・監査・コードレビュー）。陳腐化しており、指示がない限り読まない** |
+
+**プロトコルは v0.31**（`protocol.toml` の `protocol_version` が正）。
+
+### 正の優先順位
+
+1. **数値・バイト配置の正は `raspi/proto/protocol.toml`**（Python パーサと C ヘッダを生成: `python3 raspi/proto/generate.py`）。文書と食い違ったら toml が正しい
+2. 車両パラメータの正は `config/vehicle.toml`
+3. `uart_protocol.md` と `stm32_interface.md` が食い違ったら `uart_protocol.md` を優先
+4. `system_overview.md` は概要と設計理由の文書で数値を持たない。コードと食い違ったらコードを正とする
 
 ## 設計上の重要な方針
 

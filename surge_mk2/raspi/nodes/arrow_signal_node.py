@@ -13,7 +13,7 @@
 合成データが作れず、学習データは実物の看板を実写するしかない。電光掲示板は
 色数・形状パターンが少ない閉じた問題（3矢印×薄い色3系統）で、屋内・既知の
 設置条件でもあるため、HSVしきい値＋モーメントという軽量な処理で十分と判断した
-（`docs/competition_plan.md`）。ONNX推論より遥かに軽く、`cam_e2e_node.py`
+（`docs/archive/competition_plan.md`）。ONNX推論より遥かに軽く、`cam_e2e_node.py`
 のようなスレッド数調整すら不要——`line_perception_node.py`（白線を古典的な
 色しきい値で検出する）と同じ考え方。
 

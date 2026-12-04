@@ -110,7 +110,7 @@ class TestConvergence(unittest.TestCase):
 
     def test_quarter_turn_converges(self):
         """正面1m・90度回転——単一フィードバック方式では位置は合うが向きが
-        揃わなかった配置（PROGRESS.md参照）。Reeds-Sheppパスなら到達できるはず。"""
+        揃わなかった配置（docs/PROGRESS.md参照）。Reeds-Sheppパスなら到達できるはず。"""
         pp = ParkToPoint()
         pp.request_park_target(1.0, 0.0, math.radians(90))
         st = _drive_until_done(pp)

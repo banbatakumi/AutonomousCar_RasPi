@@ -325,7 +325,7 @@ libcamera の標準のチューニング（`imx219.json`）の色むら補正（
 
 ### 7.2 ステレオ（前方左右2台）
 
-計画は [`stereo_plan.md`](stereo_plan.md)（段階2）。左右それぞれの内部パラメータと、左 → 右の R・T
+計画は [`archive/stereo_plan.md`](archive/stereo_plan.md)（段階2）。左右それぞれの内部パラメータと、左 → 右の R・T
 （`X_右 = R·X_左 + T`、約束と平行化は `raspi/core/stereo_model.py`）を一度に求める。
 
 1. 撮る: 📷 で右（`front`）と左（`left`）が順に落ちる（ファイル名の時刻が数百 ms ずれる。ツールは 1.5 秒以内を同じ瞬間の組にする）。
@@ -347,7 +347,7 @@ libcamera の標準のチューニング（`imx219.json`）の色むら補正（
 ## 8. 車速の推定（走行距離＋加速度計のカルマンフィルタ）
 
 STM32 の車速 `speed` は**カルマンフィルタ**（ファームの `src/control/speed_kf.c`）。調整値は `[control]` の `kf_*`
-（`CONFIG_SET` で STM32 へ送る。値の出どころは [`control_constants.md`](control_constants.md)）。
+（`CONFIG_SET` で STM32 へ送る。値の出どころは [`archive/control_constants.md`](archive/control_constants.md)）。
 **センサの実測だけで決まるのは加速度の雑音の一部だけ**で、走行距離の測定ノイズ `kf_sigma_s_m` は経験値（周期誤差を白色雑音として通さないための水増し）。
 
 1. **記録から最尤推定して決める**: `python -m tools.calib.kf <mcap...> [--apply]`（校正 1 を入れた後の走行の記録を複数）。

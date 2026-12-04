@@ -10,7 +10,7 @@
   （既定は記録と同じフォルダ。`<記録>_summary.json` と `.md`）
 - **前回との比較**は、保存先に残っている `*_summary.json` のうち直前の走行を自動で選ぶ。
   手で選ぶことも、比較しないこともできる
-- 結果は Markdown なので「コピー」で PROGRESS.md にそのまま貼れる
+- 結果は Markdown なので「コピー」で docs/PROGRESS.md にそのまま貼れる
 
 処理は別スレッドで回し、画面は `queue` を `after()` で拾う（Tk は主スレッド以外から触ると壊れる。
 `tools/slam_replay_gui.py` と同じ）。

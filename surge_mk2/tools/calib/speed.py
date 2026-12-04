@@ -56,7 +56,7 @@ G_NOMINAL = 1.0 / (WHEEL_RADIUS_M * MASS_KG)
 #: ファームの値（`drive.h`）。1輪あたりのトルクの上限・制御周期
 MAX_TORQUE_NM = MAX_TARGET_TORQUE_NM
 CONTROL_PERIOD_S = 0.0005
-#: 車速（カルマンフィルタ）の遅れの見積もり [s]。走行距離を主にするので小さい（`docs/control_constants.md`）
+#: 車速（カルマンフィルタ）の遅れの見積もり [s]。走行距離を主にするので小さい（`docs/archive/control_constants.md`）
 SPEED_EST_LAG_S = 0.001
 #: 設計の方針
 PM_TARGET_DEG = 60.0

@@ -1115,7 +1115,7 @@ class Slam2dRoute(Slam2dRaceLine):
 
         ★ 以前は経路を追った周期だけ `_dt` を足していたので、Hybrid A* の迂回（DETOUR）・自己位置を信用できずに
         止まった周期・LOCATE へ戻った間は時計が止まっていた。迂回や立ち往生で止まった時間だけ「180 秒で駐車へ」が
-        遅れ、決勝の駐車の 1 分（`docs/competition_plan.md` §4 4.）を逃す。
+        遅れ、決勝の駐車の 1 分（`docs/archive/competition_plan.md` §4 4.）を逃す。
         時刻の差なら、間の周期を飛ばしても戻った周期で追いつく。時刻の無い車両状態（テスト）だけ `_dt` を積む。
         """
         if not self._race_started:

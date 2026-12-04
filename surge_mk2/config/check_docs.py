@@ -30,16 +30,15 @@ from pathlib import Path
 CONFIG_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CONFIG_DIR.parent
 TOML_PATH = REPO_ROOT / "raspi" / "proto" / "protocol.toml"
-DOCS = REPO_ROOT / "docs"
 
-#: 版番号を掲げている文書と、そこから版を拾う正規表現。
+#: 版番号を掲げている文書（REPO_ROOT からの相対パス）と、そこから版を拾う正規表現。
 #:
 #: **「どこかに v0.9 と書いてある」では駄目。** 改版履歴には過去の版が全部
 #: 並んでいるので、拾うのは**その文書が自分の版として名乗っている箇所**に限る。
 CLAIMS: list[tuple[str, str]] = [
     # 冒頭の「**バージョン**: v0.9」
-    ("uart_protocol.md", r"\*\*バージョン\*\*:\s*v(\d+\.\d+)"),
-    ("stm32_interface.md", r"\*\*バージョン\*\*:\s*v(\d+\.\d+)"),
+    ("docs/uart_protocol.md", r"\*\*バージョン\*\*:\s*v(\d+\.\d+)"),
+    ("docs/stm32_interface.md", r"\*\*バージョン\*\*:\s*v(\d+\.\d+)"),
     # 一覧表の「**UART プロトコル仕様**（**v0.9**）」と本文の「プロトコルは v0.9」
     ("README.md", r"\*\*UART プロトコル仕様\*\*（\*\*v(\d+\.\d+)\*\*）"),
     ("README.md", r"\*\*プロトコルは v(\d+\.\d+)\*\*"),
@@ -66,7 +65,7 @@ def main() -> int:
     checked = 0
 
     for name, pattern in CLAIMS:
-        path = DOCS / name
+        path = REPO_ROOT / name
         if not path.is_file():
             bad.append(f"{name}: 見つかりません")
             continue
@@ -88,7 +87,7 @@ def main() -> int:
         for b in bad:
             print(f"  {b}", file=sys.stderr)
         print("\n**protocol.toml が正。** 文書側を直してください "
-              "（docs/README.md 自身がそう書いています）", file=sys.stderr)
+              "（README.md 自身がそう書いています）", file=sys.stderr)
         return 1
 
     print(f"文書のプロトコル版は protocol.toml と一致しています（v{want}、{checked}箇所）")

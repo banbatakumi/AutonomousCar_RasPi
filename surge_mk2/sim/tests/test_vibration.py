@@ -1,7 +1,7 @@
 """`sim/stm32.py` の走行中の揺れ（`SimParams.vib_*`）。
 
 実機のテレメトリは走行中、約 11Hz で揺れる（`sim/params.py` の `REAL_VIBRATION`）。これを入れないシムで
-決めたしきい値は実機で通用しなかった（横グリップの学習の誤検出、`PROGRESS.md` 2026-10-12）。
+決めたしきい値は実機で通用しなかった（横グリップの学習の誤検出、`docs/PROGRESS.md` 2026-10-12）。
 """
 
 import sys

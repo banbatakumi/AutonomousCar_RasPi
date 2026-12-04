@@ -3,7 +3,7 @@
     python3 -m raspi.tools.dr_error ~/Downloads/surge_20261108_022016.mcap
     python3 -m raspi.tools.dr_error logs/*.mcap --horizons 1 2 3 --csv /tmp/dr.csv
 
-大会計画（`docs/competition_plan.md` §4 決勝の方針 1.）の「前提の確認」。LiDAR が欠けた間を推測航法で
+大会計画（`docs/archive/competition_plan.md` §4 決勝の方針 1.）の「前提の確認」。LiDAR が欠けた間を推測航法で
 つなぐとき、何秒・どの速さまでなら道幅の余裕に収まるかを決める材料にする。
 
 ## やっていること

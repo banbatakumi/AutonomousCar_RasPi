@@ -2,7 +2,7 @@
 
 「コードを直した。どこに何をすれば実機に反映されるのか」と
 「動かない。何から疑えばいいのか」だけを書いた実務文書。
-**設計の理由は [`system_overview.md`](system_overview.md)、現在の状態は `PROGRESS.md` が正。**
+**設計の理由は [`system_overview.md`](system_overview.md)、現在の状態は `docs/PROGRESS.md` が正。**
 シミュレータとベンチは [`sim/README.md`](../sim/README.md)、GUI は [`gui/README.md`](../gui/README.md)、
 校正は [`calibration.md`](calibration.md) が正（ここには書かない）。
 
@@ -414,7 +414,7 @@ sudo journalctl -b -1 -n 50        # 前回起動の最後
 
 ### 8.12 未解決として残っているもの
 
-`PROGRESS.md` 冒頭の「原因が分かっていないこと」と [`system_overview.md` §14](system_overview.md#14-現在地とロードマップ)（ここに複製しない）。
+`docs/PROGRESS.md` 冒頭の「原因が分かっていないこと」と [`system_overview.md` §14](system_overview.md#14-現在地とロードマップ)（ここに複製しない）。
 
 ---
 
@@ -628,7 +628,7 @@ GUI の**自動停止（STM32 の `auto_stop`）を ON** にしておくこと�
 
 - **学習と推論の前処理は同じ関数**（`raspi/core/cam_e2e_preproc.py`）。処理を変えたら `PREPROC_VERSION` を上げる
   （版の違うモデルは `cam_e2e_node` が拒否する）
-- **入力は左右2台**（版3、`PREPROC_VERSION_STEREO`。`docs/stereo_plan.md` §1）。抽出・学習は左右の組だけ
+- **入力は左右2台**（版3、`PREPROC_VERSION_STEREO`。`docs/archive/stereo_plan.md` §1）。抽出・学習は左右の組だけ
   （右1台の版1・2は前後配置のころの物で、ノードは読まない。v1〜v11 は使えない）。左の画像は右の画像と同じ名前に `_left` を付けて隣に置く。モデルは左右を同じ重みの骨格に通して
   特徴を `[右, 左]` につなぐ。実車は左右が同期した組が揃ったときだけ推論し、揃わなければ止まる（片目では推論しない）。
   反転の水増しは「左右を入れ替えてそれぞれ鏡像」（`--no-flip` を外したとき）
@@ -716,7 +716,7 @@ tools/deploy.sh --no-gui
 
 ### 12.5 ステレオ E2E（左右の画像＋視差の帯＋車両状態 → 経路点、`stereo_e2e`）
 
-§12.4 の LiDAR を**ステレオの視差の帯**に置き換え、走るときに LiDAR を使わない版（`docs/stereo_plan.md` 段階7 の方式 B）。
+§12.4 の LiDAR を**ステレオの視差の帯**に置き換え、走るときに LiDAR を使わない版（`docs/archive/stereo_plan.md` 段階7 の方式 B）。
 LiDAR は記録のときの先生（`slam2d_route` の最適ライン・推測航法の軌跡）にだけ要る。経路点の追い方は `e2e_fusion` と同じで、
 **既定の追従は MPC**（`nav/mpc.py`）。設計の理由は各ファイルの docstring が正: `raspi/core/stereo_e2e_preproc.py`（視差の帯の作り方。
 学習と実車で同じ関数）・`ml_stereo_e2e/extract.py`（視差の作り直し）・`ml_stereo_e2e/dataset.py`（向きの拡張）・

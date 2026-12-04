@@ -5,7 +5,7 @@
     # 問題なければ書き戻す（config/generate.py も走る）
     .venv/bin/python -m tools.cam_calib --cam front --board 9x6 --square 0.025 ~/Downloads/surge_front_*.png --write
     # 書き込み先のレンズ（vehicle.toml の lenses.<名前>）は写真の名前から。明示するなら --lens wide160
-    # ステレオ: 右（front）と左（left）の写真をまとめて渡すと、内部パラメータ2つ → R・T（docs/stereo_plan.md 段階2）
+    # ステレオ: 右（front）と左（left）の写真をまとめて渡すと、内部パラメータ2つ → R・T（docs/archive/stereo_plan.md 段階2）
     .venv/bin/python -m tools.cam_calib --stereo --board 9x6 --square 0.025 ~/Downloads/surge_{front,left}_*.png --write
     # 印刷用ボード
     .venv/bin/python -m tools.cam_calib --make-board 9x6 --square 0.025 -o board.pdf

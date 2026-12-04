@@ -117,7 +117,7 @@ CAM_DEVICE = {i: dev for i, (_, dev) in enumerate(_vehicle.camera_devices)}
 STEREO_AE_EXPOSURE_MODE = "Short"
 #: 同期中に露光を抑える値 [µs]。ゲインが 8 倍（アナログの範囲）に届くまではこれを超えず、それでも暗いときだけ
 #: 1コマまで延ばす（`cam_tuning.with_custom_exposure`）。会場の走行記録（2026-11-15、30fps・Short）で帯の鮮明度が
-#: 停止 210 → 2.5m/s 超 97 と半分に落ちていた（`docs/stereo_plan.md` 段階7）。値は次の走行の鮮明度・視差の割合で決め直す（仮）
+#: 停止 210 → 2.5m/s 超 97 と半分に落ちていた（`docs/archive/stereo_plan.md` 段階7）。値は次の走行の鮮明度・視差の割合で決め直す（仮）
 STEREO_MAX_EXPOSURE_US = 8000
 #: 左カメラが主カメラの露光・ゲインを写す間隔 [コマ]（30fps で約 6Hz）と、写し直す変化の下限
 STEREO_EXPOSURE_FOLLOW_FRAMES = 5

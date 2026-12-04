@@ -12,7 +12,7 @@
     RecordLengthLimitExceeded: unknown (opcode 0) record has length ...
 
 `.sfl` は追記のみ・索引なしなので尻切れでも前半が必ず読めるが、
-`.mcap` はそうではない。**Pi には原因不明の再起動の実績がある**（PROGRESS.md）ので、
+`.mcap` はそうではない。**Pi には原因不明の再起動の実績がある**（docs/PROGRESS.md）ので、
 カメラ画像を丸ごと失わないためにこの復旧経路を用意しておく。
 
 ## やること

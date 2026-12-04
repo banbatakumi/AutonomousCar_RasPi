@@ -8,7 +8,7 @@
     .venv/bin/python -m tools.stereo_bench REC.mcap --drive --replay     # 今のコードの照合でやり直して採点（--cam-yaw-deg で取付を置き換え）
     .venv/bin/python -m tools.stereo_bench REC.mcap --fit-yaw            # ステレオと LiDAR の向きの差を探す
 
-計画は `docs/stereo_plan.md` 段階3。シムはカメラを描かないので、照合は実機の記録で開発する。
+計画は `docs/archive/stereo_plan.md` 段階3。シムはカメラを描かないので、照合は実機の記録で開発する。
 
 ## 何を比べるか
 

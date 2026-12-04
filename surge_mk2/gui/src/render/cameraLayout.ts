@@ -2,7 +2,7 @@
  * カメラの役割の対応（GUI 側）。カメラは前方ステレオの左右2台。
  *
  * **`front` は右の主カメラ**、2台目は `left`。後ろを見るカメラは無い。自動運転画面の2台目の枠は
- * 深度映像（`DepthView`、`stereo_node` の `/ws/camera/depth`。`docs/stereo_plan.md` 段階4）。
+ * 深度映像（`DepthView`、`stereo_node` の `/ws/camera/depth`。`docs/archive/stereo_plan.md` 段階4）。
  *
  * 対応そのものは Pi 側の `raspi/core/vehicle.py`（`CAMERA_DEVICES`）が正。
  */

@@ -60,7 +60,7 @@ armed/engaged を見ずにモード選択だけで駆動すると駐車中の待
 （`cam_e2e_preproc.preprocess_stereo`）。両方の最新の `ImageRef` が `synced` で、撮影時刻の差が
 `STEREO_PAIR_TOL_NS` 以内になったときを「新しいコマが届いた」とみなし、右の最新コマと、左のリングの同じ時刻の
 コマを読む。組が揃わない（左が止まっている・同期の揃い直し中）間は推論せず、2周期経ったら `ready=False`
-（止まる）。片目での推論はしない（`docs/stereo_plan.md` 段階5）。
+（止まる）。片目での推論はしない（`docs/archive/stereo_plan.md` 段階5）。
 """
 
 from __future__ import annotations

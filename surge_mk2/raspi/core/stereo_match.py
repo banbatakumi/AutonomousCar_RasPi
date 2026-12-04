@@ -2,7 +2,7 @@
 
     from raspi.core.stereo_match import MatchParams, make_matcher, disparity, obstacle_scan
 
-平行化と座標の約束は `raspi/core/stereo_model.py`。計画は `docs/stereo_plan.md`（段階3・4）。
+平行化と座標の約束は `raspi/core/stereo_model.py`。計画は `docs/archive/stereo_plan.md`（段階3・4）。
 cv2 はここで遅延 import する（`StereoRectifier` と同じ。テストの一部は cv2 なしで回る）。
 
 ## 障害物の擬似 `Scan` の約束（`obstacle_scan`）
@@ -35,7 +35,7 @@ __all__ = ["MatchParams", "make_matcher", "to_gray", "disparity", "ObstacleParam
 class MatchParams:
     """照合の設定。既定は 640 幅の StereoSGBM（3WAY・ブロック 5）。
 
-    段階3 の物差しの壁（`docs/stereo_plan.md`）で決めた: StereoBM は無地の面で取り違え、1.5m の壁を 0.7m に出す組があった。
+    段階3 の物差しの壁（`docs/archive/stereo_plan.md`）で決めた: StereoBM は無地の面で取り違え、1.5m の壁を 0.7m に出す組があった。
     SGBM は視差の出る割合 97%・距離 ±1〜3%。代わりに Pi 5 で照合が約 2 倍かかる。
     """
 
@@ -48,7 +48,7 @@ class MatchParams:
     block: int = 5
     #: SGBM の `uniquenessRatio`（最良の候補が2番目よりこれ % 以上良いときだけ視差を出す）。10 → 25 は
     #: 会場の走行記録（2026-11-15、ダクトの蛇腹の繰り返し模様）で、LiDAR に無い所の点が走行中に約 3 割減り、
-    #: 見逃しはほぼ変わらなかった（`docs/stereo_plan.md` 段階7）。BM は 10 のまま
+    #: 見逃しはほぼ変わらなかった（`docs/archive/stereo_plan.md` 段階7）。BM は 10 のまま
     uniqueness: int = 25
 
 
@@ -75,7 +75,7 @@ def to_gray(img: np.ndarray, fmt: str = "BGR888") -> np.ndarray:
     """共有メモリの画像 → グレースケール。`fmt` は**メモリ上の実際のバイト順**（`ImageRef.fmt`）。
 
     `YUV420` は Y 面をそのまま使う（変換なし。`core/pixfmt.py`）。2026-11-17 の比較で、RGB を受けて
-    灰色に直すより視差の出る割合が +1pt・静止時の揺れ −7%・灰色化 0.46 → 0.01ms（`docs/stereo_plan.md`）。
+    灰色に直すより視差の出る割合が +1pt・静止時の揺れ −7%・灰色化 0.46 → 0.01ms（`docs/archive/stereo_plan.md`）。
     4 バイト形式は先頭 3 バイトを色として使う（並びの違いは灰色の重みが少し変わるだけで、照合には効かない）。"""
     from .pixfmt import to_gray as _to_gray
 
@@ -109,7 +109,7 @@ class ObstacleParams:
     #: 方位の中の距離の何パーセント点を使うか（近い側。中央値だと物の手前の縁より奥に出る）
     near_pct: float = 20.0
     #: かたまりの高さの幅（10〜90% 点）の下限 [m]。床の取り違えを捨てる（モジュールの docstring）。
-    #: 0.02 → 0.03 は会場の走行記録で、床・白線の取り違えが減ったため（`docs/stereo_plan.md` 段階7）。
+    #: 0.02 → 0.03 は会場の走行記録で、床・白線の取り違えが減ったため（`docs/archive/stereo_plan.md` 段階7）。
     #: 見つけられる物の高さの下限は `z_min` + これ（6cm）
     min_height_span: float = 0.03
     #: かたまりを探す距離の刻み [m]

@@ -297,7 +297,7 @@ write_unit surge-e2e-fusion "E2E融合(LiDAR+カメラ)推論(e2e_fusion用)" \
            "raspi.nodes.e2e_fusion_node" "surge-camera.service"
 
 # stereo も**常時 enable**（同じ IDLE/ACTIVE 設計。`cam/config` の `depth`＝深度の視聴者か、ステレオを使う
-# 自動運転モードが ARM 中に選ばれている間だけ照合する。`docs/stereo_plan.md` 段階4）。未校正なら待つだけ
+# 自動運転モードが ARM 中に選ばれている間だけ照合する。`docs/archive/stereo_plan.md` 段階4）。未校正なら待つだけ
 write_unit surge-stereo "前方ステレオの障害物検出(scan/stereo)" \
            "raspi.nodes.stereo_node" "surge-camera.service"
 

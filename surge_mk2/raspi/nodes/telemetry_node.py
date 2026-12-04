@@ -328,7 +328,7 @@ STEREO_AUTO_MODES: frozenset[str] = frozenset({"stereo_e2e"})
 #: 自動運転モードに関わらず、ARM 中は照合を回し続ける（手動でも最終防壁として働くため。+約 150mA と CPU）。
 #: 照合が回らない・失敗している間は `STEREO_OBS` を送らず、STM32 は LiDAR・超音波だけで判定する
 STEREO_AUTO_STOP = True
-#: 左右の映像の組を入力にする自動運転モード（前方の学習系、`docs/stereo_plan.md` §1）。選ばれていて ARM 中は、
+#: 左右の映像の組を入力にする自動運転モード（前方の学習系、`docs/archive/stereo_plan.md` §1）。選ばれていて ARM 中は、
 #: 照合はしないが左カメラを同期して回す（`_desired_stereo`）。推論ノードが推論するのと同じ条件
 #: （`auto_gate.cam_infer_active`: モードが選ばれていて DISARM でない）
 STEREO_PAIR_AUTO_MODES: frozenset[str] = frozenset({"cam_e2e", "e2e_fusion", "stereo_e2e"})
@@ -1785,7 +1785,7 @@ class TelemetryServer:
         if self._desired_stereo():
             # **左右を同期して撮っている間は ARM/DISARM で fps を変えない。** 走らせたまま fps を変えると
             # libcamera の同期が崩れ、`synced` の組が 25〜30 秒以上来ない（実機 11-14: 10→20fps で約25秒明滅、
-            # 20→10fps で30秒以上ゼロ。`docs/stereo_plan.md` §3）。ARM 中の値に固定する。
+            # 20→10fps で30秒以上ゼロ。`docs/archive/stereo_plan.md` §3）。ARM 中の値に固定する。
             # 節電は撮像でなく深度推定の頻度（`CamConfig.depth_fps`）で行う
             return self._cam_front_fps_armed
         if self._vehicle_armed():
@@ -1815,7 +1815,7 @@ class TelemetryServer:
         """`stereo_node` に照合（深度）を回させるか（`CamConfig.depth`）。
 
         ARM 中（自動停止の入力、`STEREO_AUTO_STOP`）、ステレオを使う自動運転モード（`STEREO_AUTO_MODES`）が選ばれていて ARM 中、
-        または深度映像（`/ws/camera/depth`）の視聴者がいる間（`docs/stereo_plan.md` 段階4）。"""
+        または深度映像（`/ws/camera/depth`）の視聴者がいる間（`docs/archive/stereo_plan.md` 段階4）。"""
         return (bool(self.camera_clients.get("depth"))
                 or (self._vehicle_armed()
                     and (STEREO_AUTO_STOP or self._auto_mode in STEREO_AUTO_MODES)))

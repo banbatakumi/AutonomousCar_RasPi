@@ -2,7 +2,7 @@
 
     from raspi.core.stereo_model import StereoCalib, StereoRectifier
 
-計画は `docs/stereo_plan.md`（段階2）。校正は Mac 側 `tools/cam_calib`（`--stereo`）が
+計画は `docs/archive/stereo_plan.md`（段階2）。校正は Mac 側 `tools/cam_calib`（`--stereo`）が
 `cv2.fisheye.stereoCalibrate` で求め、`config/vehicle.toml` の `[sensors.stereo]` に書く。
 **平行化の表はここで起動時に計算する**（`vehicle.toml` には R・T だけを置く）。
 
@@ -127,7 +127,7 @@ class StereoRectifier:
     :param out_w, out_h: 平行化画像の大きさ（行を削る前のフルの大きさ）
     :param hfov: 平行化画像の水平画角 [rad]。魚眼の画角（約 125°）より狭くする
     :param rows: 平行化画像のうち残す行 `(v0, v1)`（半開区間）。None なら全部。
-        **横は削らず縦だけ削る**（解像度を落とすと距離の誤差が増えるため。`docs/stereo_plan.md` §3）
+        **横は削らず縦だけ削る**（解像度を落とすと距離の誤差が増えるため。`docs/archive/stereo_plan.md` §3）
     :param crop_right, crop_left: 入力画像の下端クロップ率（`bottom_crop`）
     :param crop_top_right, crop_top_left: 入力画像の上端クロップ率（`top_crop`）
     """

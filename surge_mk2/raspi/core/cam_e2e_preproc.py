@@ -25,7 +25,7 @@ cam_e2e の契約は `PREPROC_VERSION` とは別に `PREPROC_VERSION_CROP` を�
 ## 左右2台の入力（`PREPROC_VERSION_STEREO`、cam_e2e・e2e_fusion）
 
 右（主、`image/front`）と左（`image/left`）の同じ瞬間の組を入力にする
-（`docs/stereo_plan.md` §1）。2枚をそれぞれ `preprocess` と同じ処理（切り落とし・面積平均・正規化）に
+（`docs/archive/stereo_plan.md` §1）。2枚をそれぞれ `preprocess` と同じ処理（切り落とし・面積平均・正規化）に
 通し、**チャネル方向に `[右 RGB, 左 RGB]` の順で重ねた `(1, 6, h, w)`** をモデルに入れる
 （`preprocess_stereo`）。モデルは前半3チャネルと後半3チャネルを同じ重みの骨格に別々に通すので、
 画素の位置が左右で合っている必要は無い。版2（切り落とし）を含む。

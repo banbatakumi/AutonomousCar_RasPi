@@ -9,10 +9,10 @@
 > |---|---|
 > | 車両の幾何・質量・動特性・制御・安全タイマ | `config/vehicle.toml`（読み手は `raspi/core/vehicle.py`） |
 > | UART のバイト配置・パケット・版 | `raspi/proto/protocol.toml`（仕様の説明は [`uart_protocol.md`](uart_protocol.md)） |
-> | 制御定数の出どころ | [`control_constants.md`](control_constants.md) |
+> | 制御定数の出どころ | [`archive/control_constants.md`](archive/control_constants.md) |
 > | コマンド・反映手順・トラブルシューティング | [`development.md`](development.md) |
 > | 校正の手順と値の意味 | [`calibration.md`](calibration.md) |
-> | 今どこまで進んだか・実測値 | `../PROGRESS.md`（冒頭の「現在の状態」） |
+> | 今どこまで進んだか・実測値 | [`PROGRESS.md`](PROGRESS.md)（冒頭の「現在の状態」） |
 >
 > この文書とコードが食い違ったら**コードが正**。
 
@@ -103,7 +103,7 @@ PWM やトルク配分を Pi が決めようとすると遅延で破綻する。
 
 | ピン／接続 | 用途 |
 |---|---|
-| CSI ×2 | 前方ステレオの右（主）/ 左カメラ（`picamera2`、基線 75mm）。IMX219 160° 広角（魚眼）。前後配置は 2026-11-13 にやめた（[`stereo_plan.md`](stereo_plan.md)）。内部パラメータは `config/vehicle.toml` のレンズのプロファイル（[`calibration.md` §7](calibration.md#7-カメラ魚眼レンズ)） |
+| CSI ×2 | 前方ステレオの右（主）/ 左カメラ（`picamera2`、基線 75mm）。IMX219 160° 広角（魚眼）。前後配置は 2026-11-13 にやめた（[`archive/stereo_plan.md`](archive/stereo_plan.md)）。内部パラメータは `config/vehicle.toml` のレンズのプロファイル（[`calibration.md` §7](calibration.md#7-カメラ魚眼レンズ)） |
 | **GPIO6** | STM32 と接続。**緊急停止ハートビート**（100Hz 矩形波、§8.1） |
 | GPIO14 / GPIO15 | UART TX / RX ⇄ STM32（`/dev/serial0`） |
 | GPIO18 / GPIO19 / GPIO13 | ブザー / LED 緑 / LED 赤（`raspi/io/gpio.py`） |
@@ -701,7 +701,7 @@ WebSocket ─┬─▶ 点群・地図・カメラ → live.ts に置き、Canva
   **`map` と `odom` は tf でつながない**（独立した推定で原点が一致する保証が無い）。`log_time` は UNIX epoch、メッセージ内の時刻は単調時刻のまま
 - `raspi/tools/slam_replay.py` は記録に実機と同じ設定の slam2d を回し、比較用トピックを足した `<入力>_slam.mcap` を作る
 - **メタデータ `provenance`**（`raspi/rec/provenance.py`）に、記録した時の `vehicle.toml` の全文・`git`・主要ファイルのハッシュを残す（再生で同じ処理をやり直す・コードの版を突き合わせるため）。
-  ステレオは照合ごとに `stereo/info` も記録する（何を残し何が残らないかは [`stereo_plan.md` 段階3](stereo_plan.md)）
+  ステレオは照合ごとに `stereo/info` も記録する（何を残し何が残らないかは [`archive/stereo_plan.md` 段階3](archive/stereo_plan.md)）
 - **記録するトピック**はバスの全部（モデル選択・信号のしきい値・追従の ROI のような小さい「意思」も）。重複する `stereo/depth` は
   `/viz/image/depth` にだけ書き、`hb/*` はノードごとに 1Hz（と再起動の瞬間）に間引く。バスに無い Pi 本体の健全性（CPU・周波数・スロットリング・温度）は
   logger が記録中だけ `/pi/health` に書く。理由と一覧は `raspi/nodes/logger_node.py` の docstring
@@ -781,8 +781,8 @@ STM32 の制御コード（別リポジトリ）をホストでそのままコ�
 すべて実装済みで、モードは §9.2 のとおり。
 
 **未解決・要相談の事項はこの文書に表として持たない。** 今の状態・未検証の項目・原因が分かっていないことは
-`../PROGRESS.md` 冒頭の「現在の状態」と「原因が分かっていないこと」、大会に向けた優先順位は
-[`competition_plan.md`](competition_plan.md)、実装上の小さな穴は [`development.md` §11](development.md#11-既知の穴と文書の読み方) を見る。
+[`PROGRESS.md`](PROGRESS.md) 冒頭の「現在の状態」と「原因が分かっていないこと」、大会に向けた優先順位は
+[`archive/competition_plan.md`](archive/competition_plan.md)、実装上の小さな穴は [`development.md` §11](development.md#11-既知の穴と文書の読み方) を見る。
 
 ---
 
@@ -798,4 +798,4 @@ STM32 の制御コード（別リポジトリ）をホストでそのままコ�
 | **`.sfl`** | UART の生バイトを記録する自作形式（Surge Frame Log）。stdlib だけで読み書きできる |
 | **セクタ** / **`sector_seen`** | LiDAR 1周を12分割した単位／その受信有無。**False は「障害物なし」ではなく「不明＝侵入禁止」** |
 
-関連文書: [`stm32_interface.md`](stm32_interface.md)（STM32 側の実装仕様）・[`competition_plan.md`](competition_plan.md)・[`../sim/README.md`](../sim/README.md)・[`../gui/README.md`](../gui/README.md)・[`../slam2d/README.md`](../slam2d/README.md)（ほかは冒頭の表）
+関連文書: [`stm32_interface.md`](stm32_interface.md)（STM32 側の実装仕様）・[`archive/competition_plan.md`](archive/competition_plan.md)・[`../sim/README.md`](../sim/README.md)・[`../gui/README.md`](../gui/README.md)・[`../slam2d/README.md`](../slam2d/README.md)（ほかは冒頭の表）

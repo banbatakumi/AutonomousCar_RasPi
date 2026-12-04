@@ -43,7 +43,7 @@
 
 - 画像を減らす → `--image-hz 2`（約 5MB/分）/ `--image-hz 0`（画像なし）
 
-## ステレオの組（`docs/stereo_plan.md` 段階3）
+## ステレオの組（`docs/archive/stereo_plan.md` 段階3）
 
 右（`image/front`）と左（`image/left`）がどちらも同期済み（`ImageRef.synced`）の間は、
 **2台を同じ瞬間の組として焼く**（`_pump_stereo`）。カメラごとに最新を焼くと最大1コマずれ、

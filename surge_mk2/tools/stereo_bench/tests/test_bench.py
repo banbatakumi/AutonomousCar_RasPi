@@ -3,7 +3,7 @@
 既知の左右のレンズ・R・T・取付で、**模様を貼った平らな壁**を両方の魚眼画像に描き、
 同じ壁を見た LiDAR の距離と一緒に `logger_node` と同じ形の `.mcap` に書く。
 ベンチがその記録から、壁の距離（LiDAR もステレオも）を数 % 以内で戻すかを見る
-（`docs/stereo_plan.md` 段階3「改善の前に、この物差し自体が合うかを先に確かめる」）。
+（`docs/archive/stereo_plan.md` 段階3「改善の前に、この物差し自体が合うかを先に確かめる」）。
 """
 
 from __future__ import annotations

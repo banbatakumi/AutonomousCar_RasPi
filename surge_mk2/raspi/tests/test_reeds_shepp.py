@@ -56,7 +56,7 @@ class TestReachability(unittest.TestCase):
 
     def test_lateral_offset_same_heading(self):
         """向きは同じで真横にオフセット——Aicardi単一フィードバックでは
-        位置が収束しなかった配置（PROGRESS.md参照）。CSC系(S字)で解けるはず。"""
+        位置が収束しなかった配置（docs/PROGRESS.md参照）。CSC系(S字)で解けるはず。"""
         self._check((0.0, 0.5, 0.0))
 
     def test_small_lateral_offset(self):

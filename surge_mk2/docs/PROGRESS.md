@@ -31,13 +31,13 @@
 ### 大会
 
 - toyota の予選は 5 位で通過（2026-11-08）。本番コースはシムの `toyota2` と同じ形。次の大会 magp はシムの `magp2`。
-  残りの作業は [`docs/competition_plan.md`](docs/competition_plan.md)
+  残りの作業は [`archive/competition_plan.md`](archive/competition_plan.md)
 
 ### 自動運転
 
 - 主力は `slam2d_route`（`slam2d_raceline` を土台に経路選択・経由点）。追従の既定は MPC。GUI の自動運転モードに「レーシングライン(slam2d)」は無い
 - **障害物・他車**は `nav/overtake.py`（その瞬間の地図と位置から引く静的な部分経路＋車間の変化率。2026-12-01 に予測つきの計画から置き換えた）、
-  抜けない静止物は Hybrid A*。設計と toyota2 で抜ける相手の上限（自分の線上の相手には約 0.65 倍が形の上限）は [`docs/overtake.md`](docs/overtake.md)。
+  抜けない静止物は Hybrid A*。設計と toyota2 で抜ける相手の上限（自分の線上の相手には約 0.65 倍が形の上限）は [`overtake.md`](overtake.md)。
   経路への合流は走り出し・乗り直し・Hybrid A* の後のどれも `_join_back`（作れなければ `join_speed`）の 1 本。**実機・他車では未確認**
 - **slam2d 系の整理（2026-12-01）**: レビューは `docs/archive/review_2026-12-01_slam2d.md`。
   常に同じ値の hidden 設定を削除した。Pi の `config/auto.json` に消した設定のキーが残っても読み飛ばす（害は無い）
@@ -67,16 +67,16 @@
 - **カメラ模倣学習**: `cam_e2e` は障害物では止まらない。`ml_lidar/` はシムでの新しい学習を止めている。
   カメラのセグメンテーション走行（`ml_cam/`・`cam_perception_node` ほか）は 2026-11-20 に削除した（`TOPIC_OWNER` の `cam_perception`、ポート 5574 は欠番）
 - **E2E 融合（`e2e_fusion`、Pi で `surge-e2e-fusion` 稼働・実走していない）**: 点群＋前方カメラ＋車両状態 → 前方の経路点（舵・速度の直接出力は 11-11 に外した）。
-  学習 `ml_e2e/`、推論 `raspi/nodes/e2e_fusion_node.py`、走行 `raspi/auto/e2e_fusion.py`（経路点を推測航法でずらして追う）、手順は [`docs/development.md` §12.4](docs/development.md)。
+  学習 `ml_e2e/`、推論 `raspi/nodes/e2e_fusion_node.py`、走行 `raspi/auto/e2e_fusion.py`（経路点を推測航法でずらして追う）、手順は [`development.md` §12.4](development.md)。
   **前方の学習系（`cam_e2e`・`e2e_fusion`）は左右2台の組が入力**（2026-11-13 に右1台のモデルは消した）。手元（Mac の `models/`、git 管理外）には
   左右の組のモデル `cam_e2e` v1・v3、`e2e_fusion` v1〜v5 がある。各モデルの評価値と実走の結果はこのファイルに記録していない
   （参考: 右1台の時代の e2e_fusion v1 は Pi（DISARM・1.5GHz）で前処理 10ms＋推論 8.6ms、10Hz で制御系 +20mA）
 - **前方ステレオ視**: 左右対称・基線 75mm（右 = 主 = libcamera 0 番）。校正・SGBM・ARM 中の自動停止（`STEREO_AUTO_STOP`、v0.31）まで実装し Pi で稼働。
-  段階ごとの測定値と残りは [`docs/stereo_plan.md`](docs/stereo_plan.md)。ステレオと LiDAR の向きが約 4° ずれている件は vehicle.toml に未反映（止めた場面で確かめてから）
+  段階ごとの測定値と残りは [`archive/stereo_plan.md`](archive/stereo_plan.md)。ステレオと LiDAR の向きが約 4° ずれている件は vehicle.toml に未反映（止めた場面で確かめてから）
 - **ステレオ E2E（`stereo_e2e`）**: 左右の画像＋視差の帯（`stereo/disp`）＋車両状態 → 前方の経路点 → MPC。**LiDAR を使わずに走る**。
-  学習 `ml_stereo_e2e/`、推論 `raspi/nodes/stereo_e2e_node.py`（`surge-stereo-e2e`）、手順は [`docs/development.md` §12.5](docs/development.md)。
+  学習 `ml_stereo_e2e/`、推論 `raspi/nodes/stereo_e2e_node.py`（`surge-stereo-e2e`）、手順は [`development.md` §12.5](development.md)。
   将来の主力の候補（決勝の主力は `slam2d_route` のまま）。v1 で 11-24 に初めて実走し、学習した周回は再現したが、外れた姿勢からの修正が弱く衝突した。
-  ml_stereo_e2e は前処理の版 2（視差の窓）になったので標本を抽出し直す。詳細は stereo_plan.md 段階7
+  ml_stereo_e2e は前処理の版 2（視差の窓）になったので標本を抽出し直す。詳細は archive/stereo_plan.md 段階7
 - **カメラは YUV420（sYCC）**（`raspi/core/pixfmt.py`、2026-11-17）。**走行と学習データの色（新しい記録の JPEG と過去の記録）の比較は未確認**
 
 ### 記録・その他
@@ -117,4 +117,4 @@
 - 実車のカメラ推論が撮影から配信まで 191ms・6.4Hz（設定は 10Hz）
 - planning の `'minlength' must not be negative`（11-20 に 3 回。上記）
 
-Pi への接続・反映・トラブルシューティングは [`docs/development.md`](docs/development.md)、接続情報の機密は `docs/setup_credentials.md`（gitignore 済み）。
+Pi への接続・反映・トラブルシューティングは [`development.md`](development.md)、接続情報の機密は `docs/setup_credentials.md`（gitignore 済み）。

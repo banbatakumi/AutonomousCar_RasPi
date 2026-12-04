@@ -3,7 +3,7 @@
     .venv/bin/python -m raspi.nodes.stereo_node
     .venv/bin/python -m raspi.nodes.stereo_node --algo sgbm --scale 0.5 --rate-hz 10
 
-計画は `docs/stereo_plan.md` 段階4。作りは `cam_e2e_node.py` と同じ（共有メモリを読み、
+計画は `docs/archive/stereo_plan.md` 段階4。作りは `cam_e2e_node.py` と同じ（共有メモリを読み、
 IDLE/ACTIVE で省電力、`hb/stereo`）。
 
 ## 出力
@@ -27,7 +27,7 @@ camera_node が左カメラを回すか（`CamConfig.stereo`）も同じ判断�
 `PAIR_WAIT_NS` 後に揃っている古い方で処理する）。揃っていない間（起動直後・fps を変えた直後の数秒〜数十秒）は
 全セクタ `sector_seen=False` の空の `Scan` を出す。
 
-## 遅れを短くする作り（`docs/stereo_plan.md` 段階4 の経緯）
+## 遅れを短くする作り（`docs/archive/stereo_plan.md` 段階4 の経緯）
 
 頻度の上限は撮影時刻の間隔で判定する。`scan/stereo` を先に出し、深度映像（色付け＋JPEG）は視聴者がいるときだけ
 別スレッドで作る（`DepthWorker`）。照合は 2 スレッド、後処理は C 版（`raspi/core/stereo_native.c`）。Pi 5 で撮影から
@@ -35,7 +35,7 @@ camera_node が左カメラを回すか（`CamConfig.stereo`）も同じ判断�
 
 ## 照合の設定
 
-既定は 640 幅の StereoSGBM（ブロック 5・視差 96・`uniquenessRatio` 25）、行 150〜260。頻度は `CamConfig.depth_fps`（ARM 中 15Hz・DISARM 中 1Hz、telemetry_node が決める）。段階3 の物差しの壁の記録で決め、段階7 の走行記録で詰めた（`stereo_plan.md`）。
+既定は 640 幅の StereoSGBM（ブロック 5・視差 96・`uniquenessRatio` 25）、行 150〜260。頻度は `CamConfig.depth_fps`（ARM 中 15Hz・DISARM 中 1Hz、telemetry_node が決める）。段階3 の物差しの壁の記録で決め、段階7 の走行記録で詰めた（`docs/archive/stereo_plan.md`）。
 - SGBM: StereoBM は無地の面で取り違えて偽の近い障害物を出した
 - 行の下端 260: 平行化画像の約 255 行より下は左右とも自分の車体（カメラが前車軸より 14cm 後ろ）で、照合が成り立たず
   車体の取り違えが 0.3m 先の偽の障害物になっていた。そのため床が見えるのは中央で約 1.1m より先
@@ -88,7 +88,7 @@ DEFAULT_ROWS = (150, 260)
 RECT_HFOV_RAD = math.radians(100)
 #: 深度映像の JPEG の幅の上限 [px]（表示専用）
 DEPTH_JPEG_W = 320
-#: OpenCV（照合）のスレッド数の既定。ARM 中 15Hz の A-B-A-B（2026-11-19、`docs/stereo_plan.md` 段階7）で処理の中央値は
+#: OpenCV（照合）のスレッド数の既定。ARM 中 15Hz の A-B-A-B（2026-11-19、`docs/archive/stereo_plan.md` 段階7）で処理の中央値は
 #: 1: 30ms・2: 19ms・3: 22ms・4: 26ms。電流は 1 と 2 が同じで、4 は約 +50mA
 DEFAULT_THREADS = 2
 

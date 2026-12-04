@@ -22,7 +22,7 @@
 ただし切り落とした部分には角点が無いので、画像の下端付近の歪みは外挿になる。
 自動運転が使うのも切り落とした後の画像なので、実用上はそれで足りる。
 
-## ステレオ（`docs/stereo_plan.md` 段階2）
+## ステレオ（`docs/archive/stereo_plan.md` 段階2）
 
 📷 は右（`front`）と左（`left`）を順に落とす。名前の時刻が近い2枚を組にし
 （`pair_shots`）、左右それぞれの内部パラメータ（`calibrate`）を固定して
@@ -458,7 +458,7 @@ def write_vehicle_toml(cam: str, result: CalibResult,
     return target_name
 
 
-# ── ステレオ校正（`docs/stereo_plan.md` 段階2） ──────────────────────────────
+# ── ステレオ校正（`docs/archive/stereo_plan.md` 段階2） ──────────────────────────────
 
 #: 📷 は前（右）と左を順に落とすので、名前の時刻は数百 ms ずれる。これ以内を同じ瞬間の組とみなす。
 #: ボードは静止させて撮る前提（同期は要らない）なので、次の1枚（数秒後）と取り違えない幅にする
@@ -467,7 +467,7 @@ PAIR_MAX_DT_S = 1.5
 #: これ未満の組数ではステレオ校正しない（R・T は 6 自由度だが、角点の検出誤差をならすため）
 MIN_PAIRS = 5
 
-#: 合否（`docs/stereo_plan.md` 段階2）: 平行化後の対応点の縦ずれ（**中央値**）[px] と基線の公称・許容 [m]。
+#: 合否（`docs/archive/stereo_plan.md` 段階2）: 平行化後の対応点の縦ずれ（**中央値**）[px] と基線の公称・許容 [m]。
 #: 95% 点にしないのは、角点の検出の外れ値（魚眼の周辺で 1px 級）に支配されて校正の良し悪しを
 #: 測れないため。合成画像で、真の R・T でも 95% 点は 0.69px、中央値は 0.10px。R にピッチ 0.1° の
 #: 誤差を入れると中央値は 0.53px になる（系統的なずれは中央値をそのまま動かす）
@@ -536,7 +536,7 @@ class StereoResult:
 
     @property
     def passed(self) -> bool:
-        """`docs/stereo_plan.md` 段階2 の合否。"""
+        """`docs/archive/stereo_plan.md` 段階2 の合否。"""
         return (self.rect_dy_median <= MAX_RECT_DY_PX
                 and abs(self.baseline - NOMINAL_BASELINE_M) <= BASELINE_TOL_M)
 
@@ -591,7 +591,7 @@ def stereo_calibrate(pairs: list[StereoPair], board: tuple[int, int], square: fl
                      outlier_px: float = 1.0, max_drop: int | None = None) -> StereoResult:
     """右と左の内部パラメータを固定して、左 → 右の R・T を求める。
 
-    - 内部パラメータは先に `calibrate` で左右別々に求めておく（`docs/stereo_plan.md` の手順）。
+    - 内部パラメータは先に `calibrate` で左右別々に求めておく（`docs/archive/stereo_plan.md` の手順）。
       1台ずつの方が写真の枚数が多く（片方にしか写っていない写真も使える）、端の歪みまで決まる
     - 外れ値の外し方は `calibrate` と同じ（組の再投影誤差が `max(outlier_px, 中央値×3)` を超えたら
       1組ずつ外す。`max_drop` 組まで、既定は全体の 1/3）
