@@ -173,6 +173,24 @@ class TestOvertake(unittest.TestCase):
         self.assertLess(ms, 15.0, f"{ms:.1f}ms")
 
 
+class TestBuild(unittest.TestCase):
+    def test_path_behind_the_car_follows_its_heading(self):
+        """★ 向きが線とずれた途中（横へ出る・戻る）で作り直しても、車の位置で経路が折れない。後ろを一定の横ずれに
+        していた頃は、車の位置の 3 点の曲率が向きのずれ ÷ 点の間隔（0.3 ÷ 0.1m）ほど跳ね、曲率の確かめで候補が落ちて
+        「仕掛けては blocked」を繰り返した（sim.bench --mover）。"""
+        path = _ring()
+        seg = np.hypot(*np.diff(np.vstack([path.xy, path.xy[:1]]), axis=0).T)
+        s_cum = np.concatenate([[0.0], np.cumsum(seg[:-1])])
+        cand = ot.Cand(0.0, 0.2, 0.3, 0.0, 0.0, 2.0, 2.0, 1.0)      # 横 0.2m・向き tan 0.3 から線へ戻る
+        pl = ot.build(path, 0, cand, s_cum, None)
+        n = len(path)
+        near = [(k % n) for k in range(-2, 3)]
+        # 候補そのものの曲率（Frenet の近似）と同じくらい: 元の線 1/R に、戻る 5 次式の d'' のぶん
+        d, _, dd = ot._profile(np.array([0.0, 0.1, 0.2]), *(np.array([v]) for v in cand[1:]))
+        k_cand = 1.0 / R / (1.0 - 0.2 / R) + float(np.abs(dd).max())
+        self.assertLess(float(np.abs(pl.path.kappa[near]).max()), 1.5 * k_cand)
+
+
 class TestClosingRate(unittest.TestCase):
     """`plan_static`: その瞬間の障害物の位置と、経路に沿って進む速さ（車間の変化率）だけで引く。"""
 

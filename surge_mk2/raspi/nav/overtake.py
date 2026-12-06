@@ -70,6 +70,10 @@ _KEEP_ROOM_TOL = 0.02
 _KEEP_KAPPA_TOL = 0.03
 #: 相手と経路の速さの比がこれ以上なら、窓の中では抜き切れないとする（窓の外まで塞ぐ）
 _R_MAX = 0.9
+#: 一時経路（`build`）で、車の後ろを今の向きのまま延ばす長さ [m]。経路の点 3 つぶん: 追従の接線（MPC は前後の点）・
+#: 3 点の曲率（確かめは窓の 1 つ後ろの点も見る）・速度の曲率（`raceline.speed_kappa` の弦 0.4m）が車の位置で
+#: 後ろの点を読むので、そこまでは車の本当の向きにそろえる
+BACK_TANGENT_M = 0.3
 
 
 @dataclass(frozen=True)
@@ -634,10 +638,17 @@ def build(path: RaceLine, index: int, cand: Cand, s_cum: np.ndarray, obstacle: O
     x = (s_cum[idx] - cand.s0 + 0.5 * L) % L - 0.5 * L
     d, _, _ = _profile(np.maximum(x, 0.0), *(np.array([v]) for v in cand[1:]))
     d = d[0]
+    # ★ 車の後ろは今の向き（d'）のまま `BACK_TANGENT_M` だけ延ばす（その先は一定）。後ろを一定の d0 にすると、向きが
+    #   線とずれている間（横へ出る・戻る途中）は車の位置で経路が折れ、曲率の確かめ（`_overtake_ok`）がその折れ目で
+    #   落ちて「仕掛けては blocked」を繰り返した（sim.bench --mover の記録を同じ入力で解き直すと、選んだ候補が
+    #   車の位置の曲率で落ちたのは |d'| 中央 0.4 の 31/213 回。延ばすと 7 回）
+    back_x = x < 0.0
+    d[back_x] = cand.d0 + cand.d1 * np.maximum(x[back_x], -BACK_TANGENT_M)
     xy = path.xy.copy()
     xy[idx] += nrm[idx] * d[:, None]
     rl = RaceLine(xy=xy, v=path.v.copy(), kappa=curvature(xy, True), length=path.length, closed=True)
-    # 窓は車の位置から先（後ろの点も今の横ずれでずらすが、確かめ・戻ったかの判定には使わない）
+    # 窓は車の位置から先（後ろの点もずらすが、確かめ・戻ったかの判定には使わない。速度も車の位置から先だけで付ける
+    # — `Slam2dRaceLine._avoid_timed`）
     keep = np.abs(d[back:]) > 1e-4
     ahead = idx[back:]
     win = ahead[keep] if keep.any() else ahead[:1]

@@ -142,6 +142,10 @@ _ADOPT_YAW = math.radians(6.0)
 #: （学習の安全装置の `GripConfig.cross_thr` 0.12m は「線から外れた＝グリップの前兆」の絶対値で、別の量）
 _SAT_CROSS_FRAC = 0.8
 _SAT_SLOW = 0.8
+#: 一時経路の速度（`_avoid_timed`）を付け始める、車の居る点より後ろの点の数。開いた経路の速度の曲率は端の
+#: 2 点を内側の値で埋める（`raceline.speed_kappa`）ので、車の位置の曲率は延ばした後ろ（`overtake.BACK_TANGENT_M`）
+#: の中だけで測られる
+_AVOID_SPEED_BACK = 2
 #: 舵がこの割合以上なら横の学習を止める（「舵が上限」。周回のタイムには数える）。舵を大きく切った低速のヘアピンは、
 #: 速度ではなく舵で曲がれるかが決まっていて（実機 `surge_20261029_071044` の 2 つ目のヘアピンは毎周 上限の 99%）、
 #: 横の上限とは関係ない兆候が出る（`054426`: 1.4m/s・舵 上限の 81〜88% で出た誤った前兆が横の上限を止めた）
@@ -2877,10 +2881,11 @@ class Slam2dRaceLine(Planner):
             kappa_max=v.kappa_max, a_brake=lim.a_brake, a_accel=lim.a_accel,
             margin_lat=p["avoid_margin"])
 
-    def _ot_take(self, path: rl_mod.RaceLine, plan: av_mod.AvoidPlan, cand, p: dict[str, float]) -> None:
-        """追い抜きの一時経路を載せる。"""
+    def _ot_take(self, path: rl_mod.RaceLine, plan: av_mod.AvoidPlan, cand, p: dict[str, float],
+                 idx: int) -> None:
+        """追い抜きの一時経路を載せる。`idx` は車の居る経路の点。"""
         self._avoid_room_path = path
-        self._avoid_path = self._avoid_timed(plan, p)
+        self._avoid_path = self._avoid_timed(plan, p, idx)
         self._avoid, self._avoid_base = plan, path
         self._avoid_how = "追い抜き"
         self._ot_prev = cand
@@ -2894,7 +2899,7 @@ class Slam2dRaceLine(Planner):
             plan = ot_mod.build(path, idx, res.cand, self._ot_scum,
                                 res.lead.src if res.lead is not None else None)
             if not self._overtake_ok(path, plan, p):
-                self._ot_take(path, plan, res.cand, p)
+                self._ot_take(path, plan, res.cand, p, idx)
         if status == "avoid" and not (res.kept and mine):
             chosen = None
             whys = []
@@ -2911,7 +2916,7 @@ class Slam2dRaceLine(Planner):
                 self._avoid_why = "候補はあったが確かめで落ちた: " + "・".join(whys[:3])
             else:
                 c, plan = chosen
-                self._ot_take(path, plan, c, p)
+                self._ot_take(path, plan, c, p, idx)
         if status == "clear" and mine:
             self._clear_avoid()
             self._ot_prev = None
@@ -3092,12 +3097,30 @@ class Slam2dRaceLine(Planner):
         """
         return self._sight_msg if self._with_sight(path, p) is not path else ""
 
-    def _avoid_timed(self, plan: av_mod.AvoidPlan, p: dict[str, float]) -> rl_mod.RaceLine:
+    def _avoid_timed(self, plan: av_mod.AvoidPlan, p: dict[str, float], idx: int) -> rl_mod.RaceLine:
         """避ける経路に速度を付ける: 曲率で決まる速度（`retime`）。
-        見通しの上限は元の経路のものを使う（避ける経路は元の経路と同じ添字で、形もほぼ同じ）。"""
+        見通しの上限は元の経路のものを使う（避ける経路は元の経路と同じ添字で、形もほぼ同じ）。
+
+        ★ 速度は**車の位置を始点にした開いた経路**として付け、元の並びへ戻す（始点は車の居る点 `idx` の
+          `_AVOID_SPEED_BACK` 点後ろ。そこまでは `overtake.build` が車の向きのまま延ばしてある）。閉じた経路のまま
+          付けると、車より後ろの点（追従の接線のためだけにずらした形で、その先で元の経路へ段で戻る）の曲率で落ちた
+          速度から、前向きの加速の上限が車の位置まで伝わる。線で 3.5m/s の所で目標が約 2m/s になり、追い抜きの最中に
+          減速していた（sim.bench --mover の記録を同じ入力で解き直すと、作り直した一時経路の車の位置の速度は線より
+          中央 −0.85m/s。開いた経路で付けると中央 0.00m/s、残りは横へ出る形そのものの曲率）。車の後ろは走らないので、
+          終点（1 周先の車の後ろ）には条件を付けない"""
         base = self._avoid_room_path if self._avoid_room_path is not None else plan.path
+        cap = self._sight_cap(base, p)
+        path = plan.path
+        n = len(path)
+        if not path.closed or n < 3:
+            return self._lock_capped(path, p, cap)
+        r = (np.arange(n) + (idx - _AVOID_SPEED_BACK)) % n
+        op = rl_mod.RaceLine(xy=path.xy[r], v=path.v[r], kappa=path.kappa[r], length=path.length, closed=False)
         # 避ける間も速度は曲率と摩擦だけで決める
-        return self._lock_capped(plan.path, p, self._sight_cap(base, p))
+        rl = self._lock_capped(op, p, None if cap is None else cap[r], v_start=math.inf, v_end=math.inf)
+        v = np.empty(n)
+        v[r] = rl.v
+        return rl_mod.RaceLine(xy=path.xy, v=v, kappa=path.kappa, length=path.length, closed=True)
 
     def _join_back(self, path: rl_mod.RaceLine, p: dict[str, float]) -> bool:
         """今の位置と**向き**から経路へ合流する一時経路（`avoid.join_in`）に乗せる。乗せた・要らなければ True。
@@ -3550,14 +3573,15 @@ class Slam2dRaceLine(Planner):
         return None if a is None else round(a, 1)
 
     def _lock_capped(self, path: rl_mod.RaceLine, p: dict[str, float],
-                     v_cap: np.ndarray | None) -> rl_mod.RaceLine:
-        """`retime` に、舵が上限になる所の上限（`lock_speed_cap`）を足したもの。"""
+                     v_cap: np.ndarray | None, **ends) -> rl_mod.RaceLine:
+        """`retime` に、舵が上限になる所の上限（`lock_speed_cap`）を足したもの。`ends` は開いた経路の
+        `v_start`・`v_end`（`retime` へそのまま渡す）。"""
         kw = self._spd(p, path)
-        rl = rl_mod.retime(path, v_cap=v_cap, **kw)
+        rl = rl_mod.retime(path, v_cap=v_cap, **kw, **ends)
         cap = lock_speed_cap(path, rl.v, p, self.vehicle, self._lock_a(p), self._us_k(p))
         if cap is None:
             return rl
-        return rl_mod.retime(path, v_cap=cap if v_cap is None else np.minimum(v_cap, cap), **kw)
+        return rl_mod.retime(path, v_cap=cap if v_cap is None else np.minimum(v_cap, cap), **kw, **ends)
 
     def _grip_quiet(self, t_ns: int, why: str) -> None:
         """時刻 `t_ns` から `_GRIP_SWITCH_QUIET_S` のあいだ学習を止める（`_grip_end` のゲート）。"""

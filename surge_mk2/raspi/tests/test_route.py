@@ -1562,6 +1562,34 @@ class TestObstacleResponse(unittest.TestCase):
         self.assertIsNotNone(self.pl._avoid_path)
         self.assertGreater(float(np.abs(self.pl._avoid_path.xy - ring.xy).max()), 0.2)
 
+    def test_overtake_path_speed_starts_at_the_car(self):
+        """★ 一時経路の速度は車の位置から先だけで決まる。車より後ろ（接線のためにずらし、その先で元の経路へ段で
+        戻る所）の曲率で落ちた速度から、前向きの加速の上限が車の位置まで伝わらない（以前は線で 3.5m/s の所で
+        目標が約 2m/s になり、追い抜きの最中に減速していた）。"""
+        from raspi.nav import overtake as ot
+        n = 600
+        xy = np.column_stack([np.arange(n) * 0.1, np.zeros(n)])
+        th = np.linspace(0, np.pi, 60)
+        # 長い直線を持つ閉じた経路（直線 60m の往復を半円でつなぐ）
+        top = np.column_stack([np.arange(n)[::-1] * 0.1, np.full(n, 6.0)])
+        arc1 = np.column_stack([60.0 + 3.0 * np.sin(th), 3.0 - 3.0 * np.cos(th)])
+        arc2 = np.column_stack([-3.0 * np.sin(th), 3.0 + 3.0 * np.cos(th)])
+        loop = np.vstack([xy, arc1[1:-1], top, arc2[1:-1]])
+        seg = np.hypot(*np.diff(np.vstack([loop, loop[:1]]), axis=0).T)
+        path = rl_mod.RaceLine(xy=loop, v=np.full(len(loop), 3.5), kappa=rl_mod.curvature(loop, True),
+                               length=float(seg.sum()))
+        s_cum = np.concatenate([[0.0], np.cumsum(seg[:-1])])
+        i = 300                                            # 直線の中ほど
+        cand = ot.Cand(float(s_cum[i]), 0.35, 0.0, 0.0, 0.35, 0.5, 3.0, 2.0)   # もう 0.35m 横に出て並んでいる
+        plan = ot.build(path, i, cand, s_cum, None)
+        p = {**self.p, "v_max": 3.5}
+        base = self.pl._lock_capped(path, p, None)
+        got = self.pl._avoid_timed(plan, p, i)
+        self.assertGreater(float(got.v[i]), float(base.v[i]) - 0.05)
+        # 閉じた経路のまま付けると、1m 後ろの段の速度から加速して車の位置で大きく下回る（直す前の形の確かめ）
+        old = self.pl._lock_capped(plan.path, p, None)
+        self.assertLess(float(old.v[i]), float(base.v[i]) - 0.5)
+
     def test_open_path_is_untouched_when_avoidance_is_off(self):
         handled, st = self._respond(_straight(0, 0), self.hit, 1.3, speed=1.5, obstacle_avoid=0)
         self.assertFalse(handled)
