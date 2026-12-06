@@ -2593,6 +2593,7 @@ class Slam2dRaceLine(Planner):
                              wall_pad=pad, free=self._obs_free, near=self._obs_near, wall_dist=self._obs_wdist,
                              behind=self.slam.behind_wall)
         self._obs_t += self._dt
+        # 確かな物を 1 周期見落としたら、追跡が予測の位置で埋める（`obstacles._COAST_S`。LD06 の継ぎ目を方位が越えた周）
         now = self._vel_tracker.update(self._obs_t, now)
         self._obs = obs_mod.confirm(now, self._prev_obs)
         # ★ すぐ近く（今の速度で止まれる距離＋0.6m 以内）に出た物は、2周期目を待たずに扱う。

@@ -168,6 +168,28 @@ class TestVelocityTracker(unittest.TestCase):
                 self.assertAlmostEqual(out[0].vx, 1.5, places=1)
         self.assertAlmostEqual(out[0].vx, 1.5, places=1)
 
+    def test_one_missed_scan_keeps_a_confirmed_obstacle(self):
+        """確かな物（2 周期以上見えた）を 1 周期見落としても、予測の位置で出し続け、`confirm` も外さない。
+        2 周期続けて見えなければ出さない（LD06 の継ぎ目を物の方位が走査と同じ向きに越えると、その 1 周には写らない）。"""
+        tr = obs_mod.VelocityTracker()
+        cone = np.column_stack([np.full(4, 2.0), np.linspace(0.30, 0.40, 4)])
+        seen = obs_mod.Obstacle(2.0, 0.35, 0.05, 4, cone)
+        prev = []
+        for k in range(4):
+            now = tr.update(k * 0.1, [seen] if k != 2 else [])
+            conf = obs_mod.confirm(now, prev)
+            prev = now
+            if k >= 1:
+                self.assertEqual(len(conf), 1, f"周期 {k}")
+        self.assertEqual(len(tr.update(0.4, [])), 1)
+        self.assertEqual(tr.update(0.5, []), [])
+
+    def test_single_detection_is_not_coasted(self):
+        """1 回しか見えていない物（ノイズかもしれない）は、見えなくなったら出さない。"""
+        tr = obs_mod.VelocityTracker()
+        tr.update(0.0, [obs_mod.Obstacle(2.0, 0.35, 0.05, 4)])
+        self.assertEqual(tr.update(0.1, []), [])
+
     def test_lost_track_is_dropped_after_a_while(self):
         """長く見えない履歴は捨てる（別の物に結ばない）。"""
         tr = obs_mod.VelocityTracker()

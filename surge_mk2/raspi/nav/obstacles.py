@@ -275,6 +275,14 @@ MOVING_MIN_SPEED = 0.3
 #: たびに履歴を捨てると、速度が分かるまでの間は静止物に見える。シムで前の車の 18% の周期が静止物に見え、
 #: 追い抜きの計画が止まる・動くで入れ替わった（sim.bench --mover）
 _TRACK_KEEP_S = 0.3
+#: 見えなかった周期に、確かな追跡（観測 2 回以上 = `confirm` を通った物）を予測の位置で出し続ける時間 [s]。
+#: 1 周期（0.1s）の見落としだけを埋める。★LD06 は 1 周を車両角の降順に撮り、継ぎ目が真正面（0°）にある。
+#: 曲がりながら前の物へ近づくと、物の方位が走査と同じ向きに継ぎ目を越え、**その 1 周には 1 点も写らない**
+#: （方位 1〜5° で周の最後に撮られ、次の周では 355° を走査し終えた後に 352° へ来る。回るセンサの物理で、
+#: 実機でも起きる）。`confirm` は 2 周期続けて見えた物だけを残すので、1 回の見落としで 2 周期消え、避けている
+#: 途中の計画が外れて 1.6m 手前で再び見つけ、止まり切れずに当たった（sim.bench toyota2 の静止物、
+#: (6.04, 2.85) の手前の左カーブの出口。修正前は種 1〜3 で 1・2・0 回）
+_COAST_S = 0.15
 #: 追跡の EKF の雑音: 重心の観測の揺れ [m]・速度を変える白色加速度 [m/s²]・ヨーレートの変化 [rad/s²]
 _EKF_SIGMA_MEAS = 0.05
 _EKF_SIGMA_ACC = 3.0
@@ -335,7 +343,7 @@ def _ct_q(T: float) -> np.ndarray:
 class _Track:
     """1 つの追跡（EKF の状態・共分散と、動いたかを確かめる観測の履歴）。"""
 
-    __slots__ = ("x", "P", "t", "t0", "n", "hist", "moved")
+    __slots__ = ("x", "P", "t", "t0", "n", "hist", "moved", "last")
 
     def __init__(self, t: float, px: float, py: float) -> None:
         sm, sv = _EKF_SIGMA_MEAS ** 2, _EKF_P0_VEL ** 2
@@ -345,6 +353,8 @@ class _Track:
         self.n = 1
         self.hist = [(t, px, py)]
         self.moved = False
+        #: 最後に出した物（見えなかった周期に予測の位置へずらして出す。`VelocityTracker.update`）
+        self.last: Obstacle | None = None
 
     def predicted(self, t: float) -> tuple[np.ndarray, np.ndarray]:
         T = t - self.t
@@ -385,12 +395,20 @@ class _Track:
         return vx, vy
 
 
+def _coasted(o: Obstacle, x: float, y: float) -> Obstacle:
+    """見えなかった周期の物: 最後に見えた物を予測の位置 `(x, y)` へずらす（点も同じだけずらす）。"""
+    dx, dy = x - o.x, y - o.y
+    pts = None if o.pts is None else o.pts + np.array([dx, dy])
+    return o._replace(x=x, y=y, pts=pts)
+
+
 class VelocityTracker:
     """周期ごとの検出を結んで、障害物の速度を出す（協調旋回モデルの EKF）。
 
     状態は map フレームの `[px, py, vx, vy, ω]`、観測は検出の重心。毎周期、新しい検出を各追跡の
     「今の時刻への予測位置」に近いものへ結ぶ（距離 `tol + 半径`）。結ばれなかった追跡も
-    `_TRACK_KEEP_S` の間は予測だけで残す。
+    `_TRACK_KEEP_S` の間は予測だけで残し、確かな追跡は `_COAST_S`（1 周期）の間は予測の位置で出し続ける
+    （**戻り値には今の周期に見えなかった物も入る**）。
 
     **速度は直交成分で持つ**（向きと速さで持つ CTRV は、止まった物で向きが観測できず線形化が特異になる。
     障害物には静止物も混ざる）。★それまでの直線の回帰（直近 0.8s）は、曲がる相手の向きが 0.4s ぶん遅れ
@@ -439,10 +457,13 @@ class VelocityTracker:
                 # それをそのまま予測に使うと静止物が「ゆっくり動く・大きく広がる物」に見え、避けにくくなった
                 # （sim.bench toyota2 の静止物 3 つ: 平均ラップ 10.5 → 16.1 秒・Hybrid A* 3 → 7 回）
                 ex = ey = sv = 0.0
-            out.append(o._replace(vx=vx, vy=vy, ex=ex, ey=ey, sv=sv, moved=tr.moved))
+            tr.last = o._replace(vx=vx, vy=vy, ex=ex, ey=ey, sv=sv, moved=tr.moved)
+            out.append(tr.last)
         for i, tr in enumerate(self._tracks):
             if i not in used and t - tr.t <= _TRACK_KEEP_S:
                 new_tracks.append(tr)
+                if tr.n >= 2 and t - tr.t <= _COAST_S and tr.last is not None:
+                    out.append(_coasted(tr.last, float(preds[i][0][0]), float(preds[i][0][1])))
         self._tracks = new_tracks
         return out
 
