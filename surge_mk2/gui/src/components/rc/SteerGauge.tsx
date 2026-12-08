@@ -17,7 +17,7 @@
  * 実測（針・塗り）と指令エコー（マーカー）を重ねるのも `SpeedGauge` と同じ
  * 狙い。**実測との差がそのままアクチュエータの遅れ**。
  */
-import { useNumbers } from '../../bus/live'
+import { useNumbers, vsOld } from '../../bus/live'
 import { deg } from '../../format'
 import { useUi } from '../../store/ui'
 
@@ -65,7 +65,7 @@ export function SteerGauge({ dialHeight }: { dialHeight: number | null }) {
   const ticks = [0, 0.5, 1]
 
   return (
-    <div className={`meter meter-steer ${n.stale ? 'stale' : ''}`}>
+    <div className={`meter meter-steer ${vsOld(n) ? 'stale' : ''}`}>
       {/* `dialHeight` は `RcView.tsx` が実測から逆算して渡す px（`SpeedGauge.tsx`
           冒頭のコメント参照・同じ理由）。来るまでは CSS 側のフォールバックに任せる */}
       <div

@@ -23,6 +23,17 @@
  *
  * engage していなくても描く（planning_node は常に判断を出している）ので、
  * **手動で走らせながら planner の狙いを検分できる。**
+ *
+ * ## 古い点群を新しく見せない
+ *
+ * 点群は変わったフレームにだけ届く（`live.scan` は最後の1周を持ち続ける）。LiDAR や io_node が止まると
+ * 最後の1周が「今の周り」の顔をして残っていた（レビュー A-3）。前方映像の障害物の重畳と同じ
+ * `SCAN_FRESH_MS` を超えたら、点群を薄く描いて「LiDAR 停止」と出す。
+ *
+ * ## 材料が変わったときだけ描く
+ *
+ * rAF は 60Hz だが点群は 10Hz。点群・planner の判断・舵と速度・超音波・ズーム・画素数・駐車のドラッグ・
+ * 古さが前のフレームと同じなら描かない（`makeRedrawGate`。P-10）。
  */
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import { useEffect, useRef } from 'react'
@@ -32,6 +43,8 @@ import { VEHICLE as VEHICLE_GEOM } from '../generated/vehicle'
 import type { ControlChannel } from '../ws/control'
 import type { AutoState } from '../generated/msgs'
 import { rafLoop } from '../hooks/useRaf'
+import { SCAN_FRESH_MS } from './cameraOverlays'
+import { makeRedrawGate } from './redrawGate'
 
 /** 車体の描画用寸法 [m]。原点は base_link ＝ 後輪車軸の中心。
  * `config/vehicle.toml`（唯一の正）から生成された `footprint` ポリゴンの
@@ -51,6 +64,7 @@ const VEHICLE = {
 
 const C = {
   bg: '#0b0e11',
+  stale: '#e0574d',
   grid: '#1b2229',
   gridText: '#4a5560',
   body: '#2f3d4a',
@@ -127,6 +141,8 @@ export function LidarView({ ch }: { ch?: ControlChannel | null } = {}) {
     if (!cv) return
     const ctx = cv.getContext('2d')
     if (!ctx) return
+    // ズームが変わるとこの effect ごと作り直すので、門も新しく（最初のフレームは必ず描く）
+    const gate = makeRedrawGate()
 
     const draw = () => {
       const dpr = window.devicePixelRatio || 1
@@ -136,6 +152,14 @@ export function LidarView({ ch }: { ch?: ControlChannel | null } = {}) {
       // 毎フレーム「違う」と判定してバッキングストアを作り直してしまう）
       const pw = Math.round(w * dpr)
       const ph = Math.round(h * dpr)
+      const scan = live.scan
+      const scanStale = !scan || performance.now() - live.lastScanMs >= SCAN_FRESH_MS
+      const vs = live.vs
+      // 描く材料。**`vs` は 50Hz で差し替わるので、使う値だけを並べる**（参照を並べると毎フレーム描き直す）
+      if (!gate([
+        pw, ph, dpr, scan, scanStale, live.auto, parkingModeRef.current, dragRef.current,
+        vs?.steer_actual, vs?.speed, vs?.us_front, vs?.us_rear,
+      ])) return
       if (cv.width !== pw || cv.height !== ph) {
         cv.width = pw
         cv.height = ph
@@ -163,8 +187,10 @@ export function LidarView({ ch }: { ch?: ControlChannel | null } = {}) {
 
       drawGrid(ctx, w, h, cx, cy, px, zoom)
 
-      const scan = live.scan
       if (scan) {
+        // 古い点群は薄く（最後に見えた周りの様子としては役に立つが、今の周りではない）
+        ctx.save()
+        if (scanStale) ctx.globalAlpha = 0.3
         drawMissingSectors(ctx, scan.sector_seen, cx, cy, px, zoom)
         // **点群より先に塗る。** 後から塗ると点が半透明の下に沈んで、
         // ギャップの中に何が見えているのかが読めなくなる
@@ -189,9 +215,17 @@ export function LidarView({ ch }: { ch?: ControlChannel | null } = {}) {
           }
         }
         ctx.restore()
+        ctx.restore()
+      }
+      if (scanStale) {
+        ctx.save()
+        ctx.font = 'bold 14px ui-monospace, monospace'
+        ctx.textAlign = 'center'
+        ctx.fillStyle = C.stale
+        ctx.fillText(scan ? 'LiDAR 停止（表示は最後の周）' : 'LiDAR 未受信', w / 2, 20)
+        ctx.restore()
       }
 
-      const vs = live.vs
       if (vs) {
         drawUltrasonic(ctx, vs.us_front, vs.us_rear, sbx, sby, px)
         drawPredictedPath(ctx, vs.steer_actual, vs.speed, sbx, sby)

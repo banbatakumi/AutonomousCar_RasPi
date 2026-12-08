@@ -53,7 +53,7 @@
  * 前輪は駆動モータを持たない（操舵のみ）。指令トルク・電流は後輪2輪分しか
  * 存在しない。
  */
-import { useNumbers } from '../../bus/live'
+import { useNumbers, vsOld } from '../../bus/live'
 import { battLevel } from '../../format'
 import { MAX_BRAKE_TORQUE_NM } from '../../store/settings'
 import { BODY_H, BODY_W, BODY_X, BODY_Y, CX_L, CX_R, CY_FRONT, CY_REAR, WHEEL_H } from './carLayout'
@@ -99,7 +99,7 @@ export function DrivePanel() {
   const torqueMax = n.link?.max_torque_nm ?? MAX_BRAKE_TORQUE_NM
 
   return (
-    <div className="drivepanel-wrap">
+    <div className={`drivepanel-wrap ${vsOld(n) ? 'stale' : ''}`}>
       {/* viewBox は実際の描画内容（車体・タイヤ・近接リング）に合わせて
        * 四辺とも同じ余白（≈7.7単位）になるよう詰めてある。0〜200のフル幅の
        * ままだと、実寸で描いているコンテンツの左右に大きな空白ができ、

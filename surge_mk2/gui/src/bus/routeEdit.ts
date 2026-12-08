@@ -1,10 +1,14 @@
 /**
  * 経由点エディタの状態（`slam2d_route`） — 地図パネルのクリックで経由点・停止点を置く。
  *
- * `bus/mapPreview.ts` と同じ「React の外に置き、rAF の描画ループが毎フレーム
- * 直接読む」流儀。編集中の設定（`cfg`）は**手元の写し**で、「保存」を押すまで
- * planner には送らない（`ch.saveRoutes()`）。走行中の地図に反映されている設定は
- * `live.map.routesJson` にあり、編集を始めるとそこから写し取る。
+ * 状態は zustand のストア（`useRouteEdit`）に置く。経路パネル（`RoutePanel.tsx`）・地図パネルの見出し
+ * （`AutoMapPanel.tsx`）はそれを購読して描き直し、地図の描画ループ（`MapCanvas.tsx`）は `getState()` で
+ * 読む。以前はモジュールの変数を書き換えて、パネルが `setTick` で手動に描き直していた（地図のクリックで
+ * 足した点がパネルの数に出るのは、次の 8Hz の描き直し待ちだった）。**`cfg` は書き換えずに作り直す**
+ * （参照が変わる＝変わった、で描き直しを判定するため）。
+ *
+ * 編集中の設定（`cfg`）は**手元の写し**で、「保存」を押すまで planner には送らない（`ch.saveRoutes()`）。
+ * 走行中の地図に反映されている設定は `live.map.routesJson` にあり、編集を始めるとそこから写し取る。
  *
  * 形は `raspi/auto/route_config.py` と同じ（座標は map フレーム [m]、角度 [rad]）。
  *
@@ -20,6 +24,7 @@
  *   表示し、近くをクリックで消せる（新しくは置かない。点は「いちばん近い道」へ吸着するので、
  *   隙間の上を指すと隣の本線ごと消えて周回が作れなくなった）
  */
+import { create } from 'zustand'
 import type { MapData } from '../types'
 import { live } from './live'
 
@@ -53,19 +58,45 @@ export const GROUP_COLOR: Record<string, string> = {
   stop: '#e8e8e8',
 }
 
-export const routeEdit = {
+type RouteEditState = {
   /** 編集中か。false の間はクリックは自己位置ヒントになる */
-  active: false,
-  /** 編集対象（"A"〜"D" か "P1"〜"P3"） */
-  target: 'A' as string,
-  cfg: null as RouteCfg | null,
+  active: boolean
+  /** 編集対象（"A"〜"D" か "P1"〜"P3"、`AVOID`） */
+  target: string
+  /** 編集中の設定。**書き換えずに作り直す**（`commit`） */
+  cfg: RouteCfg | null
   /** 保存していない変更があるか */
-  dirty: false,
+  dirty: boolean
   /** 編集を始めたときの地図（`MapData` そのもの。地図が届くたびに作り直される）。
    *  **座標はこの地図のもの**なので、保存のときに今の地図と同じ格子かを確かめる */
-  baseMap: null as MapData | null,
+  baseMap: MapData | null
   /** 停止点の編集で、位置を置いて向き待ちか */
-  awaitingYaw: false,
+  awaitingYaw: boolean
+}
+
+const IDLE: RouteEditState = { active: false, target: 'A', cfg: null, dirty: false, baseMap: null, awaitingYaw: false }
+
+export const useRouteEdit = create<RouteEditState>(() => ({ ...IDLE }))
+
+const st = () => useRouteEdit.getState()
+
+/**
+ * `cfg` の写しに `f` を掛けて差し替える（未保存ありにする）。`f` が false を返したら何も変えない
+ * （当たらなかったクリックなど）。`extra` は同時に変える他の状態
+ */
+function commit(f: (c: RouteCfg) => boolean | void, extra: Partial<RouteEditState> = {}): void {
+  const cfg = st().cfg
+  if (!cfg) return
+  const next = structuredClone(cfg)
+  if (f(next) === false) return
+  useRouteEdit.setState({ cfg: next, dirty: true, ...extra })
+}
+
+/** 編集中の設定の値を変える（パネルの欄の操作）。未保存ありになる */
+export function updateCfg(f: (c: RouteCfg) => void): void {
+  commit((c) => {
+    f(c)
+  })
 }
 
 /** 経路のキーの表示名。`auto` は経由点が無いときに planner が地図作成の1周から作る経路
@@ -108,19 +139,14 @@ export function parseCfg(text: string): RouteCfg {
 
 /** 編集を始める。今の地図に載っている設定を写し取る。 */
 export function beginEdit(): void {
-  routeEdit.cfg = parseCfg(live.map?.routesJson ?? '')
-  routeEdit.baseMap = live.map
-  routeEdit.active = true
-  routeEdit.dirty = false
-  routeEdit.awaitingYaw = false
+  useRouteEdit.setState({
+    cfg: parseCfg(live.map?.routesJson ?? ''), baseMap: live.map, active: true, dirty: false, awaitingYaw: false,
+  })
 }
 
+/** 編集を終える（編集対象は次に始めたときのために残す） */
 export function endEdit(): void {
-  routeEdit.active = false
-  routeEdit.cfg = null
-  routeEdit.baseMap = null
-  routeEdit.dirty = false
-  routeEdit.awaitingYaw = false
+  useRouteEdit.setState({ active: false, cfg: null, baseMap: null, dirty: false, awaitingYaw: false })
 }
 
 /**
@@ -129,7 +155,7 @@ export function endEdit(): void {
  * （替わっていたら、編集中の座標は今の地図のものではない）。
  */
 export function mapReplaced(): boolean {
-  const a = routeEdit.baseMap
+  const a = st().baseMap
   const b = live.map
   if (!a || !b) return a !== b
   // 保存地図の名前が両方あれば、それで見分ける（確実）
@@ -151,8 +177,7 @@ function centerSig(c: Float64Array): string {
 }
 
 export function setTarget(t: string): void {
-  routeEdit.target = t
-  routeEdit.awaitingYaw = false
+  useRouteEdit.setState({ target: t, awaitingYaw: false })
 }
 
 /**
@@ -160,85 +185,86 @@ export function setTarget(t: string): void {
  * ピクセルで揃えるための今の拡大率。
  */
 export function editClick(x: number, y: number, pxPerM: number): void {
-  const cfg = routeEdit.cfg
-  if (!cfg) return
-  const t = routeEdit.target
+  const { target: t, awaitingYaw } = st()
   if (t === AVOID) {
     // クリックは消すだけ（足すのはドラッグ、`editDrag`）。点を優先し、無ければ後に足した範囲から
-    const near = cfg.avoid.findIndex(([px, py]) => Math.hypot(px! - x, py! - y) * pxPerM < 12)
-    if (near >= 0) cfg.avoid.splice(near, 1)
-    else {
+    commit((cfg) => {
+      const near = cfg.avoid.findIndex(([px, py]) => Math.hypot(px! - x, py! - y) * pxPerM < 12)
+      if (near >= 0) {
+        cfg.avoid.splice(near, 1)
+        return
+      }
       let k = cfg.avoid_rects.length - 1
       for (; k >= 0; k--) {
         const [x0, y0, x1, y1] = cfg.avoid_rects[k]!
         if (x >= x0! && x <= x1! && y >= y0! && y <= y1!) break
       }
-      if (k < 0) return
+      if (k < 0) return false
       cfg.avoid_rects.splice(k, 1)
-    }
+    })
   } else if ((GROUPS as readonly string[]).includes(t)) {
-    const pts = cfg.groups[t] ?? []
-    const near = pts.findIndex(([px, py]) => Math.hypot(px! - x, py! - y) * pxPerM < 12)
-    if (near >= 0) pts.splice(near, 1)
-    else pts.push([round(x), round(y)])
-    if (pts.length) cfg.groups[t] = pts
-    else delete cfg.groups[t]
+    commit((cfg) => {
+      const pts = cfg.groups[t] ?? []
+      const near = pts.findIndex(([px, py]) => Math.hypot(px! - x, py! - y) * pxPerM < 12)
+      if (near >= 0) pts.splice(near, 1)
+      else pts.push([round(x), round(y)])
+      if (pts.length) cfg.groups[t] = pts
+      else delete cfg.groups[t]
+    })
   } else {
-    const cur = cfg.stops[t]
-    if (routeEdit.awaitingYaw && cur) {
+    const cur = st().cfg?.stops[t]
+    if (awaitingYaw && cur) {
       // 位置と同じ所（画面で6px以内）のクリックでは向きが決まらない（atan2(0, 0) = 0 で東向きになる）
       if (Math.hypot(x - cur.x, y - cur.y) * pxPerM < 6) return
-      cur.yaw = round(Math.atan2(y - cur.y, x - cur.x), 4)
-      routeEdit.awaitingYaw = false
+      commit((cfg) => {
+        cfg.stops[t]!.yaw = round(Math.atan2(y - cur.y, x - cur.x), 4)
+      }, { awaitingYaw: false })
     } else {
-      cfg.stops[t] = { x: round(x), y: round(y), yaw: null, mode: cur?.mode ?? 'stop' }
-      routeEdit.awaitingYaw = true
+      commit((cfg) => {
+        cfg.stops[t] = { x: round(x), y: round(y), yaw: null, mode: cur?.mode ?? 'stop' }
+      }, { awaitingYaw: true })
     }
   }
-  routeEdit.dirty = true
 }
 
 /** 地図パネルのドラッグ（map フレームの2隅）。「避ける」の編集中だけ範囲を足す。 */
 export function editDrag(x0: number, y0: number, x1: number, y1: number): void {
-  const cfg = routeEdit.cfg
-  if (!cfg || routeEdit.target !== AVOID) return
-  cfg.avoid_rects.push([
-    round(Math.min(x0, x1)), round(Math.min(y0, y1)),
-    round(Math.max(x0, x1)), round(Math.max(y0, y1)),
-  ])
-  routeEdit.dirty = true
+  if (st().target !== AVOID) return
+  commit((cfg) => {
+    cfg.avoid_rects.push([
+      round(Math.min(x0, x1)), round(Math.min(y0, y1)),
+      round(Math.max(x0, x1)), round(Math.max(y0, y1)),
+    ])
+  })
 }
 
 export function clearTarget(): void {
-  const cfg = routeEdit.cfg
-  if (!cfg) return
-  const t = routeEdit.target
-  if (t === AVOID) {
-    cfg.avoid = []
-    cfg.avoid_rects = []
-  }
-  else if ((GROUPS as readonly string[]).includes(t)) delete cfg.groups[t]
-  else {
-    delete cfg.stops[t]
-    if (cfg.mission.then === t) cfg.mission.then = ''
-  }
-  routeEdit.awaitingYaw = false
-  routeEdit.dirty = true
+  const t = st().target
+  commit((cfg) => {
+    if (t === AVOID) {
+      cfg.avoid = []
+      cfg.avoid_rects = []
+    } else if ((GROUPS as readonly string[]).includes(t)) delete cfg.groups[t]
+    else {
+      delete cfg.stops[t]
+      if (cfg.mission.then === t) cfg.mission.then = ''
+    }
+  }, { awaitingYaw: false })
 }
 
 export function undoLast(): void {
-  const cfg = routeEdit.cfg
-  if (cfg && routeEdit.target === AVOID) {
-    if (cfg.avoid_rects.length) cfg.avoid_rects.pop()
-    else cfg.avoid.pop()
-    routeEdit.dirty = true
-    return
-  }
-  const pts = cfg?.groups[routeEdit.target]
-  if (!cfg || !pts?.length) return
-  pts.pop()
-  if (!pts.length) delete cfg.groups[routeEdit.target]
-  routeEdit.dirty = true
+  const t = st().target
+  commit((cfg) => {
+    if (t === AVOID) {
+      if (cfg.avoid_rects.length) cfg.avoid_rects.pop()
+      else cfg.avoid.pop()
+      return
+    }
+    const pts = cfg.groups[t]
+    if (!pts?.length) return false
+    pts.pop()
+    if (!pts.length) delete cfg.groups[t]
+  })
 }
 
 function round(v: number, digits = 3): number {

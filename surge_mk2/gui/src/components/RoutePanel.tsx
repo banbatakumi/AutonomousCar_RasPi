@@ -14,7 +14,7 @@
  *
  * ## 編集は手元の写しを触り、「保存」で送る
  *
- * 状態は `bus/routeEdit.ts`（地図パネルのクリックと描画ループが直接読む）。
+ * 状態は `bus/routeEdit.ts` の zustand ストア（`useRouteEdit`。地図パネルのクリックが書き、描画ループが読む）。
  * 保存すると planner が検証して地図と同じ名前の `.routes.json` に書き、
  * 経由点が変わっていれば経路を作り直す（走行中でもよい。作り直した経路へは
  * 切替と同じく乗れる地点で移る）。
@@ -26,7 +26,8 @@
  * 読み込んだ地図が届いてから編集を始める。保存すればその場で経路を作り直して地図パネルに出る。
  */
 import { useEffect, useState } from 'react'
-import { useNumbers, live } from '../bus/live'
+import { useShallow } from 'zustand/react/shallow'
+import { live, useNumber } from '../bus/live'
 import { clearPreview, mapPreview } from '../bus/mapPreview'
 import {
   AVOID,
@@ -38,10 +39,12 @@ import {
   clearTarget,
   endEdit,
   mapReplaced,
-  routeEdit,
   routeLabel,
   setTarget,
   undoLast,
+  updateCfg,
+  useRouteEdit,
+  type RouteCfg,
 } from '../bus/routeEdit'
 import type { ControlChannel } from '../ws/control'
 import { askConfirm, notify } from './ConfirmDialog'
@@ -50,11 +53,10 @@ import { askConfirm, notify } from './ConfirmDialog'
 const SIGNALS = ['left', 'right'] as const
 
 export function RoutePanel({ ch, mode }: { ch: ControlChannel | null; mode: string }) {
-  const st = useNumbers().auto
-  const [, setTick] = useState(0)
-  const rerender = () => setTick((t) => t + 1)
+  // planner の判断（10Hz 前後で差し替わる）だけを購読する（P-10）
+  const st = useNumber((n) => n.auto)
   const ready = st?.route_groups ?? []
-  const cfg = routeEdit.cfg
+  const cfg = useRouteEdit((s) => s.cfg)
   // 下見中に押して、planner に読ませた地図が届くのを待っている（その地図の名前）
   const [waitMap, setWaitMap] = useState('')
 
@@ -62,20 +64,18 @@ export function RoutePanel({ ch, mode }: { ch: ControlChannel | null; mode: stri
   // 見えない編集に吸われ続ける
   useEffect(() => endEdit, [])
 
-  // 読ませた地図が届いたら編集を始める（`auto/state` で 10Hz に描き直されるので毎回見る）。
-  // 届く前に始めると、前の地図の設定を写し取り、保存で「地図が替わった」と弾かれる。
-  // 待っている間に別の地図を下見し始めたらやめる。
-  // 依存配列は**あえて付けない**（毎回の描き直しで見るのが目的。`waitMap` が空なら即抜ける）
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // 読ませた地図が届いたら編集を始める。届く前に始めると、前の地図の設定を写し取り、保存で
+  // 「地図が替わった」と弾かれる。待っている間に別の地図を下見し始めたらやめる。
+  // 地図（`live.map`）と下見は React の外にあるので、planner の判断（`st`、10Hz 前後で届く）の
+  // 差し替わりを刻みにして見に行く（読み込みが終われば planner の判断も変わる）
   useEffect(() => {
     if (!waitMap) return
     if (mapPreview.data) setWaitMap('')
     else if (live.map?.mapName === waitMap) {
       setWaitMap('')
       beginEdit()
-      rerender()
     }
-  })
+  }, [waitMap, st])
 
   const startEdit = () => {
     if (mapPreview.data && mapPreview.name) {
@@ -86,7 +86,6 @@ export function RoutePanel({ ch, mode }: { ch: ControlChannel | null; mode: stri
       return
     }
     beginEdit()
-    rerender()
   }
 
   const save = () => {
@@ -107,7 +106,6 @@ export function RoutePanel({ ch, mode }: { ch: ControlChannel | null; mode: stri
     }
     ch?.saveRoutes(JSON.stringify(cfg))
     endEdit()
-    rerender()
   }
 
   return (
@@ -155,26 +153,24 @@ export function RoutePanel({ ch, mode }: { ch: ControlChannel | null; mode: stri
           {waitMap ? '地図を読み込み中…' : '経由点を編集'}
         </button>
       ) : (
-        <RouteEditor rerender={rerender} onSave={save} />
+        <RouteEditor cfg={cfg} onSave={save} />
       )}
     </section>
   )
 }
 
-function RouteEditor({ rerender, onSave }: { rerender: () => void; onSave: () => void }) {
-  const cfg = routeEdit.cfg!
-  const t = routeEdit.target
+function RouteEditor({ cfg, onSave }: { cfg: RouteCfg; onSave: () => void }) {
+  const { target: t, awaitingYaw, dirty } = useRouteEdit(
+    useShallow((s) => ({ target: s.target, awaitingYaw: s.awaitingYaw, dirty: s.dirty })),
+  )
   const isGroup = (GROUPS as readonly string[]).includes(t)
   const isAvoid = t === AVOID
   const stop = cfg.stops[t]
   const stopNames = Object.keys(cfg.stops)
   const nAvoid = cfg.avoid.length + cfg.avoid_rects.length
 
-  const upd = (f: () => void) => {
-    f()
-    routeEdit.dirty = true
-    rerender()
-  }
+  /** 編集中の設定の写しを変える（`updateCfg`。ストアが作り直して、未保存ありにする） */
+  const upd = updateCfg
 
   return (
     <div className="route-edit">
@@ -184,10 +180,7 @@ function RouteEditor({ rerender, onSave }: { rerender: () => void; onSave: () =>
             key={k}
             className={t === k ? 'on' : ''}
             style={GROUP_COLOR[k] ? { borderColor: GROUP_COLOR[k] } : undefined}
-            onClick={() => {
-              setTarget(k)
-              rerender()
-            }}
+            onClick={() => setTarget(k)}
           >
             {k}
             {isCount(cfg, k)}
@@ -197,10 +190,7 @@ function RouteEditor({ rerender, onSave }: { rerender: () => void; onSave: () =>
           className={isAvoid ? 'on' : ''}
           style={{ borderColor: '#e0574d' }}
           title="通ってはいけない範囲をドラッグで囲む（地図に壁として塗ってから経路を作る。自動経路・経由点の経路・停止経路のどれも通らない）"
-          onClick={() => {
-            setTarget(AVOID)
-            rerender()
-          }}
+          onClick={() => setTarget(AVOID)}
         >
           ✕避ける{nAvoid ? `(${nAvoid})` : ''}
         </button>
@@ -210,19 +200,19 @@ function RouteEditor({ rerender, onSave }: { rerender: () => void; onSave: () =>
           ? '通ってはいけない範囲をドラッグで囲む（範囲の中をクリックで削除）'
           : isGroup
           ? `経路${t}の経由点を地図上に順に置く（点の近くで削除）`
-          : routeEdit.awaitingYaw
+          : awaitingYaw
             ? `${t} の向き: 車の前が向く方向をクリック`
             : `${t} の位置をクリック（続けて向きをクリック）`}
       </div>
       <div className="route-row">
         {isGroup || isAvoid ? (
-          <button onClick={() => upd(undoLast)}>{isAvoid ? '最後の範囲を取消' : '最後の点を取消'}</button>
+          <button onClick={undoLast}>{isAvoid ? '最後の範囲を取消' : '最後の点を取消'}</button>
         ) : (
           stop && (
             <label>
               <select
                 value={stop.mode}
-                onChange={(e) => upd(() => (stop.mode = e.target.value as 'stop' | 'park'))}
+                onChange={(e) => upd((c) => (c.stops[t]!.mode = e.target.value as 'stop' | 'park'))}
               >
                 <option value="stop">止まる</option>
                 <option value="park">駐車（手前で止まってから）</option>
@@ -230,10 +220,10 @@ function RouteEditor({ rerender, onSave }: { rerender: () => void; onSave: () =>
             </label>
           )
         )}
-        <button onClick={() => upd(clearTarget)}>{isAvoid ? '避ける範囲を全部消す' : `${t} を消す`}</button>
+        <button onClick={clearTarget}>{isAvoid ? '避ける範囲を全部消す' : `${t} を消す`}</button>
         <label>
           開始
-          <select value={cfg.active} onChange={(e) => upd(() => (cfg.active = e.target.value))}>
+          <select value={cfg.active} onChange={(e) => upd((c) => (c.active = e.target.value))}>
             {ROUTE_KEYS.map((g) => (
               <option key={g} value={g}>
                 {g === 'auto' ? '自動' : g}
@@ -250,7 +240,7 @@ function RouteEditor({ rerender, onSave }: { rerender: () => void; onSave: () =>
             min={0}
             step={1}
             value={cfg.mission.laps}
-            onChange={(e) => upd(() => (cfg.mission.laps = Math.max(0, Math.round(+e.target.value))))}
+            onChange={(e) => upd((c) => (c.mission.laps = Math.max(0, Math.round(+e.target.value))))}
           />
           周
         </label>
@@ -260,13 +250,13 @@ function RouteEditor({ rerender, onSave }: { rerender: () => void; onSave: () =>
             min={0}
             step={10}
             value={cfg.mission.time_s}
-            onChange={(e) => upd(() => (cfg.mission.time_s = Math.max(0, +e.target.value)))}
+            onChange={(e) => upd((c) => (c.mission.time_s = Math.max(0, +e.target.value)))}
           />
           秒
         </label>
         <label>
           →
-          <select value={cfg.mission.then} onChange={(e) => upd(() => (cfg.mission.then = e.target.value))}>
+          <select value={cfg.mission.then} onChange={(e) => upd((c) => (c.mission.then = e.target.value))}>
             <option value="">（走り続ける）</option>
             {stopNames.map((s) => (
               <option key={s} value={s}>
@@ -284,9 +274,9 @@ function RouteEditor({ rerender, onSave }: { rerender: () => void; onSave: () =>
             <select
               value={cfg.signal_map[sig] ?? ''}
               onChange={(e) =>
-                upd(() => {
-                  if (e.target.value) cfg.signal_map[sig] = e.target.value
-                  else delete cfg.signal_map[sig]
+                upd((c) => {
+                  if (e.target.value) c.signal_map[sig] = e.target.value
+                  else delete c.signal_map[sig]
                 })
               }
             >
@@ -302,16 +292,12 @@ function RouteEditor({ rerender, onSave }: { rerender: () => void; onSave: () =>
       </div>
       <div className="route-row">
         <button className="primary" onClick={onSave}>
-          保存{routeEdit.dirty ? '（未保存あり）' : ''}
+          保存{dirty ? '（未保存あり）' : ''}
         </button>
         <button
           onClick={() => {
-            const close = () => {
-              endEdit()
-              rerender()
-            }
-            if (!routeEdit.dirty) close()
-            else void askConfirm('変更を捨てますか？').then((ok) => ok && close())
+            if (!dirty) endEdit()
+            else void askConfirm('変更を捨てますか？').then((ok) => ok && endEdit())
           }}
         >
           やめる
@@ -321,7 +307,7 @@ function RouteEditor({ rerender, onSave }: { rerender: () => void; onSave: () =>
   )
 }
 
-function isCount(cfg: NonNullable<typeof routeEdit.cfg>, k: string): string {
+function isCount(cfg: RouteCfg, k: string): string {
   const n = cfg.groups[k]?.length
   if (n) return `(${n})`
   return cfg.stops[k] ? '✓' : ''

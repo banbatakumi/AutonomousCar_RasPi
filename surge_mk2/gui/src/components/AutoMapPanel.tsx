@@ -31,11 +31,11 @@
  * その左隣に「軌跡のみ削除」（地図・経路・自己位置はそのまま、GUI が描いている
  * 走行軌跡だけを消す。planner には何も送らない）。
  */
-import { live } from '../bus/live'
-import { askConfirm } from './ConfirmDialog'
+import { useShallow } from 'zustand/react/shallow'
 import { useNumbers } from '../bus/live'
+import { askConfirm } from './ConfirmDialog'
 import { mapPreview, setPreviewHint } from '../bus/mapPreview'
-import { AVOID, editClick, editDrag, routeEdit } from '../bus/routeEdit'
+import { AVOID, editClick, editDrag, useRouteEdit } from '../bus/routeEdit'
 import { clearTrail, MapCanvas } from '../render/MapCanvas'
 import type { ControlChannel } from '../ws/control'
 
@@ -54,11 +54,12 @@ const PHASE_LABEL: Record<string, string> = {
 }
 
 export function AutoMapPanel({ ch }: { ch: ControlChannel | null }) {
-  useNumbers() // 8Hzで再レンダリングを起こすためだけに呼ぶ（バッジ・プレビュー名の更新用）
-  const phase = live.auto?.phase || ''
+  // 8Hz の描き直しで、React の外にある下見の開始・終了（`mapPreview`）も拾う（バッジ・プレビュー名の更新用）
+  const phase = useNumbers().auto?.phase || ''
+  const { editing, target } = useRouteEdit(useShallow((s) => ({ editing: s.active, target: s.target })))
   const previewing = mapPreview.data !== null
-  const label = routeEdit.active
-    ? `経由点を編集中: ${routeEdit.target}`
+  const label = editing
+    ? `経由点を編集中: ${target}`
     : previewing
       ? `下見中: ${mapPreview.name}`
       : (PHASE_LABEL[phase] ?? '待機')
@@ -67,7 +68,7 @@ export function AutoMapPanel({ ch }: { ch: ControlChannel | null }) {
   // それ以外は今までどおり自己位置探索のヒント
   const onWorldClick = (x: number, y: number, pxPerM: number) => {
     // 下見中は経由点の編集に使わない（下見の地図の座標を、planner が読んでいる地図へ保存してしまう）
-    if (routeEdit.active && !previewing) {
+    if (editing && !previewing) {
       editClick(x, y, pxPerM)
       return
     }
@@ -84,7 +85,7 @@ export function AutoMapPanel({ ch }: { ch: ControlChannel | null }) {
       <MapCanvas
         onWorldClick={onWorldClick}
         // 「避ける」の編集中だけ、ドラッグで通ってはいけない範囲を囲める
-        onWorldDrag={routeEdit.active && routeEdit.target === AVOID && !previewing ? editDrag : undefined}
+        onWorldDrag={editing && target === AVOID && !previewing ? editDrag : undefined}
       />
       <div className="auto-map-badge">
         <span className={!previewing && phase === 'RACE' ? 'lv-ok' : 'dim'}>{label}</span>

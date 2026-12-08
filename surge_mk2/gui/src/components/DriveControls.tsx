@@ -20,7 +20,7 @@
  * パッドの L1（ダウン）/R1（アップ）とキーボードの←（ダウン）/→（アップ）のみ
  * （`useDriving.ts` の `shiftGear()`、状態は `ui.gear`/`ui.mtGear`）。
  */
-import { useNumbers } from '../bus/live'
+import { useNumber } from '../bus/live'
 import { LIGHT_CYCLE, LIGHT_LABEL, useUi } from '../store/ui'
 import { useShallow } from 'zustand/react/shallow'
 
@@ -34,7 +34,7 @@ export function DriveControls({ hideLight = false }: { hideLight?: boolean }) {
       sideBrakeRequested: s.sideBrakeRequested,
     })),
   )
-  const vs = useNumbers().vs
+  const sideBrakeActive = useNumber((n) => n.vs?.side_brake_active ?? false) // 変わったときだけ描き直す（P-10）
 
   return (
     <div className="drive-controls">
@@ -68,8 +68,8 @@ export function DriveControls({ hideLight = false }: { hideLight?: boolean }) {
         </div>
         {/* 「要求している」と「今まさに固定できているか」は別物。実際に位置制御へ
             切り替わって固定できたときだけ `TELEMETRY.flags` bit17 が立つ */}
-        <span className={`pill ${vs?.side_brake_active ? 'lv-warn' : 'dim'}`}>
-          {vs?.side_brake_active ? '固定中' : ui.sideBrakeRequested ? '要求中…' : '解除'}
+        <span className={`pill ${sideBrakeActive ? 'lv-warn' : 'dim'}`}>
+          {sideBrakeActive ? '固定中' : ui.sideBrakeRequested ? '要求中…' : '解除'}
         </span>
       </div>
     </div>

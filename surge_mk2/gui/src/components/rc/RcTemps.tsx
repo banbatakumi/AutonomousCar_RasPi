@@ -13,7 +13,7 @@
  * 正常は白、注意は黄、危険は赤で発光させる。受信が途絶したら全体を沈める
  * （古い値を現在値に見せない。`.drivebar` と同じ）。
  */
-import { useNumbers } from '../../bus/live'
+import { useNumbers, vsOld } from '../../bus/live'
 import { tempLevel, type Level } from '../../format'
 
 /** 温度バーの満スケール [℃]。しきい値そのものではなく表示レンジ */
@@ -25,7 +25,7 @@ export function RcTemps() {
   const t = n.vs?.temp ?? null
 
   return (
-    <div className={`rc-temps ${n.stale ? 'stale' : ''}`}>
+    <div className={`rc-temps ${vsOld(n) ? 'stale' : ''}`}>
       {/* 単位は先頭に1つだけ（セルごとに付けると狭い画面で隣のラベルにかかる） */}
       <span className="rct-head">
         TEMP

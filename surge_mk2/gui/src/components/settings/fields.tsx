@@ -2,7 +2,7 @@
  * 設定パネルの共通部品: 運転設定のスライダ行（`SettingGroup`・`SettingRow`）と項目の定義、
  * 運転設定を編集するフック（`useDriveSettingsEditor`）。`SettingsPanel.tsx` から分けた。
  */
-import { useNumbers } from '../../bus/live'
+import { useNumber } from '../../bus/live'
 import { RAD2DEG } from '../../format'
 import {
   MAX_BRAKE_TORQUE_NM, MAX_TARGET_TORQUE_NM, PI_MAX_SPEED_CAP, PI_MAX_STEER_CAP, effectiveRange,
@@ -28,12 +28,12 @@ export function useDriveSettingsEditor(ch: ControlChannel | null) {
     setSettings(p)
     ch?.setDriveSettings(p)
   }
-  const { link } = useNumbers()
+  // 車両の上限（`LIMITS`）の数だけを購読する。設定の欄は数が多いので、8Hz の描き直しに巻き込まない（P-10）
   const range = effectiveRange({
-    max_speed_m_s: link?.max_speed_m_s ?? null,
-    max_accel_m_s2: link?.max_accel_m_s2 ?? null,
-    max_torque_nm: link?.max_torque_nm ?? null,
-    max_steer_rad: link?.max_steer_rad ?? null,
+    max_speed_m_s: useNumber((n) => n.link?.max_speed_m_s ?? null),
+    max_accel_m_s2: useNumber((n) => n.link?.max_accel_m_s2 ?? null),
+    max_torque_nm: useNumber((n) => n.link?.max_torque_nm ?? null),
+    max_steer_rad: useNumber((n) => n.link?.max_steer_rad ?? null),
   })
   return { settings, settingsDefault, setDriveSettings, range }
 }

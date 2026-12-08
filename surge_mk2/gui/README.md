@@ -123,7 +123,10 @@ npm run knip                                               # 使われていな�
 - **止める手段**: `Esc`・画面の E-STOP ボタン・ARM 中のパッドの ×。どれも ARM を下ろし、
   もう一度走らせるには人が ARM し直す（E-STOP は誰でも押せる。操縦権は要らない）
 - **ARM が自動で下りるとき**: タブが背後に回った／操縦権を失った（他の端末の E-STOP・接続の切断）／
-  車が E-STOP 中・ARM 封印中／無操作が続いた。理由は ARM ボタンの左に出る
+  車が E-STOP 中・ARM 封印中／テレメトリが切れた・車両状態（`vs_stale`）が古い／無操作が続いた。理由は ARM ボタンの左に出る
+- **ARM を入れてよいかの判定は `store/ui.ts` の `armBlockReason` だけ**。Enter・画面のボタン・パッドの × はどれも
+  `arm()` を通り、入れない理由は同じ欄に出る。送信ループも同じ判定で ARM 中に下ろす
+- E-STOP は制御の WS が切れている間に押しても捨てない。1件だけ持ち、繋がった瞬間に最初に送る（ボタンに「未送信」）
 - ウィンドウのフォーカスを失っただけ（`blur`）では DISARM しないが、**キーの押下状態は捨てる**
   （押していたキーが残って走り続けないように）
 - 文字を打つ欄にフォーカスがある間だけ、操縦キーは効かない（`Esc` は常に効く）。スライダや
@@ -158,6 +161,9 @@ src/
 ├── render/DepthView   ステレオの深度映像（/ws/camera/depth）。自動運転画面の3枚目。DISARM 中は表示中だけ Pi が照合する（ARM 中は自動停止のため常に照合）
 ├── hooks/useSnapshot  📷 撮影（GET /snapshot/<cam>.png → Mac にダウンロード。校正用の生画像）
 ├── render/MapCanvas   世界座標のキャンバス（自動運転ビューの地図パネル `AutoMapPanel`・低頻度）
+├── render/redrawGate  Canvas を「描く材料が変わったときだけ」描く門（LidarView・MapCanvas）
+├── bus/routeEdit      経由点エディタの状態（zustand の `useRouteEdit`。パネルが購読、地図の描画ループが getState で読む）
+├── version.ts         GUI をビルドした版（vite の define）と Pi の `status.version` の突き合わせ（違えば StatusBar に「版ずれ」）
 ├── views/             RcView / AutoView / DiagView / SysIdView（＝タブ4枚）
 ├── components/        StatusBar(層B) / DriveBar(層B) / LogControls ほか。自動運転は AutoPanel（モード・パラメータ）/ RoutePanel（経路）/ AutoMapPanel・MapLibrary（地図）/ ParamPresets
 ├── components/ErrorBoundary / ConfirmDialog  タブごとの例外の受け皿 / 止まらない確認ダイアログ
@@ -225,7 +231,8 @@ src/
 `system_overview.md` §10.3。流量で3つに分ける。
 
 1. 点群・カメラ → `live`（可変オブジェクト）に置き、Canvas が rAF で読む
-2. 数値表示 → **8Hz に間引いて** `useNumbers()` から配る（人間は 20Hz の数字を読めない）
+2. 数値表示 → **8Hz に間引いて** `useNumbers()` から配る（人間は 20Hz の数字を読めない）。中身が同じなら同じ参照を返す。
+   一部だけ要る部品は `useNumber(n => n.link)` のようにセレクタで購読する（選んだ値が変わったときだけ描き直す）
 3. 接続状態・操縦権・設定 → イベント時だけ zustand
 
 ### バスのメッセージ型は生成物

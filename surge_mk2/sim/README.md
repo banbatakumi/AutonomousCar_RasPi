@@ -465,7 +465,7 @@ sim/
 ├── park_world.py  駐車配置（縦列/車庫入れ/斜め/袋小路）を Course として生成
 ├── park_bench.py  駐車の評価ベンチ（真値の衝突判定・センサ誤差の注入）
 ├── routes/       経路の設定の例（`sim.bench --routes`。**シムの世界座標**で書く）
-└── courses/      *.png（＋サイドカー json）と *.json（センターライン方式）
+└── courses/      *.png（＋サイドカー json）と *.json（センターライン方式）。一覧は `sim.courses.list_course_files()`（stdlib だけ。run.py・tools/launcher.py が使う）
 ```
 
 ## 気をつけること

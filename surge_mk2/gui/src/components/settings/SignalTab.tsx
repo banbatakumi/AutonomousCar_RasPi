@@ -1,11 +1,11 @@
 /** 設定パネルの「矢印信号（ウィンカーの点滅・矢印信号認識のしきい値）」タブ。`SettingsPanel.tsx` から分けた。 */
 import { useEffect } from 'react'
 import type { ControlChannel } from '../../ws/control'
-import { useNumbers } from '../../bus/live'
+import { useNumber } from '../../bus/live'
 import { useUi } from '../../store/ui'
 
 export function SignalTab({ ch }: { ch: ControlChannel | null }) {
-  const { signal: signalLive } = useNumbers()
+  const signalLive = useNumber((n) => n.signal) // 判定が届いたときだけ描き直す（P-10）
   const sig = useUi((s) => s.signalConfig)
   const winkerMode = useUi((s) => s.winkerMode)
   const modelFiles = useUi((s) => s.signalModelFiles)

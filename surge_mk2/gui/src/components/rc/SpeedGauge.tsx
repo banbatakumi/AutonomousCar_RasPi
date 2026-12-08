@@ -12,7 +12,7 @@
  * 針は `useNumbers()` の 8Hz で角度を更新し、間を CSS の transition で埋める。
  * rAF で回す必要があるのは軌跡を描く G メータだけ（`GMeter.tsx`）。
  */
-import { useNumbers } from '../../bus/live'
+import { useNumbers, vsOld } from '../../bus/live'
 import { kmh, mps } from '../../format'
 import { virtualGear } from '../../bus/virtualGear'
 import { mtGearRatio } from '../../store/gear'
@@ -115,7 +115,7 @@ export function SpeedGauge({ dialHeight }: { dialHeight: number | null }) {
   const redlineFrom = redlineFrac != null ? Math.max(0, redlineFrac - REDLINE_BAND) : null
 
   return (
-    <div className={`meter meter-speed ${n.stale ? 'stale' : ''}`}>
+    <div className={`meter meter-speed ${vsOld(n) ? 'stale' : ''}`}>
       {/*
         映像下のメータ行は可変高さ（`RcView.tsx` が `useContainFit` の実測から決める）なので、
         3つのメータは上端揃え（top-align）にしている。

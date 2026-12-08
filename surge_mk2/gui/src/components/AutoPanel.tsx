@@ -32,7 +32,7 @@
  * **「どのモードで走るか」と「そのモードが使うモデル」は同じ意思決定の一部**なので
  * 設定ドロワーとは分離せずここに置く。
  * `e2e_lidar` などを選んだときだけ、そのモード専用のモデル選択
- * ドロップダウンをこのパネル内に出す。一覧の取得（`e2eModelList` など）は `DiagView.tsx` の記録一覧取得と同じくマウント時に一度要求しておく。
+ * ドロップダウンをこのパネル内に出す。一覧の取得（`modelList(slot)`）は `DiagView.tsx` の記録一覧取得と同じくマウント時に一度要求しておく。
  *
  * ## モード選択はドロップダウンに
  *
@@ -64,16 +64,18 @@
  * （指摘による）、`catalog[].stats`（`raspi/auto/base.py` の `Planner.stats`）で
  * 宣言された分だけ出す。他の宣言と同じくモード id は GUI 側に書かない。
  */
-import { useEffect, useState } from 'react'
-import { live, useNumbers } from '../bus/live'
+import { memo, useEffect, useMemo, useState } from 'react'
+import { live, useNumber, useNumbers } from '../bus/live'
 import { clearPreview, selectPreviewMap } from '../bus/mapPreview'
 import { RAD2DEG, mps } from '../format'
 import { capAutoParams } from '../store/settings'
 import { useUi } from '../store/ui'
 import { useShallow } from 'zustand/react/shallow'
+import { MODEL_SLOTS, type AutoParamSpec, type AutoStatus } from '../types'
 import type { ControlChannel } from '../ws/control'
 import { askConfirm } from './ConfirmDialog'
 import { MapLibrary } from './MapLibrary'
+import { ModelSelect, modelSlotsOfMode } from './ModelSelect'
 import { ParamPresets } from './ParamPresets'
 import { ParamSliders } from './ParamSliders'
 import { RoutePanel } from './RoutePanel'
@@ -94,34 +96,8 @@ export function AutoPanel({ ch }: { ch: ControlChannel | null }) {
   const auto = ui.auto
   const n = useNumbers()
 
-  const e2eModel = useUi((s) => s.e2eModel)
-  const e2eModelFiles = useUi((s) => s.e2eModelFiles)
-  const camE2eModel = useUi((s) => s.camE2eModel)
-  const camE2eModelFiles = useUi((s) => s.camE2eModelFiles)
-  const e2eFusionModel = useUi((s) => s.e2eFusionModel)
-  const e2eFusionModelFiles = useUi((s) => s.e2eFusionModelFiles)
-  const stereoE2eModel = useUi((s) => s.stereoE2eModel)
-  const stereoE2eModelFiles = useUi((s) => s.stereoE2eModelFiles)
-  // 選択中のE2E LiDARモデルの備考（`ml_lidar/app.py`の備考欄→エクスポート時に
-  // `<name>.json`へ同梱されたもの）
-  const e2eSelectedNote = e2eModelFiles.find((f) => f.name === e2eModel?.name)?.note
-  // 選択中のカメラE2Eモデルの備考（`ml_cam_e2e/app.py`の備考欄→エクスポート時に同梱されたもの）
-  const camE2eSelectedNote = camE2eModelFiles.find((f) => f.name === camE2eModel?.name)?.note
-  // 選択中の E2E 融合モデルの備考（`ml_e2e/app.py` の備考欄→エクスポート時に同梱されたもの）
-  const e2eFusionSelectedNote = e2eFusionModelFiles.find((f) => f.name === e2eFusionModel?.name)?.note
-  // 「自動」のときに使われるモデル（いちばん新しい、契約ファイルつきのもの。`e2e_fusion_node.pick_model_name`）
-  const e2eFusionNewest = e2eFusionModelFiles
-    .filter((f) => f.has_config)
-    .reduce<(typeof e2eFusionModelFiles)[number] | null>((a, f) => (a === null || f.mtime > a.mtime ? f : a), null)
-  const stereoE2eSelectedNote = stereoE2eModelFiles.find((f) => f.name === stereoE2eModel?.name)?.note
-  const stereoE2eNewest = stereoE2eModelFiles
-    .filter((f) => f.has_config)
-    .reduce<(typeof stereoE2eModelFiles)[number] | null>((a, f) => (a === null || f.mtime > a.mtime ? f : a), null)
   useEffect(() => {
-    ch?.e2eModelList()
-    ch?.camE2eModelList()
-    ch?.e2eFusionModelList()
-    ch?.stereoE2eModelList()
+    for (const slot of MODEL_SLOTS) ch?.modelList(slot)
     ch?.mapsList()
   }, [ch])
 
@@ -229,111 +205,11 @@ export function AutoPanel({ ch }: { ch: ControlChannel | null }) {
         </section>
       </div>
 
-      {/* E2E LiDAR走行（`e2e_lidar`）専用のモデル選択 */}
-      {selected?.id === 'e2e_lidar' && (
-        <div className="auto-model-row">
-          <span className="auto-model-label">E2E LiDARモデル</span>
-          <select
-            value={e2eModel?.name ?? ''}
-            disabled={e2eModel === null}
-            onChange={(e) => ch?.e2eModelSelect(e.target.value)}
-          >
-            <option value="">（未選択）</option>
-            {e2eModelFiles.map((f) => (
-              <option key={f.name} value={f.name}>
-                {f.name}
-                {!f.has_config && '（前処理設定なし）'}
-              </option>
-            ))}
-          </select>
-          <button onClick={() => ch?.e2eModelList()}>更新</button>
-          {e2eModelFiles.length === 0 && (
-            <span className="dim">models/e2e_lidar/ に .onnx がありません</span>
-          )}
-          {e2eSelectedNote && <div className="auto-model-note">{e2eSelectedNote}</div>}
-        </div>
-      )}
-
-      {/* カメラE2E走行（`cam_e2e`、模倣学習）専用のモデル選択。
-          契約ファイルの無いモデルは `cam_e2e_node` が読み込まないので選ばせない */}
-      {selected?.id === 'cam_e2e' && (
-        <div className="auto-model-row">
-          <span className="auto-model-label">カメラE2Eモデル</span>
-          <select
-            value={camE2eModel?.name ?? ''}
-            disabled={camE2eModel === null}
-            onChange={(e) => ch?.camE2eModelSelect(e.target.value)}
-          >
-            <option value="">（未選択）</option>
-            {camE2eModelFiles.map((f) => (
-              <option key={f.name} value={f.name} disabled={!f.has_config}>
-                {f.name}
-                {!f.has_config && '（契約ファイルなし・使用不可）'}
-              </option>
-            ))}
-          </select>
-          <button onClick={() => ch?.camE2eModelList()}>更新</button>
-          {camE2eModelFiles.length === 0 && (
-            <span className="dim">models/cam_e2e/ に .onnx がありません</span>
-          )}
-          {camE2eSelectedNote && <div className="auto-model-note">{camE2eSelectedNote}</div>}
-        </div>
-      )}
-
-      {/* E2E 融合（`e2e_fusion`）専用のモデル選択。上と同じ形だが、空の選択は「未選択」ではなく
-          「自動」（`e2e_fusion_node` がいちばん新しいモデルを使う）。契約ファイルの無いモデルは選ばせない */}
-      {selected?.id === 'e2e_fusion' && (
-        <div className="auto-model-row">
-          <span className="auto-model-label">E2E 融合モデル</span>
-          <select
-            value={e2eFusionModel?.name ?? ''}
-            disabled={e2eFusionModel === null}
-            onChange={(e) => ch?.e2eFusionModelSelect(e.target.value)}
-          >
-            <option value="">
-              自動（いちばん新しいもの{e2eFusionNewest ? `: ${e2eFusionNewest.name}` : ''}）
-            </option>
-            {e2eFusionModelFiles.map((f) => (
-              <option key={f.name} value={f.name} disabled={!f.has_config}>
-                {f.name}
-                {!f.has_config && '（契約ファイルなし・使用不可）'}
-              </option>
-            ))}
-          </select>
-          <button onClick={() => ch?.e2eFusionModelList()}>更新</button>
-          {e2eFusionModelFiles.length === 0 && (
-            <span className="dim">models/e2e_fusion/ に .onnx がありません</span>
-          )}
-          {e2eFusionSelectedNote && <div className="auto-model-note">{e2eFusionSelectedNote}</div>}
-        </div>
-      )}
-
-      {/* ステレオ E2E（`stereo_e2e`）専用のモデル選択。E2E 融合と同じ形（空の選択は「自動」） */}
-      {selected?.id === 'stereo_e2e' && (
-        <div className="auto-model-row">
-          <span className="auto-model-label">ステレオ E2E モデル</span>
-          <select
-            value={stereoE2eModel?.name ?? ''}
-            disabled={stereoE2eModel === null}
-            onChange={(e) => ch?.stereoE2eModelSelect(e.target.value)}
-          >
-            <option value="">
-              自動（いちばん新しいもの{stereoE2eNewest ? `: ${stereoE2eNewest.name}` : ''}）
-            </option>
-            {stereoE2eModelFiles.map((f) => (
-              <option key={f.name} value={f.name} disabled={!f.has_config}>
-                {f.name}
-                {!f.has_config && '（契約ファイルなし・使用不可）'}
-              </option>
-            ))}
-          </select>
-          <button onClick={() => ch?.stereoE2eModelList()}>更新</button>
-          {stereoE2eModelFiles.length === 0 && (
-            <span className="dim">models/stereo_e2e/ に .onnx がありません</span>
-          )}
-          {stereoE2eSelectedNote && <div className="auto-model-note">{stereoE2eSelectedNote}</div>}
-        </div>
-      )}
+      {/* 推論モデルを使うモード（`e2e_lidar`・`cam_e2e`・`e2e_fusion`・`stereo_e2e`）を選んだときだけ、
+          そのモデルの選択欄を出す（種類ごとの違いは `ModelSelect.tsx` の表） */}
+      {selected && modelSlotsOfMode(selected.id).map((slot) => (
+        <ModelSelect key={slot} ch={ch} slot={slot} />
+      ))}
 
       {/* 対象追従（`follow_object`）専用UI。対象の選択自体は前方カメラの映像上で
           ドラッグして行う（`CameraView.tsx`）——ここには選択解除ボタンと状態表示だけ置く */}
@@ -452,19 +328,41 @@ export function AutoPanel({ ch }: { ch: ControlChannel | null }) {
           STM32の`LIMITS`実測値に同期する（`capAutoParams`、`store/settings.ts`）。
           ラジコンタブの`effectiveRange`と同じ理由・同じ方針 */}
       {selected && (
-        <section className="auto-params">
-          <span className="label">パラメータ（{selected.params.length}）</span>
-          <ParamPresets ch={ch} presets={auto.presets ?? []} />
-          <ParamSliders
-            params={capAutoParams(selected.params, n.link)}
-            values={auto.params}
-            onChange={(key, value) => ch?.setAuto({ params: { [key]: value } })}
-          />
-        </section>
+        <AutoParams ch={ch} params={selected.params} values={auto.params} presets={auto.presets} />
       )}
     </div>
   )
 }
+
+/**
+ * パラメータのスライダ群。**8Hz の数値（`useNumbers`）で親が描き直されても巻き込まれないよう `memo` で
+ * 切り離す**（スライダは数十本あり、自動運転パネルでいちばん重い。P-10）。描き直すのは宣言・値・プリセット・
+ * 最高速度の上限（`LIMITS`）が変わったときだけ
+ */
+const AutoParams = memo(function AutoParams({
+  ch,
+  params,
+  values,
+  presets,
+}: {
+  ch: ControlChannel | null
+  params: AutoParamSpec[]
+  values: Record<string, number>
+  presets: AutoStatus['presets']
+}) {
+  const maxSpeed = useNumber((n) => n.link?.max_speed_m_s ?? null)
+  const capped = useMemo(
+    () => capAutoParams(params, { max_speed_m_s: maxSpeed, max_accel_m_s2: null, max_torque_nm: null, max_steer_rad: null }),
+    [params, maxSpeed],
+  )
+  return (
+    <section className="auto-params">
+      <span className="label">パラメータ（{params.length}）</span>
+      <ParamPresets ch={ch} presets={presets ?? []} />
+      <ParamSliders params={capped} values={values} onChange={(key, value) => ch?.setAuto({ params: { [key]: value } })} />
+    </section>
+  )
+})
 
 /** 判断メトリクス1つぶん。**値と単位ラベルを1つのセルにまとめる**——
  * 折り返しで値と単位が別の行に分離しないようにするため（`.auto-stats` 参照） */
@@ -496,9 +394,9 @@ function Stat({ value, unit }: { value: string; unit: string }) {
 function SlamRaceButtons({ ch, mode }: { ch: ControlChannel | null; mode: string }) {
   const mapFiles = useUi((s) => s.mapFiles)
   const [selectedMap, setSelectedMap] = useState('')
-  const phase = useNumbers().auto?.phase
+  const phase = useNumber((n) => n.auto?.phase)
   // 経路が無く作ってもいない（slam2d_route）。押しても出発しないので押せなくする
-  const startBlocked = useNumbers().auto?.start_blocked ?? ''
+  const startBlocked = useNumber((n) => n.auto?.start_blocked ?? '')
   // 手動で地図作成中か。'wait'=押した直後で phase がまだ EXPLORE に変わっていない
   const [manual, setManual] = useState<'off' | 'wait' | 'on'>('off')
   useEffect(() => {

@@ -1,8 +1,16 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { LIGHT_DAYTIME, LIGHT_NORMAL, LIGHT_OFF, useUi } from './ui'
+import { live } from '../bus/live'
+import type { LinkDiag } from '../generated/msgs'
+import { LIGHT_DAYTIME, LIGHT_NORMAL, LIGHT_OFF, armBlockReason, useUi, type ArmGateInput } from './ui'
+
+/** ARM を入れてよい link（封印・E-Stop なし） */
+const OK_LINK = { estop_active: false, arm_inhibited: false, arm_inhibit_reason: '' }
 
 beforeEach(() => {
-  useUi.setState({ armRequested: false, disarmReason: '', lightMode: LIGHT_OFF })
+  // 既定は「入れてよい」状態。ARM の可否のテストは下の describe で崩す
+  useUi.setState({ armRequested: false, disarmReason: '', lightMode: LIGHT_OFF, telemetryOpen: true, schemaMismatch: false })
+  live.link = { ...OK_LINK } as LinkDiag
+  live.vsStale = false
 })
 
 describe('arm / disarm（ARM と灯火）', () => {
@@ -43,5 +51,61 @@ describe('arm / disarm（ARM と灯火）', () => {
     useUi.getState().set({ lightMode: LIGHT_OFF }) // ARM 中に手で消した
     useUi.getState().arm()
     expect(useUi.getState().lightMode).toBe(LIGHT_OFF)
+  })
+})
+
+describe('armBlockReason（ARM を入れてよいか。入口によらず同じ判定。A-4）', () => {
+  const ok: ArmGateInput = { telemetryOpen: true, schemaMismatch: false, link: OK_LINK, vsStale: false }
+  it('全部そろえば空（入れてよい）', () => {
+    expect(armBlockReason(ok)).toBe('')
+  })
+  it.each<[string, Partial<ArmGateInput>, RegExp]>([
+    ['テレメトリ未接続', { telemetryOpen: false }, /テレメトリ未接続/],
+    ['型定義の不一致', { schemaMismatch: true }, /版が違う/],
+    ['link 未受信', { link: null }, /未受信/],
+    ['E-Stop 中', { link: { ...OK_LINK, estop_active: true } }, /E-STOP/],
+    ['封印中（理由つき）', { link: { ...OK_LINK, arm_inhibited: true, arm_inhibit_reason: 'GPIO6 を開けなかった' } }, /GPIO6 を開けなかった/],
+    ['封印中（理由なし）', { link: { ...OK_LINK, arm_inhibited: true } }, /封印中/],
+    ['vs が古い', { vsStale: true }, /車両状態が古い/],
+  ])('%s なら理由を返す', (_name, patch, re) => {
+    expect(armBlockReason({ ...ok, ...patch })).toMatch(re)
+  })
+})
+
+describe('arm() が判定を使う（Enter・ボタン・パッドの × が同じ関数を通る）', () => {
+  it('入れてよければ入り true', () => {
+    expect(useUi.getState().arm()).toBe(true)
+    expect(useUi.getState().armRequested).toBe(true)
+  })
+  it('vs が古ければ入れず、理由を disarmReason に出して false', () => {
+    live.vsStale = true
+    expect(useUi.getState().arm()).toBe(false)
+    const s = useUi.getState()
+    expect(s.armRequested).toBe(false)
+    expect(s.disarmReason).toMatch(/車両状態が古い/)
+    expect(s.lightMode).toBe(LIGHT_OFF) // 入らなかったので灯火も点けない
+  })
+  it('link が無い（テレメトリが切れて消された）と入れない', () => {
+    live.link = null
+    expect(useUi.getState().arm()).toBe(false)
+    expect(useUi.getState().armRequested).toBe(false)
+  })
+  it('封印中は入れない', () => {
+    live.link = { ...OK_LINK, arm_inhibited: true, arm_inhibit_reason: 'GUI の E-Stop で止めた' } as LinkDiag
+    expect(useUi.getState().arm()).toBe(false)
+    expect(useUi.getState().disarmReason).toMatch(/GUI の E-Stop で止めた/)
+  })
+  it('テレメトリ未接続・版不一致では入れない', () => {
+    useUi.setState({ telemetryOpen: false })
+    expect(useUi.getState().arm()).toBe(false)
+    useUi.setState({ telemetryOpen: true, schemaMismatch: true })
+    expect(useUi.getState().arm()).toBe(false)
+  })
+  it('ARM 中に条件が崩れても arm() は true のまま（下ろすのは送信ループ・解除はいつでもできる）', () => {
+    useUi.getState().arm()
+    live.vsStale = true
+    expect(useUi.getState().arm()).toBe(true)
+    useUi.getState().disarm('')
+    expect(useUi.getState().armRequested).toBe(false)
   })
 })

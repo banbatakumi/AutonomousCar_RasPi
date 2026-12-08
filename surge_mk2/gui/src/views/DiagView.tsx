@@ -54,6 +54,7 @@ export function DiagView({ ch }: { ch: ControlChannel | null }) {
             ))}
           </div>
           {n.stale && <span className="badge-bad">テレメトリ途絶中（表示は最後の値）</span>}
+          {!n.stale && n.vsStale && <span className="badge-bad">車両状態が古い（io_node 停止の疑い。表示は最後の値）</span>}
           <div className="spacer" />
           <button
             className={frozenAt != null ? 'on' : ''}

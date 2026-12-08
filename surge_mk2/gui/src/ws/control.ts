@@ -9,16 +9,7 @@
  * 同じ経路で停止する。「止める指令を送る」設計だと、その指令が届かない
  * 状況（＝一番止めたい状況）で止まらない。
  */
-import type {
-  CamE2EModelFile,
-  E2EFusionModelFile,
-  CmdOut,
-  ControlStatus,
-  E2EModelFile,
-  LogFile,
-  MapFile,
-  SignalModelFile,
-} from '../types'
+import { MODEL_SLOTS, type CmdOut, type ControlStatus, type LogFile, type MapFile, type ModelFile, type ModelSlot } from '../types'
 import { isControlStatus, parseServerMsg, type ServerMsg } from './messages'
 import { reconnectingSocket, type ReconnectingSocket } from './socket'
 import { authToken } from './token'
@@ -44,16 +35,12 @@ export type ControlHandlers = {
   onRtt: (ms: number | null) => void
   /** `logs_list`/`logs_delete` への応答 */
   onLogs: (files: LogFile[]) => void
-  /** `e2e_model_list` への応答（`models/e2e_lidar/` にある `.onnx` の一覧） */
-  onE2EModels: (files: E2EModelFile[]) => void
-  /** `cam_e2e_model_list` への応答（`models/cam_e2e/` にある `.onnx` の一覧） */
-  onCamE2EModels: (files: CamE2EModelFile[]) => void
-  /** `e2e_fusion_model_list` への応答（`models/e2e_fusion/` にある `.onnx` の一覧） */
-  onE2EFusionModels: (files: E2EFusionModelFile[]) => void
-  /** `stereo_e2e_model_list` への応答（`models/stereo_e2e/` にある `.onnx` の一覧） */
-  onStereoE2EModels: (files: E2EFusionModelFile[]) => void
+  /** `<slot>_list` への応答（`models/<置き場>/` にある `.onnx` の一覧）。種類は `MODEL_SLOTS` */
+  onModels: (slot: ModelSlot, files: ModelFile[]) => void
   /** `signal_model_list` への応答（`models/arrow_yolo/` にある `.onnx` の一覧） */
-  onSignalModels: (files: SignalModelFile[]) => void
+  onSignalModels: (files: ModelFile[]) => void
+  /** 未接続の間に押された E-STOP を持っているか（`estop()`）。**画面に「未送信」と出すこと** */
+  onEstopPending: (pending: boolean) => void
   /** `maps_list`/`maps_save`/`maps_delete` への応答（`saved_maps/` の一覧） */
   onMaps: (files: MapFile[]) => void
   /** `mapsSave()` の成否。`error`は失敗時の理由（成功時は空文字） */
@@ -64,6 +51,11 @@ export type ControlHandlers = {
   onLogsDeleteResult: (error: string) => void
   /** `shutdown` の拒否。`reason: 'armed'` = ARM 中は受け付けない */
   onShutdownDenied: (reason: string) => void
+}
+
+/** `<slot>s`（一覧の応答の `type`）→ 種類。モデルの一覧でなければ null */
+function modelSlotOfList(type: string | undefined): ModelSlot | null {
+  return MODEL_SLOTS.find((k) => type === `${k}s`) ?? null
 }
 
 /** 後勝ちの浅いマージ。`undefined` は「このキーは送らない」なので、前の値を消さない */
@@ -78,6 +70,8 @@ export class ControlChannel {
   private pingId = 0
   private pingSentAt = 0
   private pongReceived = true
+  /** 未接続の間に押された E-STOP。**1件だけ**持ち、繋がった瞬間に何よりも先に送る（`estop()`） */
+  private estopPending = false
 
   /**
    * このタブの識別子。**サーバの `status.controller` と突き合わせて
@@ -96,6 +90,9 @@ export class ControlChannel {
       // 半開き・接続中のまま止まった接続を見切る（`guard.ts`）
       idleMs: IDLE_MS,
       onOpen: () => {
+        // **保留していた E-STOP を最初に送る。** 操縦権の取り直し（`onOpenChange` → 送信ループ）や
+        // 溜めていた設定より前に出す——止めたい意思が、走らせる側の指令より後に届かないように
+        this.flushEstop()
         this.h.onOpenChange(true)
         this.flushAllCoalesced()
       },
@@ -123,11 +120,10 @@ export class ControlChannel {
       else console.warn('control WS: 必須の項目が欠けた status を捨てた', m)
     } else if (m.type === 'control_denied') this.h.onDenied(m.holder ?? '', m.reason)
     else if (m.type === 'logs') this.h.onLogs(m.files ?? [])
-    else if (m.type === 'e2e_models') this.h.onE2EModels(m.e2e_model_files ?? [])
-    else if (m.type === 'cam_e2e_models') this.h.onCamE2EModels(m.cam_e2e_model_files ?? [])
-    else if (m.type === 'e2e_fusion_models') this.h.onE2EFusionModels(m.e2e_fusion_model_files ?? [])
-    else if (m.type === 'stereo_e2e_models') this.h.onStereoE2EModels(m.stereo_e2e_model_files ?? [])
-    else if (m.type === 'signal_models') this.h.onSignalModels(m.signal_model_files ?? [])
+    else if (modelSlotOfList(m.type)) {
+      const slot = modelSlotOfList(m.type)!
+      this.h.onModels(slot, m[`${slot}_files`] ?? [])
+    } else if (m.type === 'signal_models') this.h.onSignalModels(m.signal_model_files ?? [])
     else if (m.type === 'maps') this.h.onMaps(m.map_files ?? [])
     else if (m.type === 'logs_delete_result') {
       if (!m.ok) this.h.onLogsDeleteResult(m.error ?? '')
@@ -214,9 +210,31 @@ export class ControlChannel {
     this.send({ type: 'release_control' })
   }
 
-  /** 誰でも押せる。**止める操作に条件をつけない。** */
+  /**
+   * 誰でも押せる。**止める操作に条件をつけない。**
+   *
+   * 繋がっていない間は**黙って捨てずに1件だけ保留し**、繋がった瞬間に最初に送る（`onOpen`）。
+   * 捨てていた頃は、Wi-Fi の切れ目に押した E-STOP が何も起こさず、押した人もそれに気づけなかった。
+   * 保留中は `onEstopPending(true)` で画面に「未送信」を出す。何度押しても送るのは1件
+   * （E-Stop は回数に意味が無い）
+   */
   estop() {
+    if (this.isOpen()) {
+      this.send({ type: 'estop' })
+      return
+    }
+    if (!this.estopPending) {
+      this.estopPending = true
+      this.h.onEstopPending(true)
+    }
+  }
+
+  /** 保留していた E-STOP を送る（繋がった直後に呼ぶ） */
+  private flushEstop() {
+    if (!this.estopPending || !this.isOpen()) return
+    this.estopPending = false
     this.send({ type: 'estop' })
+    this.h.onEstopPending(false)
   }
 
   /**
@@ -500,68 +518,23 @@ export class ControlChannel {
     this.send({ type: 'signal_model_list' })
   }
 
-  // ── E2E LiDAR モデルの選択（`e2e_lidar` 用） ──
-  // 各モデル種別の一覧・選択は同じ形。
+  // ── 推論モデルの一覧・選択（種類は `MODEL_SLOTS`。サーバの `raspi/nodes/telemetry/models.py` と同じ表） ──
+  // 種類ごとに同じ形のメソッドを4組書き写していたのを1組にした（レビュー VC-4）。メッセージの名前は
+  // サーバの `ModelSlot.list_kind`/`select_kind` と同じく種類のキーから決まる
 
-  /** `models/e2e_lidar/` にある `.onnx` の一覧を要求する。応答は `onE2EModels`。 */
-  e2eModelList() {
-    this.send({ type: 'e2e_model_list' })
+  /** `models/<置き場>/` にある `.onnx` の一覧を要求する。応答は `onModels(slot, files)`。 */
+  modelList(slot: ModelSlot) {
+    this.send({ type: `${slot}_list` })
   }
 
   /**
-   * `e2e_lidar`（強化学習）が使うモデルを選ぶ。空文字で「未選択」に戻せる。
+   * その種類のモデルを選ぶ。空文字の意味は種類で違う（未選択／自動。`components/ModelSelect.tsx` の `MODEL_UI`）。
    *
-   * ⚠ **`e2e_lidar` を engage 中に選び直すと engage は必ず落ちる**
+   * ⚠ **そのモデルを使う planner を engage 中に選び直すと engage は必ず落ちる**
    * （サーバ側の約束。`setAuto` のモード変更と同じ形）。
    */
-  e2eModelSelect(name: string) {
-    this.send({ type: 'e2e_model_select', name })
-  }
-
-  // ── カメラE2E モデルの選択（`cam_e2e` 用） ──
-  // `e2eModelList`/`e2eModelSelect` と全く同じ形。
-
-  /** `models/cam_e2e/` にある `.onnx` の一覧を要求する。応答は `onCamE2EModels`。 */
-  camE2eModelList() {
-    this.send({ type: 'cam_e2e_model_list' })
-  }
-
-  /**
-   * `cam_e2e`（カメラE2E・模倣学習）が使うモデルを選ぶ。空文字で「未選択」に戻せる。
-   *
-   * ⚠ **`cam_e2e` を engage 中に選び直すと engage は必ず落ちる**
-   * （サーバ側の約束。`setAuto` のモード変更と同じ形）。
-   */
-  camE2eModelSelect(name: string) {
-    this.send({ type: 'cam_e2e_model_select', name })
-  }
-
-  // ── E2E 融合モデルの選択（`e2e_fusion` 用） ──
-
-  /** `models/e2e_fusion/` にある `.onnx` の一覧を要求する。応答は `onE2EFusionModels`。 */
-  e2eFusionModelList() {
-    this.send({ type: 'e2e_fusion_model_list' })
-  }
-
-  /**
-   * `e2e_fusion` が使うモデルを選ぶ。**空文字は「自動」**（いちばん新しいモデルを使う）。
-   *
-   * ⚠ `e2e_fusion` を engage 中に選び直すと engage は必ず落ちる（サーバ側の約束）。
-   */
-  e2eFusionModelSelect(name: string) {
-    this.send({ type: 'e2e_fusion_model_select', name })
-  }
-
-  // ── ステレオ E2E モデルの選択（`stereo_e2e` 用。e2e_fusion と同じ形） ──
-
-  /** `models/stereo_e2e/` にある `.onnx` の一覧を要求する。応答は `onStereoE2EModels`。 */
-  stereoE2eModelList() {
-    this.send({ type: 'stereo_e2e_model_list' })
-  }
-
-  /** `stereo_e2e` が使うモデルを選ぶ。**空文字は「自動」**。engage 中に選び直すと engage は落ちる */
-  stereoE2eModelSelect(name: string) {
-    this.send({ type: 'stereo_e2e_model_select', name })
+  modelSelect(slot: ModelSlot, name: string) {
+    this.send({ type: `${slot}_select`, name })
   }
 
   // ── 対象追従（`follow_object`）のROI選択 ──

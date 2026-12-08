@@ -221,6 +221,19 @@
   border-color: #ff8f88;
 }
 
+/* 制御の接続が無い・押したのに未送信。ボタンの中に小さく添える（押せなくはしない） */
+.estop .estop-note {
+  display: block;
+  font-size: 9px;
+  letter-spacing: .05em;
+  color: #ffd9d6;
+}
+
+.estop.pending {
+  outline: 2px dashed #ffc63f;
+  outline-offset: 2px;
+}
+
 /* シャットダウンは押し間違えたくないので沈ませる */
 .statusbar .shutdown-btn {
   color: var(--dim);

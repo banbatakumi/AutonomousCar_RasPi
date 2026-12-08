@@ -14,6 +14,9 @@ import type { ArrowSignalStatus, AutoState, LineScan, LinkDiag, MapData, Scan, T
 /** 最新値。**書き換わり続けるので、React から直接読まないこと。** */
 export const live = {
   vs: null as VehicleState | null,
+  /** `vs` が古いか（サーバの `vs_stale`。io_node が止まっても telemetry_node は最後の `vs` を送り直すので、
+   *  届いていること自体は新しさを意味しない。レビュー A-3）。未受信・切断中も true */
+  vsStale: true,
   scan: null as Scan | null,
   link: null as LinkDiag | null,
   /** planning_node の判断。LiDAR ビューが rAF で読んでギャップを重畳する */
@@ -73,9 +76,12 @@ export function noteTelemetry(
   lineCam: LineScan | null = null,
   track: TargetTrack | null = null,
   signal: ArrowSignalStatus | null = null,
+  /** サーバの `vs_stale`。古い Pi は送らない（undefined）ので、そのときは `vs` の有無だけで決める */
+  vsStale: boolean | undefined = undefined,
 ) {
   const now = performance.now()
   if (vs) live.vs = vs
+  live.vsStale = vsStale ?? !vs
   if (link) live.link = link
   live.piTempC = piTempC
   if (auto) {
@@ -110,6 +116,7 @@ export function noteTelemetry(
 
 export function clearLive() {
   live.vs = null
+  live.vsStale = true
   live.scan = null
   live.link = null
   live.auto = null
@@ -128,7 +135,11 @@ const NUMBERS_HZ = 8
 
 export type Numbers = {
   rev: number
+  /** テレメトリそのものが途絶えている（WS の受信が止まった） */
   stale: boolean
+  /** `vs`（車両状態）が古い。テレメトリは届いていても io_node が止まっていると true になる。
+   *  **車両状態の数字（速度・電圧・舵角…）は `stale || vsStale` で灰色にする**（`vsOld()`） */
+  vsStale: boolean
   vs: VehicleState | null
   link: LinkDiag | null
   rxHz: number
@@ -157,6 +168,7 @@ export type Numbers = {
 let snapshot: Numbers = {
   rev: 0,
   stale: true,
+  vsStale: true,
   vs: null,
   link: null,
   rxHz: 0,
@@ -173,11 +185,25 @@ let snapshot: Numbers = {
 }
 const listeners = new Set<() => void>()
 
-setInterval(() => {
-  const now = performance.now()
-  snapshot = {
-    rev: snapshot.rev + 1,
+/** `out` 以外は浅く、`out` は中身で比べる。**同じなら前のスナップショットを返し続ける**
+ *  （8Hz で毎回新しいオブジェクトを作ると、何も変わっていないのに購読している全部が描き直される。P-10） */
+function sameNumbers(a: Numbers, b: Numbers): boolean {
+  for (const k of Object.keys(b) as (keyof Numbers)[]) {
+    if (k === 'rev' || k === 'out') continue
+    if (!Object.is(a[k], b[k])) return false
+  }
+  const ao = a.out
+  const bo = b.out
+  return ao.speed === bo.speed && ao.steer === bo.steer && ao.active === bo.active
+    && ao.torqueMode === bo.torqueMode && ao.torque === bo.torque && ao.auto === bo.auto
+}
+
+/** いまの `live` から作る（`rev` は呼び手が決める） */
+function buildNumbers(now: number, rev: number): Numbers {
+  return {
+    rev,
     stale: live.lastRxMs === 0 || now - live.lastRxMs > STALE_MS,
+    vsStale: live.vsStale,
     vs: live.vs,
     link: live.link,
     rxHz: live.rxHz,
@@ -192,15 +218,42 @@ setInterval(() => {
     piTempC: live.piTempC,
     signal: live.signal,
   }
+}
+
+/** 8Hz の刻み。中身が変わったときだけ `snapshot` を差し替えて購読者に知らせる。今のスナップショットを返す */
+export function tickNumbers(now = performance.now()): Numbers {
+  const next = buildNumbers(now, snapshot.rev + 1)
+  if (sameNumbers(snapshot, next)) return snapshot
+  snapshot = next
   for (const l of listeners) l()
-}, 1000 / NUMBERS_HZ)
+  return snapshot
+}
+
+const numbersTimer = setInterval(() => tickNumbers(), 1000 / NUMBERS_HZ)
+// 開発中の HMR でこのモジュールが読み直されるたびに刻みが増えないよう、古い方を止める
+import.meta.hot?.dispose(() => clearInterval(numbersTimer))
 
 function subscribe(fn: () => void) {
   listeners.add(fn)
   return () => listeners.delete(fn)
 }
 
-/** 数値表示用のスナップショット。8Hz でしか変わらない。 */
+/** 数値表示用のスナップショット。8Hz でしか変わらない（中身が同じなら同じ参照）。 */
 export function useNumbers(): Numbers {
   return useSyncExternalStore(subscribe, () => snapshot)
+}
+
+/**
+ * スナップショットの一部だけを購読する。**選んだ値が変わったときだけ**描き直す（P-10）。
+ *
+ * `sel` は**プリミティブか、スナップショットが既に持っている参照**（`n.link`・`n.auto` など）を返すこと。
+ * 毎回新しいオブジェクト・配列を返すと、毎回「変わった」と判定されて無限に描き直す（React の約束）。
+ */
+export function useNumber<T>(sel: (n: Numbers) => T): T {
+  return useSyncExternalStore(subscribe, () => sel(snapshot))
+}
+
+/** 車両状態の数字を古いものとして沈めるか（テレメトリ途絶か、`vs` そのものが古い） */
+export function vsOld(n: Pick<Numbers, 'stale' | 'vsStale'>): boolean {
+  return n.stale || n.vsStale
 }

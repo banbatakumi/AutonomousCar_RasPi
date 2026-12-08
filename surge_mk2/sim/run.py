@@ -45,8 +45,10 @@ import time
 import webbrowser
 from pathlib import Path
 
+# コースの一覧は stdlib だけの公開関数（`tools/launcher.py` も同じものを使う）
+from sim.courses import list_course_files
+
 ROOT = Path(__file__).resolve().parents[1]
-COURSE_DIR = ROOT / "sim" / "courses"
 PORT = 8000
 
 #: 再実行のループ防止
@@ -268,23 +270,16 @@ def ensure_gui_built() -> None:
 
 # ── コース ──────────────────────────────────────────────────────────────
 
-def _course_files() -> list[Path]:
-    """PNG と、PNG を伴わない JSON（センターライン方式）。"""
-    pngs = sorted(COURSE_DIR.glob("*.png"))
-    stems = {p.stem for p in pngs}
-    return pngs + sorted(j for j in COURSE_DIR.glob("*.json") if j.stem not in stems)
-
-
 def resolve_course(name: str) -> Path:
     """`normal` でも `sim/courses/normal.json` でも受ける。"""
     p = Path(name)
     if p.suffix in (".png", ".json") and p.exists():
         return p
-    for cand in _course_files():
+    for cand in list_course_files():
         if cand.stem == p.stem:
             return cand.relative_to(ROOT) if cand.is_relative_to(ROOT) else cand
     raise SystemExit(f"コースが見つかりません: {name}\n"
-                     f"  候補: {', '.join(f.stem for f in _course_files())}")
+                     f"  候補: {', '.join(f.stem for f in list_course_files())}")
 
 
 # ── 子プロセス ──────────────────────────────────────────────────────────
@@ -378,7 +373,7 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.list:
-        for f in _course_files():
+        for f in list_course_files():
             kind = "センターライン" if f.suffix == ".json" else "PNG"
             print(f"  {f.stem:10s} {kind:12s} {f.relative_to(ROOT)}")
         return 0

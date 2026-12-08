@@ -31,7 +31,7 @@ from tkinter import messagebox, ttk
 from ml_common.close_handler import confirm_and_close
 from ml_common.job_runner import JobRunner
 from ml_common.log_console import LogConsole
-from sim.run import _course_files
+from sim.courses import list_course_files
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -116,7 +116,7 @@ APPS: list[AppSpec] = [
 
 
 def course_names() -> list[str]:
-    return [p.stem for p in _course_files()]
+    return [p.stem for p in list_course_files()]
 
 
 class _Row:

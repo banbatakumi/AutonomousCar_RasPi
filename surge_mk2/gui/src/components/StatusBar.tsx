@@ -19,7 +19,8 @@
  */
 import { useNumbers } from '../bus/live'
 import { MODE_NAME, healthLevel, ms, rttLevel } from '../format'
-import { useUi } from '../store/ui'
+import { armBlockReason, useUi } from '../store/ui'
+import { GUI_VERSION, versionLabel, versionMismatch } from '../version'
 import { useShallow } from 'zustand/react/shallow'
 import { askConfirm } from './ConfirmDialog'
 import { WifiIcon } from './WifiIcon'
@@ -39,7 +40,9 @@ export function StatusBar({
   const ui = useUi(
     useShallow((s) => ({
       armRequested: s.armRequested,
+      controlOpen: s.controlOpen,
       disarmReason: s.disarmReason,
+      estopPending: s.estopPending,
       notice: s.notice,
       schemaMismatch: s.schemaMismatch,
       settings: s.settings,
@@ -56,6 +59,10 @@ export function StatusBar({
   // ラジコンでも「通信が怪しい」ことだけは伝える。数字ではなく1つのピルで
   const linkBad = health !== 'OK' && health !== 'INIT'
   const linkPoor = linkBad || rtt !== 'ok' || n.stale
+  // テレメトリは届いているのに `vs` が古い＝io_node が止まっている疑い（A-3）。途絶のピルとは別に出す
+  const vsOnlyStale = !n.stale && n.vsStale && ui.telemetryOpen
+  const piVersion = ui.status?.version
+  const verMismatch = versionMismatch(GUI_VERSION, piVersion)
 
   // ラッチ系は health より目立たせる。**人間が物理操作しないと戻らない**ため
   const latches: string[] = []
@@ -142,6 +149,28 @@ export function StatusBar({
           </span>
         )}
 
+        {vsOnlyStale && (
+          <span
+            className="pill lv-bad"
+            title={
+              `車両状態（vehicle_state）が ${n.vs ? '古い' : '届いていない'}。io_node が止まっている疑い。` +
+              '速度・電圧などの表示は最後の値で、ARM はできない（サーバも ARM を落として中継する）'
+            }
+          >
+            車両状態 {n.vs ? '古い' : '未受信'}
+          </span>
+        )}
+        {/* GUI と Pi のコードの版が違う（C-2）。型定義の札が同じでも振る舞いは違いうる。
+            Mac の `npm run dev` から実車に繋いだとき・deploy し忘れたときに出る */}
+        {verMismatch && (
+          <span
+            className="pill lv-warn"
+            title={`Pi のコード ${versionLabel(piVersion)} / この GUI ${versionLabel(GUI_VERSION)}。tools/deploy.sh で揃える（診断タブの「センサ・Pi」にも出る）`}
+          >
+            版ずれ
+          </span>
+        )}
+
         {/* Pi側の物理Wi-Fiリンク。**「接続/切断」（WSが繋がっているか）とは別物**——
             電波は繋がっていてもPi側プロセスが落ちていればWSは切れるし、逆にWSが
             繋がっていても電波が弱ければ切れる予兆として先に読める */}
@@ -183,8 +212,21 @@ export function StatusBar({
           </span>
         )}
         <ArmButton />
-        <button className="estop" onClick={onEstop} title="Esc キーでも同じ">
+        {/* 制御の WS が開いていない間に押した E-STOP は、繋がった瞬間に最初に送る（`ControlChannel.estop`）。
+            **届いていないことを隠さない**——押したつもりで止まっていないのが一番危ない */}
+        <button
+          className={`estop ${ui.estopPending ? 'pending' : ''}`}
+          onClick={onEstop}
+          title={
+            ui.estopPending
+              ? 'Pi に未送信。制御の接続が戻った瞬間に最初に送る（車は cmd の途絶でも止まる）'
+              : !ui.controlOpen
+                ? '制御の接続が切れている。押すと繋がった瞬間に送る（車は cmd の途絶でも止まる）'
+                : 'Esc キーでも同じ'
+          }
+        >
           E-STOP
+          {ui.estopPending ? <small className="estop-note">未送信</small> : !ui.controlOpen && <small className="estop-note">未接続</small>}
         </button>
         <button
           className="shutdown-btn"
@@ -214,11 +256,14 @@ export function StatusBar({
  */
 function ArmButton() {
   const n = useNumbers()
-  const armRequested = useUi((s) => s.armRequested)
-  const inhibited = n.link?.arm_inhibited ?? true
+  const { armRequested, telemetryOpen, schemaMismatch } = useUi(
+    useShallow((s) => ({ armRequested: s.armRequested, telemetryOpen: s.telemetryOpen, schemaMismatch: s.schemaMismatch })),
+  )
+  // 入れてはいけない理由。**判定は `arm()` と同じ関数**（Enter・パッドの × も同じ。A-4）
+  const why = armBlockReason({ telemetryOpen, schemaMismatch, link: n.link, vsStale: n.vsStale })
   const left = n.armRemainingMs
-  // **解除はいつでも押せる。** 封印中・テレメトリ未受信で止めるのは「入れる」方だけ
-  const blocked = inhibited && !armRequested
+  // **解除はいつでも押せる。** 止めるのは「入れる」方だけ
+  const blocked = !!why && !armRequested
 
   const toggle = () => {
     // 自分で押して解除したときは理由を出さない（見れば分かる。指示による）。
@@ -235,7 +280,7 @@ function ArmButton() {
       disabled={blocked}
       title={
         blocked
-          ? n.link?.arm_inhibit_reason || 'io_node が ARM を通さない（テレメトリ未受信・--allow-arm が無い等）。GUI からは解禁できない'
+          ? `${why}。GUI からは解禁できない`
           : n.link?.no_heartbeat
             ? '⚠ STM32 がハートビートを検出していない（E-Stop が効かない）。Enter キーでも同じ'
             : n.link?.auto_stop_blind

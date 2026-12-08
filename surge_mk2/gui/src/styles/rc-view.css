@@ -455,6 +455,13 @@
   opacity: .4;
 }
 
+/* 速度計・舵角計・車体図（電圧）も同じ。テレメトリ途絶か、`vs` そのものが古い（io_node 停止）とき */
+.meter.stale,
+.drivepanel-wrap.stale {
+  opacity: .4;
+  filter: grayscale(1);
+}
+
 .rct-head {
   flex: none;
   align-self: center;

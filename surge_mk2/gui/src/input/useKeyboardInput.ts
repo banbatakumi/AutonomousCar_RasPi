@@ -86,6 +86,7 @@ export function useKeyboardInput(ch: ControlChannel | null): RefObject<Set<strin
       if (e.code === 'Enter') {
         // ARM のトグル。**入れるのも切るのも同じキー**
         // 自分で解除したときは理由を出さない（ARM ボタンと同じ。`StatusBar.tsx` の `ArmButton`）
+        // 入れてよいかは `arm()` が決める（画面のボタン・パッドの × と同じ判定。拒否なら理由が出る）
         if (ui.armRequested) disarm('')
         else ui.arm()
         return

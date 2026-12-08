@@ -32,13 +32,20 @@
  * プレビュー中の地図に対応する実測の自己位置は無いので、`live.auto`は
  * 読まない——`auto`をnullのままにしておけば、下の`if (auto) {...}`群が
  * 自然に何も描かなくなる。
+ *
+ * ## 材料が変わったときだけ描く
+ *
+ * rAF は 60Hz だが、地図は変わったときだけ、planner の判断（自車・障害物）は 10〜20Hz でしか届かない。
+ * 地図・判断・経由点の編集・下見・ヒント・ドラッグ中の矩形・画素数が前のフレームと同じなら描かない
+ * （`makeRedrawGate`。P-10）。どれも差し替えで更新されるので参照を並べれば足りる。
  */
 import { useEffect, useRef } from 'react'
 import { live } from '../bus/live'
 import { mapPreview } from '../bus/mapPreview'
-import { GROUP_COLOR, parseCfg, routeEdit, type RouteCfg } from '../bus/routeEdit'
+import { GROUP_COLOR, parseCfg, useRouteEdit, type RouteCfg } from '../bus/routeEdit'
 import { VEHICLE as VEHICLE_GEOM } from '../generated/vehicle'
 import { rafLoop } from '../hooks/useRaf'
+import { makeRedrawGate } from './redrawGate'
 
 /** 車体の描画用寸法 [m]。`LidarView.tsx` と同じ算出方法（`config/vehicle.toml` の
  * `footprint` から生成）。手で数値を書かない。 */
@@ -76,6 +83,8 @@ function speedColor(v: number, lo: number, hi: number): string {
 /** 走った跡（世界座標）。**コンポーネントの外に置く。** タブを切り替えて
  *  戻ってきたときに軌跡が消えていると、走行中の経過を見返せない。 */
 const trail: [number, number][] = []
+/** 軌跡を消した回数（描き直しの材料。消しても `live.auto` は変わらないので別に数える） */
+let trailRev = 0
 
 /** 地図に載っている経路の設定。**文字列が変わったときだけ**解析し直す（毎フレーム
  *  `JSON.parse` しない） */
@@ -98,6 +107,7 @@ const DRAG_PX = 6
 /** 軌跡を捨てる。engage し直したとき（＝地図を作り直すとき）に押す。 */
 export function clearTrail() {
   trail.length = 0
+  trailRev++
 }
 
 export function MapCanvas({
@@ -128,6 +138,7 @@ export function MapCanvas({
       pw: number; ph: number; ox: number; oy: number; px: number; dpr: number
       pending: string
     } = { cv: null, map: null, pw: 0, ph: 0, ox: 0, oy: 0, px: 0, dpr: 0, pending: '' }
+    const gate = makeRedrawGate()
 
     const draw = () => {
       const dpr = window.devicePixelRatio || 1
@@ -137,6 +148,12 @@ export function MapCanvas({
       // 毎フレーム「違う」と判定してバッキングストアを作り直してしまう）
       const pw = Math.round(w * dpr)
       const ph = Math.round(h * dpr)
+      const edit = useRouteEdit.getState()
+      // 描く材料。軌跡は `live.auto` が差し替わったときだけ伸びるので、それで足りる
+      if (!gate([
+        pw, ph, dpr, mapPreview.data, live.map, live.auto, mapPreview.hint, rubber,
+        edit.cfg, edit.active, edit.target, trailRev,
+      ])) return
       if (cv.width !== pw || cv.height !== ph) {
         cv.width = pw
         cv.height = ph
@@ -215,8 +232,8 @@ export function MapCanvas({
         }
         if (L.cv) ctx.drawImage(L.cv, 0, 0, w, h)
         // 経由点・停止点。**編集中は手元の写し**を、それ以外は地図に載っている設定を描く
-        const cfg = routeEdit.cfg ?? cachedCfg(map.routesJson)
-        if (cfg) drawRouteCfg(ctx, cfg, sx, sy, routeEdit.active ? routeEdit.target : '')
+        const cfg = edit.cfg ?? cachedCfg(map.routesJson)
+        if (cfg) drawRouteCfg(ctx, cfg, sx, sy, edit.active ? edit.target : '')
       }
       if (rubber) {
         const [x0, y0, x1, y1] = rubber as [number, number, number, number]

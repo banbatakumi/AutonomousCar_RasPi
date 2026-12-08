@@ -33,6 +33,7 @@ import type { DrivingSettings } from './store/settings'
 import { MSGS_SCHEMA } from './generated/msgs'
 import { notify } from './store/notice'
 import { useUi } from './store/ui'
+import { MODEL_SLOTS, type ControlStatus, type ModelSlot, type ModelStatus } from './types'
 import { AutoView } from './views/AutoView'
 import { DiagView } from './views/DiagView'
 import { RcView } from './views/RcView'
@@ -40,6 +41,11 @@ import { SysIdView } from './views/SysIdView'
 import { ControlChannel } from './ws/control'
 import { connectMap } from './ws/map'
 import { connectTelemetry } from './ws/telemetry'
+
+/** status から種類ごとのモデルの選択を拾う（`MODEL_SLOTS`。古いサーバに無い種類は null） */
+function modelsOf(s: ControlStatus): Record<ModelSlot, ModelStatus | null> {
+  return Object.fromEntries(MODEL_SLOTS.map((k) => [k, s[k] ?? null])) as Record<ModelSlot, ModelStatus | null>
+}
 
 /** 車が ARM 状態か（テレメトリ上の実際の状態） */
 const isArmed = () => !!live.vs?.armed
@@ -126,10 +132,7 @@ export function App() {
           fan: s.fan,
           cameraConfig: s.camera_config,
           signalConfig: s.signal_config,
-          e2eModel: s.e2e_model,
-          camE2eModel: s.cam_e2e_model,
-          e2eFusionModel: s.e2e_fusion_model ?? null,
-          stereoE2eModel: s.stereo_e2e_model ?? null,
+          models: modelsOf(s),
         })
         if (!driveSettingsSynced.current && Object.keys(s.drive_settings ?? {}).length > 0) {
           driveSettingsSynced.current = true
@@ -165,10 +168,8 @@ export function App() {
       },
       onRtt: (v) => set({ wsRttMs: v }),
       onLogs: (files) => set({ logFiles: files }),
-      onE2EModels: (files) => set({ e2eModelFiles: files }),
-      onCamE2EModels: (files) => set({ camE2eModelFiles: files }),
-      onE2EFusionModels: (files) => set({ e2eFusionModelFiles: files }),
-      onStereoE2EModels: (files) => set({ stereoE2eModelFiles: files }),
+      onModels: (slot, files) => set({ modelFiles: { ...useUi.getState().modelFiles, [slot]: files } }),
+      onEstopPending: (pending) => set({ estopPending: pending }),
       onSignalModels: (files) => set({ signalModelFiles: files }),
       onMaps: (files) => set({ mapFiles: files }),
       onLogsDeleteResult: (error) => notify(`記録の削除に失敗: ${error || '理由不明'}`, 'bad'),

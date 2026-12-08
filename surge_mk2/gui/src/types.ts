@@ -131,7 +131,13 @@ export type Snapshot = {
    * **食い違ったらこのフレームを信じてはいけない**（`ws/telemetry.ts` が捨てる） */
   schema: number
   t_server: number
+  /** **最後に受けた `vehicle_state` を毎回送り直している**（io_node が止まっても残る）ので、古さを別に持つ */
   vs: VehicleState | null
+  /** `vehicle_state` を受けてからの経過 [ms]。未受信なら null（レビュー A-3） */
+  vs_age_ms?: number | null
+  /** `vs` が古い（500ms 超・未受信）。**古い間はサーバも ARM を落として中継する**。GUI は灰色にして ARM を止める。
+   *  古い Pi は送らない（undefined は「分からない」なので古いとはみなさない） */
+  vs_stale?: boolean
   /** `link`・`scan`・`auto`・`line_cam`・`track`・`signal` は **中身が変わったフレームにだけ入る**
    * （どれも 10Hz 以下。入っていないフレームでは前の値を持ち続ける。`bus/live.ts` の `noteTelemetry`） */
   link: LinkDiag | null
@@ -161,53 +167,30 @@ export type FanStatus = {
   rpm: number | null
 }
 
-/** `models/e2e_lidar/` にある `.onnx` の1件（`e2e_model_list` の応答）。
- * 他のモデル種別と混ざらないよう別の型にしてある */
-export type E2EModelFile = {
+/**
+ * 推論モデルの種類。**サーバの `raspi/nodes/telemetry/models.py` の `MODEL_SLOTS` のキーと同じ**で、
+ * メッセージの名前はここから決まる（一覧の要求 `<slot>_list` → 応答 `{type: "<slot>s", "<slot>_files": [...]}`、
+ * 選択 `<slot>_select`、`status.<slot>` が今の選択）。種類ごとに型・メソッド・状態を4組書き写していた
+ * のを1つの表にした（レビュー VC-4）。画面の文言・置き場の表示は `components/ModelSelect.tsx` の `MODEL_UI`
+ */
+export const MODEL_SLOTS = ['e2e_model', 'cam_e2e_model', 'e2e_fusion_model', 'stereo_e2e_model'] as const
+export type ModelSlot = (typeof MODEL_SLOTS)[number]
+
+/** `models/<置き場>/` にある `.onnx` の1件（`<slot>_list`・`signal_model_list` の応答。`onnx_model_files`） */
+export type ModelFile = {
   name: string
   size: number
   /** UNIX epoch秒 */
   mtime: number
-  /** 前処理契約（`ml_lidar/export_onnx_rl.py` が書く `<name>.json`）が同梱されているか */
+  /** 前処理・出力の契約（エクスポートが書く `<name>.json`）が同梱されているか。
+   * **無いモデルを読み込まない推論ノードがある**（cam_e2e など。`MODEL_UI.needsConfig`） */
   has_config: boolean
-  /** 自由記述の備考（`ml_lidar/app.py` の備考欄→`note.txt`→エクスポート時に`<name>.json`
-   * へ同梱される）。無ければ空文字 */
+  /** 自由記述の備考（学習アプリの備考欄→エクスポート時に `<name>.json` へ同梱）。無ければ空文字 */
   note: string
 }
 
-/** `e2e_lidar`（強化学習）が使うモデルの選択。**サーバが真値**
- * （`ws/control.ts` の `e2eModelSelect`）。空文字は未選択 */
-export type E2EModelStatus = {
-  name: string
-}
-
-/** `models/cam_e2e/` にある `.onnx` の1件（`cam_e2e_model_list` の応答）。
- * 他のモデル一覧と同じ形だが、混ざらないよう別の型にしてある */
-export type CamE2EModelFile = {
-  name: string
-  size: number
-  /** UNIX epoch秒 */
-  mtime: number
-  /** 契約（`ml_cam_e2e/export_onnx.py` が書く `<name>.json`）が同梱されているか。
-   * **無いモデルは `cam_e2e_node` が読み込まない**（出力の並びと正規化の基準が分からないため） */
-  has_config: boolean
-  /** 自由記述の備考（`ml_cam_e2e/app.py` の備考欄→`note.txt`→エクスポート時に
-   * `<name>.json` へ同梱される）。無ければ空文字 */
-  note: string
-}
-
-/** `cam_e2e`（カメラE2E・模倣学習）が使うモデルの選択。**サーバが真値**
- * （`ws/control.ts` の `camE2eModelSelect`）。空文字は未選択 */
-export type CamE2EModelStatus = {
-  name: string
-}
-
-/** `models/e2e_fusion/` にある `.onnx` の1件（`e2e_fusion_model_list` の応答）。形は他のモデル一覧と同じ */
-export type E2EFusionModelFile = CamE2EModelFile
-
-/** `e2e_fusion`（LiDAR＋カメラの融合 E2E）が使うモデルの選択。**サーバが真値**
- * （`ws/control.ts` の `e2eFusionModelSelect`）。**空文字は「自動」**（いちばん新しいモデルを使う） */
-export type E2EFusionModelStatus = {
+/** その種類で今選ばれているモデル（`status.<slot>`）。**サーバが真値**。空文字は種類によって「未選択」か「自動」 */
+export type ModelStatus = {
   name: string
 }
 
@@ -259,9 +242,6 @@ export type SignalConfigStatus = {
   yolo_conf: number
 }
 
-/** `models/arrow_yolo/` にある `.onnx` の1件（`signal_model_list` の応答） */
-export type SignalModelFile = CamE2EModelFile
-
 /** 接続中Wi-FiのSSID・電波強度。**サーバが真値**（`raspi/io/wifi.py`、1Hzで再取得）。 */
 type WifiStatus = {
   /** 接続中のSSID。未接続なら null */
@@ -297,11 +277,24 @@ type NodeAlive = {
   detail: string
 }
 
-/** `/ws/control` のサーバ → GUI。 */
-export type ControlStatus = {
+/** Pi に配ったコードの版（`raspi/core/deploy_version.py`。レビュー C-2）。値はどれも文字列 */
+export type DeployVersion = {
+  /** `git rev-parse --short=12 HEAD`。分からなければ `unknown` */
+  commit: string
+  /** 未コミットの変更が無ければ空。`deploy` なら差分の短いハッシュ、`git`（Mac の作業ツリー）なら `dirty` */
+  dirty: string
+  deployed_at: string
+  /** `deploy`（Pi に配ったもの）・`git`（その場の作業ツリー）・`unknown` */
+  source: string
+}
+
+/** `/ws/control` のサーバ → GUI（推論モデルの選択を除く部分。全体は下の `ControlStatus`）。 */
+type ControlStatusBase = {
   type: 'status'
   /** 型定義の札（`generated/msgs.ts` の `MSGS_SCHEMA`）。古い Pi は送らない */
   schema?: number
+  /** Pi に配ったコードの版。古い Pi は送らない */
+  version?: DeployVersion
   has_controller: boolean
   /** 直前に操縦権が外れた理由（古い Pi には無い） */
   released_reason?: string
@@ -375,15 +368,11 @@ export type ControlStatus = {
   drive_settings: Record<string, number | boolean | string>
   /** 矢印信号認識のON/OFF・HSVしきい値。**サーバが真値** */
   signal_config: SignalConfigStatus
-  /** e2e_lidar が使うモデルの選択。**サーバが真値** */
-  e2e_model: E2EModelStatus
-  /** cam_e2e が使うモデルの選択。**サーバが真値** */
-  cam_e2e_model: CamE2EModelStatus
-  /** e2e_fusion が使うモデルの選択。**サーバが真値**。古いサーバには無い */
-  e2e_fusion_model?: E2EFusionModelStatus
-  /** stereo_e2e が使うモデルの選択（形は e2e_fusion と同じ。空文字は「自動」）。古いサーバには無い */
-  stereo_e2e_model?: E2EFusionModelStatus
 }
+
+/** `/ws/control` のサーバ → GUI。推論モデルの種類（`MODEL_SLOTS`）ごとの今の選択 `status.<slot>` も載る
+ * （**サーバが真値**。古いサーバには無い種類があるので省略可） */
+export type ControlStatus = ControlStatusBase & Partial<Record<ModelSlot, ModelStatus>>
 
 /** `logs/` にある `.sfl`/`.mcap`/`.mp4` の1件（`logs_list` の応答）。 */
 export type LogFile = {

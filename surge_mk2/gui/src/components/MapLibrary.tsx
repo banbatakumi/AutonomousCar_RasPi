@@ -38,7 +38,7 @@
  * `mapsClearGrip`）。無い地図では押せない（`MapFile.has_grip`）。
  */
 import { useEffect, useRef, useState } from 'react'
-import { useNumbers } from '../bus/live'
+import { useNumber } from '../bus/live'
 import { useUi } from '../store/ui'
 import type { ControlChannel } from '../ws/control'
 import { uploadMap } from '../ws/mapUpload'
@@ -48,8 +48,7 @@ export function MapLibrary({ ch }: { ch: ControlChannel | null }) {
   const mapFiles = useUi((s) => s.mapFiles)
   const saveResult = useUi((s) => s.mapSaveResult)
   const setUi = useUi((s) => s.set)
-  const n = useNumbers()
-  const phase = n.auto?.phase
+  const phase = useNumber((n) => n.auto?.phase) // 段が変わったときだけ描き直す（P-10）
 
   const [name, setName] = useState('')
   const [picked, setPicked] = useState('')

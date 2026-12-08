@@ -29,6 +29,8 @@ from pathlib import Path
 
 import numpy as np
 
+from sim.courses import list_course_files
+
 __all__ = ["Course", "list_courses", "DEFAULT_COURSE_DIR"]
 
 DEFAULT_COURSE_DIR = Path(__file__).resolve().parent / "courses"
@@ -288,15 +290,9 @@ def _points_in_poly(pts: np.ndarray, poly: np.ndarray) -> np.ndarray:
 
 
 def list_courses(directory: str | Path = DEFAULT_COURSE_DIR) -> list[Path]:
-    """コースの一覧。名前順。
+    """コースの一覧。名前順（実装は stdlib だけの `sim.courses.list_course_files`）。
 
     PNG と、**PNG を伴わない JSON**（センターライン方式）を返す。
     PNG のサイドカー JSON を二重に並べないための区別。
     """
-    d = Path(directory)
-    if not d.is_dir():
-        return []
-    pngs = sorted(d.glob("*.png"))
-    stems = {p.stem for p in pngs}
-    tracks = sorted(j for j in d.glob("*.json") if j.stem not in stems)
-    return pngs + tracks
+    return list_course_files(directory)

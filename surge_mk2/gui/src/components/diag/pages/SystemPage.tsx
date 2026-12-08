@@ -25,6 +25,7 @@ import { ChartGrid } from '../Chart'
 import { Card, Dot, Row } from '../Card'
 import { CH } from '../chartDefs'
 import { throttledText } from '../checks'
+import { GUI_VERSION, versionLabel, versionMismatch } from '../../../version'
 import type { PageProps } from './types'
 
 const CHARTS = [CH.piCpu, CH.temp, CH.rate, CH.ultrasonic]
@@ -179,6 +180,15 @@ export function SystemPage({ n, st }: PageProps) {
           </Row>
           <Row label="ファームのビルド">{link?.fw_build_epoch ? formatDateTime(link.fw_build_epoch) : '—'}</Row>
           <Row label="型定義の札">{hex32(MSGS_SCHEMA)}</Row>
+          {/* Pi に配ったコードの版と GUI をビルドした版（C-2）。違えば注意（`version.ts`） */}
+          <Row label="Pi のコードの版" level={versionMismatch(GUI_VERSION, st?.version) ? 'warn' : undefined}>
+            {versionLabel(st?.version)}
+            {st?.version?.source === 'deploy' && st.version.deployed_at ? `（配布 ${st.version.deployed_at}）` : ''}
+            {st?.version?.source === 'git' ? '（作業ツリー）' : ''}
+          </Row>
+          <Row label="GUI のビルドの版" level={versionMismatch(GUI_VERSION, st?.version) ? 'warn' : undefined}>
+            {versionLabel(GUI_VERSION)}
+          </Row>
           <Row label="相手">{link?.sim ? 'シミュレータ' : '実機'}</Row>
         </Card>
       </div>

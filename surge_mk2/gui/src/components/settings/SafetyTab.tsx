@@ -1,7 +1,7 @@
 /** 設定パネルの「安全（自動停止・TC/TV/ABS・片輪浮き対策・ファン・ARM タイムアウト）」タブ。`SettingsPanel.tsx` から分けた。 */
 import type { ControlChannel } from '../../ws/control'
 import { SettingGroup, controlParamsLabel, useDriveSettingsEditor, MISC_FIELDS } from './fields'
-import { useNumbers } from '../../bus/live'
+import { useNumber } from '../../bus/live'
 import { useUi } from '../../store/ui'
 
 export function SafetyTab({ ch }: { ch: ControlChannel | null }) {
@@ -12,7 +12,7 @@ export function SafetyTab({ ch }: { ch: ControlChannel | null }) {
   // 継続更新される LinkDiag（8Hz、`bus/live.ts`）から読む。status から読むと
   // 実際は変わっているのにチェックボックスが更新されず、リロードするまで
   // 反映されないように見える
-  const { link } = useNumbers()
+  const link = useNumber((n) => n.link) // link が届いたときだけ描き直す（P-10）
   const tcEnabled = link?.tc_enabled ?? null
   const tvEnabled = link?.tv_enabled ?? null
   const wheelLiftGuardEnabled = link?.wheel_lift_guard_enabled ?? null

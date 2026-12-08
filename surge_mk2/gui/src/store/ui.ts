@@ -9,18 +9,16 @@ import type {
   AutoStatus,
   CameraConfigStatus,
   ControlStatus,
-  CamE2EModelFile,
-  CamE2EModelStatus,
-  E2EFusionModelFile,
-  E2EFusionModelStatus,
-  E2EModelFile,
-  E2EModelStatus,
   FanStatus,
   LogFile,
   MapFile,
+  ModelFile,
+  ModelSlot,
+  ModelStatus,
   SignalConfigStatus,
-  SignalModelFile,
 } from '../types'
+import { live } from '../bus/live'
+import type { LinkDiag } from '../generated/msgs'
 import type { MtGear } from './gear'
 import { localPersistStorage } from './persistStorage'
 import {
@@ -35,6 +33,47 @@ import {
 } from './settings'
 
 export type InputSource = 'none' | 'keyboard' | 'gamepad' | 'slider' | 'auto'
+
+/** ARM の可否の判定に使う材料（`armBlockReason`）。テレメトリの分は `live` から、接続状態は store から取る */
+export type ArmGateInput = {
+  telemetryOpen: boolean
+  schemaMismatch: boolean
+  link: Pick<LinkDiag, 'estop_active' | 'arm_inhibited' | 'arm_inhibit_reason'> | null
+  vsStale: boolean
+}
+
+/**
+ * ARM を**入れてはいけない理由**（入れてよければ空文字）。レビュー A-4。
+ *
+ * 入口（Enter・画面の ARM ボタン・パッドの ×）ごとに判定がばらばらで、ボタンだけが `arm_inhibited` を
+ * 見ていた。**判定はここだけに置き**、`arm()` が拒否に使い、送信ループ（`useCommandLoop.ts`）が ARM 中に
+ * 条件が崩れたら下ろすのに使い、ARM ボタンが押せない理由の表示に使う。
+ *
+ * - テレメトリが繋がっていない・版が合わない → 車の状態が分からないまま走らせない
+ * - `link` 未受信 → 封印・E-Stop を確かめられない（届くまで待つ）
+ * - E-Stop・封印 → 車が ARM を受け付けない（Pi は解除後も `arm=false` を一度受けるまで通さない）
+ * - `vs` が古い → io_node が止まっている疑い。サーバも ARM を落として中継する（A-3）
+ */
+export function armBlockReason(g: ArmGateInput): string {
+  if (!g.telemetryOpen) return 'ARM できない: テレメトリ未接続'
+  if (g.schemaMismatch) return 'ARM できない: Pi と GUI の版が違う（型定義の不一致）'
+  if (!g.link) return 'ARM できない: 車両の診断（link）が未受信'
+  if (g.link.estop_active) return 'E-STOP 発動中（車両のボタンで解除してから ARM）'
+  if (g.link.arm_inhibited) return `ARM できない: ${g.link.arm_inhibit_reason || 'io_node が封印中'}`
+  if (g.vsStale) return 'ARM できない: 車両状態が古い（io_node が止まっている疑い）'
+  return ''
+}
+
+/** 今の状態での `armBlockReason`（store と `live` を読む） */
+export function currentArmBlockReason(): string {
+  const s = useUi.getState()
+  return armBlockReason({
+    telemetryOpen: s.telemetryOpen,
+    schemaMismatch: s.schemaMismatch,
+    link: live.link,
+    vsStale: live.vsStale,
+  })
+}
 
 /**
  * 灯火モード（`COMMAND.flags` bit3-4）。
@@ -58,6 +97,9 @@ type UiState = {
    * 「切断」と表示すると Wi-Fi を疑って時間を溶かす。 */
   schemaMismatch: boolean
   controlOpen: boolean
+  /** `/ws/control` が開いていない間に押した E-STOP を、まだ送れずに持っているか（`ControlChannel.estop`）。
+   *  繋がった瞬間に最初に送られて false に戻る。E-STOP ボタンに「未送信」と出す */
+  estopPending: boolean
   /** `/ws/map` が繋がっているか。**地図が更新されないのが「切れている」のか
    *  「凍結して変わらない」のかを区別するために要る** */
   mapOpen: boolean
@@ -258,33 +300,15 @@ type UiState = {
   signalConfig: SignalConfigStatus | null
 
   /**
-   * e2e_lidar（強化学習）が使うモデルの選択。**サーバが真値なのでここでは編集しない。**
-   * 押した結果は `status` のブロードキャストで返ってくる（`ws/control.ts` の
-   * `e2eModelSelect`）。
+   * 推論モデルの種類（`MODEL_SLOTS`）ごとの今の選択（`status.<slot>`）。**サーバが真値なのでここでは
+   * 編集しない。** 押した結果は `status` のブロードキャストで返ってくる（`ws/control.ts` の `modelSelect`）。
+   * null はまだ status を受け取っていない・その種類を知らない古いサーバ
    */
-  e2eModel: E2EModelStatus | null
-  /** `models/e2e_lidar/` にある `.onnx` の一覧（`e2eModelList` の応答） */
-  e2eModelFiles: E2EModelFile[]
-
-  /**
-   * cam_e2e（カメラE2E・模倣学習）が使うモデルの選択。**サーバが真値なのでここでは
-   * 編集しない。** 押した結果は `status` のブロードキャストで返ってくる
-   * （`ws/control.ts` の `camE2eModelSelect`）。
-   */
-  camE2eModel: CamE2EModelStatus | null
-  /** `models/cam_e2e/` にある `.onnx` の一覧（`camE2eModelList` の応答） */
-  camE2eModelFiles: CamE2EModelFile[]
-
-  /** e2e_fusion が使うモデルの選択。**サーバが真値**（`ws/control.ts` の `e2eFusionModelSelect`）。空文字は「自動」 */
-  e2eFusionModel: E2EFusionModelStatus | null
-  /** `models/e2e_fusion/` にある `.onnx` の一覧（`e2eFusionModelList` の応答） */
-  e2eFusionModelFiles: E2EFusionModelFile[]
-  /** stereo_e2e が使うモデルの選択（`ws/control.ts` の `stereoE2eModelSelect`）。空文字は「自動」 */
-  stereoE2eModel: E2EFusionModelStatus | null
-  /** `models/stereo_e2e/` にある `.onnx` の一覧 */
-  stereoE2eModelFiles: E2EFusionModelFile[]
+  models: Record<ModelSlot, ModelStatus | null>
+  /** 種類ごとの `models/<置き場>/` にある `.onnx` の一覧（`modelList(slot)` の応答） */
+  modelFiles: Record<ModelSlot, ModelFile[]>
   /** 矢印信号の YOLO モデルの一覧（`signal_model_list` の応答） */
-  signalModelFiles: SignalModelFile[]
+  signalModelFiles: ModelFile[]
 
   /** `saved_maps/` にある保存済み地図の一覧（`mapsList`/`mapsSave`/`mapsDelete` の応答） */
   mapFiles: MapFile[]
@@ -300,9 +324,10 @@ type UiState = {
   /**
    * ARM する（`armRequested` を立てる）。**灯火が消灯なら DAY を点ける**（実車のデイライトと同じく
    * 「走れる状態か」が外から分かる。NORMAL を手で選んでいたら下げない）。
-   * 入れ方（Enter・画面のボタン・パッドの ×）によらずここを通す
+   * 入れ方（Enter・画面のボタン・パッドの ×）によらずここを通す。
+   * **入れてはいけないとき（`armBlockReason`）は入れず、理由を `disarmReason` に出して false を返す**
    */
-  arm: () => void
+  arm: () => boolean
   /**
    * ARM を下ろす。`reason` は「なぜ止まったか」の表示（自分で切ったときは空文字）。
    * **ARM していなければ何もしない**（理由も書き換えない）。灯火は消灯に戻す。
@@ -327,6 +352,7 @@ export const useUi = create<UiState>()(
       telemetryOpen: false,
       schemaMismatch: false,
       controlOpen: false,
+      estopPending: false,
       status: null,
       hasControl: false,
       deniedBy: null,
@@ -376,14 +402,8 @@ export const useUi = create<UiState>()(
       fan: null,
       cameraConfig: null,
       signalConfig: null,
-      e2eModel: null,
-      e2eModelFiles: [],
-      camE2eModel: null,
-      camE2eModelFiles: [],
-      e2eFusionModel: null,
-      e2eFusionModelFiles: [],
-      stereoE2eModel: null,
-      stereoE2eModelFiles: [],
+      models: { e2e_model: null, cam_e2e_model: null, e2e_fusion_model: null, stereo_e2e_model: null },
+      modelFiles: { e2e_model: [], cam_e2e_model: [], e2e_fusion_model: [], stereo_e2e_model: [] },
       signalModelFiles: [],
       mapFiles: [],
       mapSaveResult: null,
@@ -391,8 +411,15 @@ export const useUi = create<UiState>()(
       set: (p) => set(p),
       arm: () => {
         const s = get()
-        if (s.armRequested) return
+        if (s.armRequested) return true
+        const why = currentArmBlockReason()
+        if (why) {
+          // 押したのに入らない理由を必ず見せる（ARM ボタンの左の「直前に ARM が解除された理由」の欄）
+          set({ disarmReason: why })
+          return false
+        }
         set({ armRequested: true, disarmReason: '', ...(s.lightMode === LIGHT_OFF ? { lightMode: LIGHT_DAYTIME } : {}) })
+        return true
       },
       disarm: (reason) => {
         const s = get()

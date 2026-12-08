@@ -50,7 +50,7 @@ export function connectTelemetry(
         }
         return                       // **捨てる。** 古い型のまま描くほうが危ない
       }
-      noteTelemetry(s.vs, s.link, s.scan, s.auto, s.pi_temp_c, s.line_cam, s.track, s.signal)
+      noteTelemetry(s.vs, s.link, s.scan, s.auto, s.pi_temp_c, s.line_cam, s.track, s.signal, s.vs_stale)
       // 診断タブ用の時系列。**タブを開いていなくても常時貯める**（`bus/history.ts`）
       pushHistory(s.vs, s.link)
       const cap = s.link?.max_speed_m_s ?? null

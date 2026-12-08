@@ -22,13 +22,13 @@
  * 強制的に両方ON）の警告は、ハザードボタンの `title` に書いてある。`vs.winker_left_active`/`right_active` が
  * 両方立てば上の緑矢印が両方点滅するので、異常事態自体は視覚的に伝わる。
  */
-import { useNumbers } from '../../bus/live'
+import { useNumber } from '../../bus/live'
 import { useUi } from '../../store/ui'
 import { useShallow } from 'zustand/react/shallow'
 
 export function WinkerLamp({ side }: { side: 'left' | 'right' }) {
   // 点滅は実測（STM32 が実際に点滅させているか）、縁は要求。冒頭コメント参照
-  const active = useNumbers().vs?.[side === 'left' ? 'winker_left_active' : 'winker_right_active'] ?? false
+  const active = useNumber((n) => n.vs?.[side === 'left' ? 'winker_left_active' : 'winker_right_active'] ?? false)
   const requested = useUi((s) => (side === 'left' ? s.winkerLeftRequested : s.winkerRightRequested))
   const set = useUi((s) => s.set)
   const toggle = () => set(side === 'left' ? { winkerLeftRequested: !requested } : { winkerRightRequested: !requested })
@@ -51,7 +51,7 @@ export function HazardButton() {
       winkerRightRequested: s.winkerRightRequested,
     })),
   )
-  const forced = useNumbers().vs?.faults?.includes('drive_undervoltage') ?? false
+  const forced = useNumber((n) => n.vs?.faults?.includes('drive_undervoltage') ?? false)
   const on = ui.winkerLeftRequested && ui.winkerRightRequested
   const toggle = () =>
     ui.set(

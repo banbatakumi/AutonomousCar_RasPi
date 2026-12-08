@@ -1,4 +1,6 @@
 /// <reference types="vitest/config" />
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
@@ -11,8 +13,34 @@ import react from '@vitejs/plugin-react'
 const host = process.env.SURGE_HOST ?? 'localhost'
 const port = process.env.SURGE_PORT ?? '8000'
 
+/** git を呼ぶ（無い・リポジトリでない・失敗なら null）。出力は生のバイト（差分のハッシュを deploy と揃えるため） */
+function git(...args: string[]): Buffer | null {
+  try {
+    return execFileSync('git', args, { cwd: import.meta.dirname, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 << 20 })
+  } catch {
+    return null
+  }
+}
+
+/**
+ * この GUI をビルドしたコードの版（レビュー C-2）。Pi の `status.version` と比べて、違えば画面に注意を出す
+ * （`src/version.ts`）。**`tools/deploy.sh` が `DEPLOYED_VERSION.json` に書く値と同じ作り方にする**:
+ * `commit` は `git rev-parse --short=12 HEAD`、`dirty` は未コミットの変更があれば `git diff HEAD` の
+ * sha256 の先頭12桁（同じ差分なら同じ値）。deploy は同じ作業ツリーで GUI をビルドしてから配るので、
+ * 配った直後は一致する
+ */
+function guiVersion(): { commit: string; dirty: string } {
+  const commit = git('rev-parse', '--short=12', 'HEAD')?.toString().trim() || 'unknown'
+  const status = git('status', '--porcelain', '--untracked-files=no')?.toString().trim() ?? ''
+  const diff = status ? git('diff', 'HEAD') : null
+  const dirty = diff ? createHash('sha256').update(diff).digest('hex').slice(0, 12) : ''
+  return { commit, dirty }
+}
+
 export default defineConfig({
   plugins: [react()],
+  // ビルドしたコードの版を埋め込む（`src/vite-env.d.ts` の `__GUI_VERSION__`）
+  define: { __GUI_VERSION__: JSON.stringify(guiVersion()) },
   // telemetry_node がどのパスから配っても動くように相対パスで吐く
   base: './',
   build: { outDir: 'dist', emptyOutDir: true },

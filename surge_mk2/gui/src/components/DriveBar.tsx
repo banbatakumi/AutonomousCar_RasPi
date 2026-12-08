@@ -17,7 +17,7 @@
  * 速度・舵角だけに絞り、**上のカメラ帯の下にぴったり収まる細い1本のバー**にした
  * （指示による——太い計器然としたパネルではなく「かっこいい HUD の線」を狙う）。
  */
-import { useNumbers } from '../bus/live'
+import { useNumbers, vsOld } from '../bus/live'
 import { useUi } from '../store/ui'
 import { deg, kmh } from '../format'
 import { BiBar } from './BiBar'
@@ -31,7 +31,7 @@ export function DriveBar() {
   const target = n.out.active ? n.out.speed : 0
 
   return (
-    <div className={`drivebar ${n.stale ? 'stale' : ''}`}>
+    <div className={`drivebar ${vsOld(n) ? 'stale' : ''}`}>
       <div className="gauge">
         <div className="gauge-head">
           <span className="label">速度</span>

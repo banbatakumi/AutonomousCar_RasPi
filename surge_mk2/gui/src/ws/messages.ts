@@ -7,16 +7,7 @@
  * （telemetry は `schema`、control は `type` と、status なら必須の数個）だけを見る。
  */
 import { MSGS_SCHEMA } from '../generated/msgs'
-import type {
-  CamE2EModelFile,
-  ControlStatus,
-  E2EFusionModelFile,
-  E2EModelFile,
-  LogFile,
-  MapFile,
-  SignalModelFile,
-  Snapshot,
-} from '../types'
+import type { ControlStatus, LogFile, MapFile, ModelFile, ModelSlot, Snapshot } from '../types'
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -41,16 +32,12 @@ export type ServerMsg = {
   holder?: string
   reason?: string
   files?: LogFile[]
-  e2e_model_files?: E2EModelFile[]
-  cam_e2e_model_files?: CamE2EModelFile[]
-  e2e_fusion_model_files?: E2EFusionModelFile[]
-  stereo_e2e_model_files?: E2EFusionModelFile[]
-  signal_model_files?: SignalModelFile[]
+  signal_model_files?: ModelFile[]
   map_files?: MapFile[]
   ok?: boolean
   error?: string
   id?: number
-}
+} & Partial<Record<`${ModelSlot}_files`, ModelFile[]>>
 
 /** JSON の文字列 → `ServerMsg`。文字列でない・壊れた JSON・オブジェクトでなければ null */
 export function parseServerMsg(data: unknown): ServerMsg | null {

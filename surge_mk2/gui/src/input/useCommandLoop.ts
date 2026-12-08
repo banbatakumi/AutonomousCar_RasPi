@@ -12,7 +12,7 @@ import { SAFETY } from '../generated/vehicle'
 import { rafLoop } from '../hooks/useRaf'
 import { notify } from '../store/notice'
 import { ACCEL_SAFETY_LIMIT, STEER_RATE_SAFETY_LIMIT, type LaunchPhase } from '../store/settings'
-import { LIGHT_CYCLE, LIGHT_OFF, useUi } from '../store/ui'
+import { LIGHT_CYCLE, LIGHT_OFF, currentArmBlockReason, useUi } from '../store/ui'
 import type { CmdOut } from '../types'
 import type { ControlChannel } from '../ws/control'
 import {
@@ -203,6 +203,7 @@ export function useCommandLoop(
           // 自分の操作なので理由は出さない（ARM ボタン・Enter と同じ。指示による）
           ui.disarm('')
         } else {
+          // 入れてよいかは `arm()` が決める（Enter・画面のボタンと同じ判定。拒否なら理由が出る）
           ui.arm()
         }
       }
@@ -260,14 +261,12 @@ export function useCommandLoop(
       // E-STOP（車両の物理ボタン・ハートビート途絶）や io_node の封印（`arm_inhibited`。STM32 の
       // 再起動・版の不一致など）の間、ARM を保持し続けても車は動かない。Pi 側は解除後も
       // `arm=false` を一度受けるまで ARM を通さないので、ここで下ろして DISARM を送り
-      // （`useDriving.ts` の購読）、理由を出す。走らせるには原因を解いてから人が ARM し直す
-      const link = live.link
-      if (ui.armRequested && link && (link.estop_active || link.arm_inhibited)) {
-        ui.disarm(
-          link.estop_active
-            ? 'E-STOP 発動中（車両のボタンで解除してから ARM）'
-            : `ARM できない: ${link.arm_inhibit_reason || 'io_node が封印中'}`,
-        )
+      // （`useDriving.ts` の購読）、理由を出す。走らせるには原因を解いてから人が ARM し直す。
+      // **判定は `arm()` と同じ `armBlockReason`**（入れる条件と保つ条件をずらさない。A-4）。
+      // 以前は `link` が無い（テレメトリが切れて `clearLive` された）ときに素通りしていた
+      const blocked = ui.armRequested ? currentArmBlockReason() : ''
+      if (blocked) {
+        ui.disarm(blocked)
         mirrorAux(false, false, false)
         return
       }
