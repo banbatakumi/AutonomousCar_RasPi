@@ -103,6 +103,38 @@ class Result:
         self.wrong_pose_dist = 0.0            #: 自己位置が真値から 0.3m 超ずれたまま真の車が進んだ距離 [m]
         self.kidnaps: list[str] = []           #: `--kidnap` ごとの復帰の結果
         self.kidnap_items: list = []
+        # 走らせ方（`sim/bench.py` の「仮想時間」「シムの設定」）
+        self.clock = ""                        #: 時計（仮想時間か実時間）
+        self.sim_params: dict[str, float] = {}  #: 使ったシムの設定（`SimParams`）の全値
+        self.sim_params_src = ""               #: その土台の出どころ
+        self.loop_gap_ms = 0.0                 #: ループ 1 回の時計の進みの最大 [ms]
+        #: 仮想 STM32 の `advance_to` が 1 回の進みを頭打ちにした回数と、それで消えたシム時間 [s]
+        self.advance_clamps = 0
+        self.advance_lost_s = 0.0
+
+    @property
+    def invalid(self) -> list[str]:
+        """結果を捨てるべき理由（空なら有効）。ホストが詰まってシムの時間が消えた・仮想 STM32 の
+        デッドマンが車を止めた走行は、走りの問題ではない数字になる（`--realtime` でだけ起きる）。"""
+        out = []
+        if self.advance_clamps:
+            out.append(f"仮想 STM32 の進みが頭打ち {self.advance_clamps} 回"
+                       f"（シム時間 {self.advance_lost_s:.2f}s が消えた）")
+        if self.loop_gap_ms > _DEADMAN_MS:
+            out.append(f"ループの間隔 最大 {self.loop_gap_ms:.0f}ms > {_DEADMAN_MS:.0f}ms")
+        if self.cmd_gap_ms > _DEADMAN_MS:
+            out.append(f"指令の間隔 最大 {self.cmd_gap_ms:.0f}ms > {_DEADMAN_MS:.0f}ms")
+        return out
+
+    def sim_params_line(self) -> str:
+        """使ったシムの設定のうち、`SimParams()` の既定値と違うものだけ（全値は `<trace>.meta.json`）。"""
+        from dataclasses import asdict
+
+        from .params import SimParams
+        d = asdict(SimParams())
+        diff = [f"{k}={v:g}" for k, v in self.sim_params.items() if d.get(k) != v]
+        return (f"シムの設定 {self.sim_params_src}"
+                + (f"・既定と違う {' '.join(diff)}" if diff else "・既定値のまま"))
 
     def report(self) -> str:
         def stat(v, unit, scale=1.0):
@@ -120,7 +152,12 @@ class Result:
             gap += "  各部の最大 " + "・".join(f"{k} {v:.0f}ms" for k, v in self.slow_ms.items())
         if self.rearms:
             gap += f"  ARM の入れ直し {self.rearms} 回（ホストが詰まって COMMAND が途切れた）"
+        bad = self.invalid
         out = [
+            *([f"★★ 無効な走行（捨てて走らせ直す）: {'・'.join(bad)}"] if bad else []),
+            f"時計       {self.clock or '—'}  ループの間隔 最大 {self.loop_gap_ms:.0f}ms  "
+            f"STM32 の進みの頭打ち {self.advance_clamps} 回",
+            *([self.sim_params_line()] if self.sim_params else []),
             f"計画       {self.plans} 回  1周期 {stat(self.plan_ms, 'ms')}{gap}",
             f"自己位置   {stat(self.pose_err, 'cm', 100)}",
             f"向き       {stat(self.yaw_err, '°')}",

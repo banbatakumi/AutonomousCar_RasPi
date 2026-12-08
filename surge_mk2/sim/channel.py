@@ -35,6 +35,9 @@ CTRL_PORT = int(os.environ.get("SURGE_SIM_CTRL_PORT", 5598))
 HOST = "127.0.0.1"
 
 TRUTH_HZ = 20
+#: コースの一覧を読み直す間隔 [ns]。真値（20Hz）のたびに glob するとディレクトリを毎秒 20 回なめる
+#: （レビュー P-11）。エディタで保存したコースが GUI の一覧に出るまで最大この時間かかる
+COURSES_REFRESH_NS = 2_000_000_000
 
 _enc = msgspec.msgpack.Encoder()
 _dec = msgspec.msgpack.Decoder()
@@ -62,6 +65,8 @@ class SimChannel:
         self.course_dir = Path(course_dir) if course_dir else None
         self._next_ns = 0
         self.enabled = True
+        self._courses: list[str] = []
+        self._courses_ns: int | None = None
 
     def pump(self, t_ns: int, sim) -> None:
         """`SimLink.poll()` から毎回呼ばれる。20Hz に間引いて送る。"""
@@ -97,7 +102,7 @@ class SimChannel:
             "us_rear": sim.us_rear,
             "course": sim.course.name,
             "course_path": str(sim.course.path),
-            "courses": [str(p) for p in self._list()],
+            "courses": self._course_names(t_ns),
             "footprint": sim.spec.footprint,
             "lamps": sim.lamps(t_ns),
             "wheels": {"wheelbase": sim.spec.wheelbase, "track": sim.spec.track,
@@ -110,6 +115,13 @@ class SimChannel:
 
     def _list(self) -> list[Path]:
         return list_courses(self.course_dir) if self.course_dir else list_courses()
+
+    def _course_names(self, t_ns: int) -> list[str]:
+        """コースの一覧（`COURSES_REFRESH_NS` ごとに読み直す写し）。"""
+        if self._courses_ns is None or t_ns - self._courses_ns >= COURSES_REFRESH_NS or t_ns < self._courses_ns:
+            self._courses = [str(p) for p in self._list()]
+            self._courses_ns = t_ns
+        return self._courses
 
     def _send(self, payload: dict) -> None:
         try:
@@ -132,7 +144,17 @@ class SimChannel:
                 pass
         return out
 
-    def _apply(self, msg: dict, sim) -> None:
+    def _apply(self, msg, sim) -> None:
+        """GUI からの操作を 1 件当てる。**形の合わないものは黙って捨てる**（UDP のポートには誰でも投げられる。
+        dict でない msgpack・数でない値で例外を出すと、`SimLink.poll()` ごと io_node が落ちる）。"""
+        if not isinstance(msg, dict):
+            return
+        try:
+            self._apply_dict(msg, sim)
+        except (KeyError, TypeError, ValueError) as e:
+            print(f"!! シミュレータGUI からの操作を捨てた（{msg.get('type')!r}）: {e!r}")
+
+    def _apply_dict(self, msg: dict, sim) -> None:
         kind = msg.get("type")
         if kind == "set_course":
             try:
@@ -145,8 +167,10 @@ class SimChannel:
             sim.set_estop(bool(msg.get("value")))
         elif kind == "set_param":
             key = msg.get("key")
-            if any(t.key == key for t in TUNABLES):
-                setattr(sim.params, key, float(msg["value"]))
+            val = msg.get("value")
+            if (any(t.key == key for t in TUNABLES) and isinstance(val, (int, float))
+                    and not isinstance(val, bool) and math.isfinite(val)):
+                setattr(sim.params, key, float(val))
                 sim.params.save()
         elif kind == "nudge":
             # GUI から車体を少し動かす（壁に埋まったときの脱出用）

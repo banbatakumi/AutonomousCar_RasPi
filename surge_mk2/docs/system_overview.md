@@ -733,9 +733,13 @@ io_node ── link.poll/send ──┤
 - **唯一の例外が SIM バッジ**（`LinkDiag.sim`）。**安全要件**で、画面が見分けられないと「シムのつもりで `--allow-arm` した実車が動く」
 - **わざと鏡像で出している。** 素直に出すと反転処理が壊れていても画面が正しく見え、バグを検出できない
 - **モデル化の深さ**: 自転車モデル・操舵のむだ時間＋1次遅れ・ファームと同じ速度 PI・簡易のグリップ限界・車体外形での衝突。
-  タイヤの非線形・後輪の滑り・TC/TV の内部は持たない。**センサは逆に作り込んである**（ノイズ・セクタ欠損・遅延・走査ゆがみ・
+  後輪の横すべりは横 G に比例する一定の係数（`[sim] rear_slip_rad_per_m_s2`）だけで、タイヤの非線形・前後の滑り・TC/TV の内部は持たない。**センサは逆に作り込んである**（ノイズ・セクタ欠損・遅延・走査ゆがみ・
   独立した STM32 の時計）。綺麗すぎる点群で開発すると実車で初めて破綻するため
 - `raspi/tools/bus_demo.py` は GUI の配管確認用の運動学モック（UART を通らない）で、物理シミュレータに育てない
+- **ベンチ（`sim.bench`）は仮想時間で回す。** `SimLink` と `BusBridge` に時計（`sim/clock.py`）を注入し、`poll()` の「待つ」を
+  時計を進めるだけにする（`io_node --sim`・`sim.run` は壁時計のまま）。ホストの負荷で数字が変わらず、同じ seed なら同じ結果になる。
+  シムの設定の土台も `SimParams()` の既定値に固定する（sim.gui が保存する設定ファイルは明示したときだけ）。
+  **検証器の結果がホストの状態や隠れた設定で変わると、改善を判定できない**ため
 
 ### 12.2 学習パイプライン（Mac）
 
@@ -745,7 +749,11 @@ Mac で学習して ONNX にし、Pi の `onnxruntime` で推論する（`models
 ### 12.3 ファームのホストシム（`tools/fwsim/`）
 
 STM32 の制御コード（別リポジトリ）をホストでそのままコンパイルし、車両モデルと閉ループで回す（`python -m tools.fwsim.bench`）。
-ファームの定数と `vehicle.toml` の一致は `tools/fwsim/tests/test_fw_constants.py` が突き合わせる。
+ファームの定数と `vehicle.toml`・シムの写しの一致は `tools/fwsim/tests/test_fw_constants.py` が突き合わせる。
+車両統括（`src/vehicle/vehicle.c`。ARM/DISARM・COMMAND 途絶・フェイルセーフ・長い停車での電源断）も、HAL・通信・アクチュエータを
+`tools/fwsim/vehicle_host` の差し替えにしてホストでコンパイルし、シムの写し（`sim/stm32.py`）と同じ COMMAND の列・同じ車速で
+1ms ごとの状態を比べる（`tools/fwsim/tests/test_vehicle_logic.py`）。車速の追従は `sim/tests/test_fwsim_drift.py` が比べる
+（PI のゲインの違いはシムと fwsim の車の違いに埋もれて見分けられない。FF の取り違えまで）。
 
 ---
 

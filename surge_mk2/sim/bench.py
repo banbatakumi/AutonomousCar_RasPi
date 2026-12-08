@@ -43,17 +43,42 @@ RACE で最初に走り出した真値の位置に、進行方向と直交する
 意味が無い（`sim/run.py` が `--allow-arm` を既定で付けているのと同じ理由）。
 **このファイルを実機のコードから import してはいけない。**
 
-## 限界
+## 仮想時間（既定）と `--realtime`
 
-- **壁時計で回る**: 計画・指令の周期は `time.monotonic_ns()` で刻むので、ホストの負荷で結果が
-  変わる（決定論的でない）。`advance_to` は 1 回 0.25s で頭打ちなので、それ以上ホストが止まると
-  シムの時間が遅れる。指令の間隔が仮想 STM32 の途絶（100ms）を超えた走行は「捨てる走行」の
-  印が付く（`Result.report`）。
+既定は**仮想時間**（`sim/clock.py` の `VirtualClock`）。1 プロセスの 1 本のループなので、時計を
+注入するだけで全部が同じ時刻で動く: `SimLink.poll()` の「待つ」は時計を次のフレームの到着か次の予定
+（指令 100Hz・追従 50Hz・PING 5Hz）まで進めるだけ、`BusBridge` の `t_capture`（planner の時刻）も同じ時計。
+ホストの負荷で計画周期・指令の間隔が変わらず、同じ seed・同じコマンドなら同じ結果になる。
+
+壁時計に頼る所は、仮想時間の間だけ差し替える（`_virtual_time`）:
+
+- `plan()` の計算時間: 実際の時間ではなく `--plan-latency-ms`（既定 5ms = Mac の RACE の中央値）だけ時計を
+  進める（`--plan-slowdown K` なら K 倍）。その間は指令も送らない（実時間のベンチがループを塞いでいたのと同じ）
+- ワーカーの計算（`slam2d_raceline.submit_job`。ラインの仕上げ・経路の計算）: 投げてから仮想時間で
+  `--job-latency`（既定 0.5s = Mac の実測 0.4〜0.6s）経つまで「終わっていない」と答え、経ったら本物を待つ
+  （待つ間は時計が止まる）
+- `_slam2d_nav` の静止中のジャイロ零点・`slam2d_raceline` の LOCATE のヒントの有効期限（`time.monotonic`）
+
+**仮想にしていないもの**: Hybrid A*（`raspi/nav/hybrid_astar.py`）の計算の時間予算は壁時計のまま
+（予算で打ち切られる重い探索だけ結果が揺れうる）。計画の 1 周期の時間（「計画 … ms」）は実際の計算時間を出す。
+
+`--realtime` は前の挙動（壁時計）。ホストの負荷で結果が変わるので、ループの最大間隔と
+仮想 STM32 の `advance_to` の頭打ち（1 回 0.25s。超えた分のシム時間が消える）の回数を数え、
+頭打ちが 1 回でもあるか、ループの間隔か指令の間隔が仮想 STM32 の途絶（100ms）を超えた走行は
+**結果を無効**にする（`Result.invalid`）。
+
+## シムの設定（`SimParams`）
+
+ベンチは `SimParams()` の**既定値**から始め、`--errors`・`--real-noise`・`--sim` を重ねる。
+sim.gui が保存した `config/sim_params.json`（gitignore 済み・GUI で値を触るたびに書き換わる）は
+`--sim-params-gui` を付けたときだけ土台にする。使った全値は結果（`シムの設定` の行）と
+`--trace` の `<trace>.meta.json` に残る。
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import json
 import math
@@ -88,6 +113,7 @@ from .bench_faults import (  # noqa: E402
 )
 from .bench_record import TraceWriter  # noqa: E402
 from .bench_report import Result  # noqa: E402
+from .clock import VirtualClock, WallClock  # noqa: E402
 from .course import list_courses  # noqa: E402
 from .link import create_sim_link  # noqa: E402
 from .moving import update_all  # noqa: E402
@@ -99,6 +125,82 @@ NS = 1_000_000_000
 CMD_HZ = 100
 #: PING の間隔（`io_node` の `PING_HZ`）
 PING_PERIOD_NS = NS // 5
+
+
+class _TimeProxy:
+    """`time` モジュールの代わり。`monotonic`・`monotonic_ns` だけ bench の時計を返し、ほかは本物に任せる。"""
+
+    def __init__(self, clock) -> None:
+        self._clock = clock
+
+    def monotonic(self) -> float:
+        return self._clock.now_ns() / NS
+
+    def monotonic_ns(self) -> int:
+        return self._clock.now_ns()
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+class _VirtualFuture:
+    """ワーカーの計算の `Future` を仮想時間に合わせる包み。
+
+    投げてから仮想時間で `latency_s` 経つまでは `done()` が偽。経ったら本物が終わるまで待って真を返す
+    （待つ間は仮想時間が止まる）。**壁時計でいつ終わったかが結果に入らない**ので、同じ入力なら同じ周期に
+    結果を受け取る。それ以外（`result`・`cancel` など）は本物に任せる。
+    """
+
+    def __init__(self, fut, clock, latency_s: float) -> None:
+        self._fut = fut
+        self._clock = clock
+        self._ready_ns = clock.now_ns() + int(round(latency_s * NS))
+
+    def done(self) -> bool:
+        if self._fut.cancelled():
+            return True
+        if self._clock.now_ns() < self._ready_ns:
+            return False
+        import concurrent.futures as cf
+        cf.wait([self._fut])
+        return True
+
+    def __getattr__(self, name):
+        return getattr(self._fut, name)
+
+
+#: 仮想時間の間だけ差し替える、planner の中の壁時計（`module.time`）とワーカーの投げ口（`module.submit_job`）
+_TIME_MODULES = ("raspi.auto._slam2d_nav", "raspi.auto.slam2d_raceline")
+_SUBMIT_MODULES = ("raspi.auto.slam2d_raceline", "raspi.auto.slam2d_route")
+
+
+@contextlib.contextmanager
+def _virtual_time(clock, job_latency_s: float):
+    """planner の壁時計とワーカーの完了を仮想時間に合わせる（モジュール docstring の「仮想時間」）。
+
+    実機のコードは書き換えず、モジュールの属性（`time`・`submit_job`）を走る間だけ差し替えて戻す。"""
+    import importlib
+    saved: list[tuple[object, str, object]] = []
+    try:
+        for name in _TIME_MODULES:
+            mod = importlib.import_module(name)
+            if getattr(mod, "time", None) is time:
+                saved.append((mod, "time", mod.time))
+                mod.time = _TimeProxy(clock)
+        for name in _SUBMIT_MODULES:
+            mod = importlib.import_module(name)
+            orig = getattr(mod, "submit_job", None)
+            if orig is None:
+                continue
+
+            def submit(fn, *args, _orig=orig, **kwargs):
+                return _VirtualFuture(_orig(fn, *args, **kwargs), clock, job_latency_s)
+            saved.append((mod, "submit_job", orig))
+            mod.submit_job = submit
+        yield
+    finally:
+        for mod, attr, val in reversed(saved):
+            setattr(mod, attr, val)
 
 
 class _Capture:
@@ -152,6 +254,14 @@ class BenchOptions:
     stalls: list[tuple] | None = None
     #: `--wall-gap`: 世界の壁を消す矩形 (x0, y0, x1, y1)
     wall_gaps: list[tuple[float, float, float, float]] | None = None
+    #: `--sim-params-gui`: sim.gui が保存した `config/sim_params.json` を土台にする（既定は `SimParams()`）
+    sim_params_from_gui: bool = False
+    #: `--realtime`: 壁時計で回す（既定は仮想時間。モジュール docstring）
+    realtime: bool = False
+    #: 仮想時間で `plan()` 1 回に掛かったことにする時間 [ms]（`--plan-latency-ms`）
+    plan_latency_ms: float = 5.0
+    #: 仮想時間でワーカーの計算 1 件に掛かったことにする時間 [s]（`--job-latency`）
+    job_latency_s: float = 0.5
 
 
 class Bench:
@@ -166,10 +276,23 @@ class Bench:
         """
         o = opts or BenchOptions()
         self._course = course
-        self._setup_maps(o.map_name, o.grip_file, o.state_dir)
-        self._setup_sim(o)
-        self._setup_planner(mode, o)
-        self._init_state(mode, params, o)
+        self.clock = WallClock() if o.realtime else VirtualClock()
+        self.link = None
+        try:
+            self._setup_maps(o.map_name, o.grip_file, o.state_dir)
+            self._setup_sim(o)
+            self._setup_planner(mode, o)
+            self._init_state(mode, params, o)
+        except BaseException:
+            # 組み立ての途中で落ちても、書き換えた地図の保存先と一時ディレクトリを残さない
+            self.close()
+            raise
+
+    def __enter__(self) -> "Bench":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     def _setup_maps(self, map_name: str | None, grip_file: Path | None,
                     state_dir: Path | None) -> None:
@@ -220,17 +343,21 @@ class Bench:
             if bad:
                 raise SystemExit(f"--vehicle: 知らない諸元 {', '.join(bad)}")
             spec = replace(VehicleSpec.load(), **vehicle)
-        params_sim = None
-        if sim_params:
-            from dataclasses import fields as _fields, replace as _replace
+        from dataclasses import asdict, fields as _fields, replace as _replace
 
-            from .params import SimParams
+        from .params import SIM_PARAMS_CONF, SimParams
+        # ★土台は既定値。sim.gui が書き換える隠れた設定ファイルは明示したときだけ（モジュール docstring）
+        base = SimParams.load() if o.sim_params_from_gui else SimParams()
+        if sim_params:
             bad = sorted(set(sim_params) - {f.name for f in _fields(SimParams)})
             if bad:
                 raise SystemExit(f"--sim: 知らない項目 {', '.join(bad)}")
-            params_sim = _replace(SimParams.load(), **sim_params)
+        params_sim = _replace(base, **(sim_params or {}))
+        #: 使ったシムの設定の全値と、土台の出どころ（結果と `<trace>.meta.json` に残す）
+        self._sim_params_used = asdict(params_sim)
+        self._sim_params_src = str(SIM_PARAMS_CONF) if o.sim_params_from_gui else "SimParams() の既定値"
         self.link = create_sim_link(self._course, seed=o.seed, with_channel=False, spec=spec,
-                                    params=params_sim)
+                                    params=params_sim, clock=self.clock)
         # `--mu`・`--surface`・`--mu-at`: 真値の路面を場所と時刻で変える（`sim/surface.py`）。
         # コースの床（JSON の `"surface"`）が土台で、`--mu` はそれを置き換える
         self.surface = self.link.sim.surface
@@ -339,12 +466,15 @@ class Bench:
         self.max_speed = o.max_speed
         #: `plan()` を何倍遅く見せるか（Pi の計算の遅さ。`--plan-slowdown`）
         self.plan_slowdown = max(1.0, float(o.plan_slowdown))
+        #: 仮想時間で plan() 1 回に進める時間 [s]・ワーカーの計算 1 件の時間 [s]
+        self.plan_latency_s = max(0.0, float(o.plan_latency_ms)) / 1000.0
+        self.job_latency_s = max(0.0, float(o.job_latency_s))
         self.max_steer = o.max_steer
         self.quiet = o.quiet
 
         # `io_node` と同じ受信経路（時刻同期つき）。バスの代わりに `_Capture` が結果を受ける
         self._cap = _Capture()
-        self.bridge = BusBridge(self._cap, clock=time.monotonic_ns)
+        self.bridge = BusBridge(self._cap, clock=self.clock.now_ns)
         self.tracker = LinkTracker(on_telemetry=self.bridge.on_telemetry,
                                    on_frame=self.bridge.on_frame,
                                    on_time_reset=self._on_time_reset)
@@ -353,6 +483,12 @@ class Bench:
         self._next_ping_ns = 0
         self.vs = None
         self.res = Result()
+        self.res.sim_params = dict(self._sim_params_used)
+        self.res.sim_params_src = self._sim_params_src
+        self.res.clock = ("仮想時間" if self.clock.virtual else "実時間（壁時計）")
+        if self.clock.virtual:
+            self.res.clock += (f"・plan {self.plan_latency_s * 1000 * self.plan_slowdown:.1f}ms・"
+                               f"ワーカー {self.job_latency_s:.2f}s")
 
         # 真値の起点。**SLAM の原点は「最初の姿勢」**なので、絶対座標ではなく
         # 起点からの移動量どうしを比べる（`test_nav.py` と同じ考え方）
@@ -384,8 +520,13 @@ class Bench:
         self._gate_last_t: float | None = None
         self._gate_odom = 0.0
         self._race_col0: int | None = None
-        #: `--trace` の CSV（`sim/bench_record.py`）
+        #: `--trace` の CSV（`sim/bench_record.py`）。走らせ方（時計・シムの設定の全値）は `<trace>.meta.json`
         self._trace = TraceWriter(o.trace, self.planner, self.sim) if o.trace else None
+        if o.trace:
+            Path(str(o.trace) + ".meta.json").write_text(json.dumps({
+                "course": str(self._course), "mode": mode, "seed": o.seed, "clock": self.res.clock,
+                "sim_params_src": self._sim_params_src, "sim_params": self._sim_params_used,
+                "params": self.params}, ensure_ascii=False, indent=1))
         # 車体外形の輪郭と、真の壁からの距離場（`_clearance`）
         from scipy.ndimage import distance_transform_edt
 
@@ -464,9 +605,17 @@ class Bench:
 
     # ── 走行 ──
 
+    def _clk_s(self) -> float:
+        """bench の時計の「今」[s]（仮想時間か壁時計）。"""
+        return self.clock.now_ns() / NS
+
     def run(self, duration_s: float) -> Result:
-        t0 = time.monotonic()
-        self._next_cmd_ns = time.monotonic_ns()
+        with _virtual_time(self.clock, self.job_latency_s) if self.clock.virtual else contextlib.nullcontext():
+            return self._run(duration_s)
+
+    def _run(self, duration_s: float) -> Result:
+        t0 = self._clk_s()
+        self._next_cmd_ns = self.clock.now_ns()
         self._cmd = DriveCmd(mode=0)
         self._last_plan_ns = 0
         self._next_tick_ns = self._next_cmd_ns
@@ -475,20 +624,26 @@ class Bench:
         # 断られて入れ直しになる（実機では人が ARM を入れる前に DISARM が流れている）ので、先に DISARM を送る
         self.link.send(command_from_cmd(DriveCmd(mode=0), allow_arm=True,
                                         max_speed=self.max_speed, max_steer=self.max_steer))
-        while time.monotonic() - t0 < duration_s:
+        prev_ns = self.clock.now_ns()
+        while self._clk_s() - t0 < duration_s:
             t_poll = time.perf_counter()
+            # 仮想時間: poll() は次の予定を越えて時計を進めない
+            self.link.wake_ns = min(self._next_ping_ns, self._next_tick_ns, self._next_cmd_ns)
             frames = self.link.poll()
+            now_ns = self.clock.now_ns()
+            self.res.loop_gap_ms = max(self.res.loop_gap_ms, (now_ns - prev_ns) / 1e6)
+            prev_ns = now_ns
             if self._movers:
                 self._step_movers(t0)
             if self._kidnap is not None:
-                self._kidnap.step(time.monotonic() - t0, self._race_t0, self.sim.vehicle)
+                self._kidnap.step(self._clk_s() - t0, self._race_t0, self.sim.vehicle)
             if self._stall is not None:
-                self._step_stall(time.monotonic() - t0)
+                self._step_stall(self._clk_s() - t0)
             self._took("シム", t_poll)
             for f in frames:
                 self._on_frame(f, t0)
 
-            now = time.monotonic_ns()
+            now = self.clock.now_ns()
             if now >= self._next_ping_ns:
                 self._send_ping(now)
             if now >= self._next_tick_ns:
@@ -525,7 +680,7 @@ class Bench:
                 w = np.stack([ox + q[:, 0] * cs - q[:, 1] * sn,
                               oy + q[:, 0] * sn + q[:, 1] * cs], axis=1)
                 m.bind(w, tuple(self.sim.course.start[:2]), np.asarray(path.v, dtype=float))
-                m.t_start += time.monotonic() - t0      # 経路ができた時刻から数える
+                m.t_start += self._clk_s() - t0      # 経路ができた時刻から数える
                 m._bound_xy = path.xy
             elif (m.center is not None and path is not None and len(path) >= 3 and not busy
                   and getattr(path, "closed", True) and getattr(m, "_bound_xy", None) is not path.xy):
@@ -535,15 +690,15 @@ class Bench:
                 q = np.asarray(path.xy, dtype=float)
                 w = np.stack([ox + q[:, 0] * cs - q[:, 1] * sn,
                               oy + q[:, 0] * sn + q[:, 1] * cs], axis=1)
-                m.rebind(w, time.monotonic() - t0, np.asarray(path.v, dtype=float))
+                m.rebind(w, self._clk_s() - t0, np.asarray(path.v, dtype=float))
                 m._bound_xy = path.xy
-        update_all(self._movers, c.grid, c.origin, c.resolution, time.monotonic() - t0)
+        update_all(self._movers, c.grid, c.origin, c.resolution, self._clk_s() - t0)
         c._padded_grid = None
         st_ = getattr(self, "_last_st", None)
         if st_ is not None and os.environ.get("MOVER_LOG") and st_.reason != getattr(self, "_mv_reason", None) \
                 and any(k in st_.reason for k in ("障害", "避け")):
             v_ = self.sim.vehicle
-            print(f"  {time.monotonic() - t0:5.1f}s v={v_.speed:.2f} car({v_.x:.2f},{v_.y:.2f}) "
+            print(f"  {self._clk_s() - t0:5.1f}s v={v_.speed:.2f} car({v_.x:.2f},{v_.y:.2f}) "
                   f"mover({self._movers[0].xy[0]:.2f},{self._movers[0].xy[1]:.2f}) {st_.reason}", flush=True)
         if st_ is not None:
             self._mv_reason = st_.reason
@@ -570,7 +725,7 @@ class Bench:
                 else:
                     self.res.mover_hit_front += 1
             st_ = getattr(self, "_last_st", None)
-            print(f"  {time.monotonic() - t0:5.1f}s 衝突 車({v_.x:.2f},{v_.y:.2f}) 向き{math.degrees(v_.yaw):.0f}° "
+            print(f"  {self._clk_s() - t0:5.1f}s 衝突 車({v_.x:.2f},{v_.y:.2f}) 向き{math.degrees(v_.yaw):.0f}° "
                   f"速度{v_.speed:.2f} "
                   + " ".join(f"mover({m.xy[0]:.2f},{m.xy[1]:.2f}) 向き{math.degrees(m.yaw):.0f}°"
                              for m in self._movers)
@@ -605,7 +760,7 @@ class Bench:
         if self._stalled:
             return                           # 止まっている間の周は読まれない（戻ったら次の周で計画する）
 
-        now = time.monotonic_ns()
+        now = self.clock.now_ns()
         dt = (now - self._last_plan_ns) / NS if self._last_plan_ns else 0.0
         self._last_plan_ns = now
         if self._kidnap is not None and self._kidnap.holding:
@@ -615,13 +770,17 @@ class Bench:
         self.scan_dropped += self._scan_filter.dropped
         t_plan = time.perf_counter()
         st = self.planner.plan(scan, self.vs, self.params, dt)
-        if self.plan_slowdown > 1.0:
+        compute_s = time.perf_counter() - t_plan
+        if self.clock.virtual:
+            # 仮想時間: 計算に掛かった実際の時間ではなく、決めた時間だけ進める（その間も車は進む）
+            self.clock.advance(self.plan_latency_s * self.plan_slowdown)
+        elif self.plan_slowdown > 1.0:
             # Pi の遅さ: 壁時計で回るので、待つ間も仮想 STM32 の車は進む（指令が古くなる）
-            time.sleep((time.perf_counter() - t_plan) * (self.plan_slowdown - 1.0))
+            time.sleep(compute_s * (self.plan_slowdown - 1.0))
         self.res.plan_ms.append((time.perf_counter() - t_plan) * 1000)
         self.res.plans += 1
         self._took("計画", t_plan)
-        t_now = time.monotonic() - t0
+        t_now = self._clk_s() - t0
         t_rec = time.perf_counter()
         self._record(st, t_now)
         self._events.step(st, t_now)
@@ -680,13 +839,13 @@ class Bench:
         self._last_cmd_ns = now
         self._next_cmd_ns = now + cmd_period
         out_cmd = cmd
-        hj = self._hijack(time.monotonic() - t0)
+        hj = self._hijack(self._clk_s() - t0)
         if hj is not None:
             out_cmd = DriveCmd(mode=2, arm=True, target_speed=hj[1], target_steer=hj[0],
                                accel_limit=self.sim.spec.cmd_accel_limit_m_s2,
                                steer_rate_limit=self.sim.spec.cmd_steer_rate_limit_rad_s)
         if self._stalled:
-            out_cmd = self._stalled_cmd(time.monotonic() - t0, out_cmd)
+            out_cmd = self._stalled_cmd(self._clk_s() - t0, out_cmd)
         if self._rearm:
             out_cmd = DriveCmd(mode=0)       # ARM を一度外す（次の周期から元の指令に戻る）
             self._rearm = False
@@ -695,7 +854,7 @@ class Bench:
             out_cmd, allow_arm=True,
             max_speed=self.max_speed, max_steer=self.max_steer))
         t_smp = time.perf_counter()
-        self._sample(time.monotonic() - t0, cmd, cmd_period / NS)
+        self._sample(self._clk_s() - t0, cmd, cmd_period / NS)
         self._took("集計", t_smp)
 
     def _finish_run(self) -> None:
@@ -712,6 +871,8 @@ class Bench:
         if self._race_col0 is not None:
             self.res.race_collisions = self.sim.vehicle.collisions - self._race_col0
         self.res.distance = float(self.sim.vehicle.odom_front[0])
+        self.res.advance_clamps = self.sim.advance_clamps
+        self.res.advance_lost_s = self.sim.advance_lost_s
         path = getattr(self.planner, "path", None)
         if path is not None and getattr(path, "closed", False) and len(path) >= 3:
             ds = np.hypot(*(np.roll(path.xy, -1, axis=0) - path.xy).T)
@@ -1152,16 +1313,24 @@ class Bench:
         return f"地図を {self._real_maps_dir / name}.npz に保存した"
 
     def close(self) -> None:
-        close = getattr(self.planner, "close", None)
-        if close is not None:
-            close()
-        self.link.close()
-        # 書き換えた保存先を戻し、一時ディレクトリを消す
-        import shutil
+        """後始末（何度呼んでもよい。組み立ての途中で落ちたときも呼ぶ）。"""
+        try:
+            close = getattr(getattr(self, "planner", None), "close", None)
+            if close is not None:
+                close()
+            if self.link is not None:
+                self.link.close()
+        finally:
+            # 書き換えた保存先を戻し、一時ディレクトリを消す（planner の後始末が落ちても必ず）
+            import shutil
 
-        from raspi.auto import mapstore
-        mapstore.MAPS_DIR = self._real_maps_dir
-        shutil.rmtree(self._tmp_maps_dir, ignore_errors=True)
+            from raspi.auto import mapstore
+            tmp = getattr(self, "_tmp_maps_dir", None)
+            if tmp is not None:
+                if mapstore.MAPS_DIR == tmp:
+                    mapstore.MAPS_DIR = self._real_maps_dir
+                shutil.rmtree(tmp, ignore_errors=True)
+                self._tmp_maps_dir = None
 
 
 def _error_preset(name: str) -> dict[str, float]:
@@ -1264,6 +1433,17 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="走行開始から T 秒で真の車を世界座標の姿勢 (X,Y,YAW°) へ置き直す（HOLD は --kidnap と同じ）")
     ap.add_argument("--wall-gap", action="append", default=[], metavar="X0,Y0,X1,Y1",
                     help="シムの世界の壁を矩形で消す（世界座標。--map の凍結地図には残る＝壁の欠け）")
+    ap.add_argument("--sim-params-gui", action="store_true",
+                    help="sim.gui が保存した config/sim_params.json を土台にする（既定は SimParams() の既定値。"
+                         "隠れた設定で数字が変わらないように）")
+    ap.add_argument("--realtime", action="store_true",
+                    help="壁時計で回す（前の挙動。既定は仮想時間＝ホストの負荷で結果が変わらない）。"
+                         "ホストが詰まった走行は結果に「無効」が付く")
+    ap.add_argument("--plan-latency-ms", type=float, default=5.0, metavar="MS",
+                    help="仮想時間で plan() 1 回に掛かったことにする時間（既定 5 = Mac の RACE の中央値。"
+                         "--plan-slowdown K で K 倍）")
+    ap.add_argument("--job-latency", type=float, default=0.5, metavar="S",
+                    help="仮想時間でワーカーの計算（ラインの仕上げ・経路）1 件に掛かったことにする秒（既定 0.5 = Mac の実測）")
     ap.add_argument("--quiet", action="store_true")
     return ap
 
@@ -1327,7 +1507,9 @@ def _options_from_args(args: argparse.Namespace) -> BenchOptions:
         kidnaps=[parse_kidnap(k) for k in args.kidnap] + [parse_place(k) for k in args.place],
         wall_gaps=[parse_rect(r) for r in args.wall_gap],
         stalls=[parse_stall(x) for x in args.stall],
-        plan_slowdown=args.plan_slowdown)
+        plan_slowdown=args.plan_slowdown,
+        sim_params_from_gui=args.sim_params_gui, realtime=args.realtime,
+        plan_latency_ms=args.plan_latency_ms, job_latency_s=args.job_latency)
 
 
 def _save_after_run(b: Bench, args: argparse.Namespace, res: Result) -> None:
@@ -1362,23 +1544,24 @@ def main() -> int:
         k, _, v = kv.partition("=")
         params[k.strip()] = float(v)
 
-    b = Bench(course, args.mode, params, _options_from_args(args))
-    print(f"# {course.name} / {args.mode} / {args.time:.0f}s / seed={args.seed}")
-    try:
-        res = b.run(args.time)
-    except KeyboardInterrupt:
-        res = b.res
-    quality = b.map_quality()
-    b.route_report()
-    _save_after_run(b, args, res)
-    b.close()
+    # 例外で落ちても、書き換えた地図の保存先と一時ディレクトリを残さない（`Bench.close`）
+    with Bench(course, args.mode, params, _options_from_args(args)) as b:
+        print(f"# {course.name} / {args.mode} / {args.time:.0f}s / seed={args.seed} / {b.res.clock}")
+        try:
+            res = b.run(args.time)
+        except KeyboardInterrupt:
+            res = b.res
+        quality = b.map_quality()
+        b.route_report()
+        _save_after_run(b, args, res)
     if args.obs_log:
         print("\n=== 障害物まわりの判断 ===")
         print("\n".join(b._obs_log))
     print("\n=== 結果 ===")
     print(res.report())
     print("地図       " + quality)
-    return 0
+    # 無効な走行（ホストが詰まった。`Result.invalid`）は終了コード 3 で知らせる（並べて回すスクリプト用）
+    return 3 if res.invalid else 0
 
 
 if __name__ == "__main__":

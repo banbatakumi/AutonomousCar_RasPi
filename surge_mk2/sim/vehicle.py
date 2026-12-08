@@ -751,8 +751,16 @@ class VehicleModel:
         self._link = SteerLink(sp.steer_link_hysteresis_rad, sp.steer_link_deadband_rad)
         #: リンクを通した後のタイヤ角（曲率はこれで決まる）
         self.steer_wheel = 0.0
-        #: STM32 の速度PI（`speed_kp>0` のとき。0なら1次遅れ `next_speed()`）
+        #: STM32 の速度PI（`speed_kp>0` のとき。0なら1次遅れ `next_speed()`）。姿勢を戻しても（sim.gui の `R`・
+        #: コースの切替）CONFIG_SET で入った値（PI のゲイン・速度 FF・発進の積分の初期値）は持ち越す
+        #: （STM32 は電源を入れ直さない限り値を保つ。作り直すと FF が 0 に戻っていた）
+        old = getattr(self, "_speed_ctl", None)
         self._speed_ctl = SpeedController(sp) if sp.speed_kp > 1e-9 else None
+        if old is not None and self._speed_ctl is not None:
+            self._speed_ctl.spec = old.spec
+            self._speed_ctl.speed_ff_nm_per_m_s2 = old.speed_ff_nm_per_m_s2
+            self._speed_ctl.speed_ff_rr_nm = old.speed_ff_rr_nm
+            self._speed_ctl.launch_exit_torque_nm = old.launch_exit_torque_nm
         #: 曲率の2次遅れ（`yaw_natural_freq_rad_s>0` のとき）
         self._yaw2 = SecondOrder(sp.yaw_natural_freq_rad_s, sp.yaw_damping) \
             if sp.yaw_natural_freq_rad_s > 1e-6 else None
@@ -774,6 +782,20 @@ class VehicleModel:
                 self._speed_ctl.speed_ff_nm_per_m_s2 = float(nm_per_m_s2)
             if rr_nm is not None:
                 self._speed_ctl.speed_ff_rr_nm = float(rr_nm)
+
+    def set_speed_gains(self, kp: float | None = None, ki: float | None = None) -> None:
+        """`[control]` の `speed_kp`・`speed_ki`（STM32 へ `CONFIG_SET` で入る車速 PI のゲイン）。
+
+        既定は `[dynamics]` の同じ値（`control_params.FROM_DYNAMICS`）。`sim.bench --control` で STM32 だけ
+        変えたとき・CONFIG_SET が来たときにシムの PI も従う。PI を持たない（`speed_kp=0` の 1 次遅れ）車は変えない。
+        車の諸元（`self.spec`）は共有なので書き換えず、PI の写しだけ差し替える"""
+        if self._speed_ctl is None:
+            return
+        import dataclasses
+        sp = self._speed_ctl.spec
+        self._speed_ctl.spec = dataclasses.replace(
+            sp, speed_kp=sp.speed_kp if kp is None else float(kp),
+            speed_ki=sp.speed_ki if ki is None else float(ki))
 
     def set_launch_exit_torque(self, nm: float) -> None:
         """`[control]` の `launch_exit_torque_nm`（STM32 へ `CONFIG_SET` で入る値）。"""

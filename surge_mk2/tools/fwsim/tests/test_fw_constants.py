@@ -28,7 +28,7 @@ from tools.fwsim.fw import FW_DIR, OUT, Firmware, skip_unless_fw  # noqa: E402
 from tools.fwsim.plant import NOMINAL  # noqa: E402
 
 HEADERS = ("src/control/drive.h", "src/vehicle/vehicle.h", "src/sensing/lidar.h", "src/control/speed_kf.h",
-           "src/control/auto_stop_path.h")
+           "src/control/auto_stop_path.h", "src/comm/ras_link.h", "lib/ultrasonic/ultrasonic.h")
 
 _DEFINE = re.compile(r"^\s*#define\s+([A-Z][A-Z0-9_]*)\s+(.+)$")
 _NUM_SUFFIX = re.compile(r"(?<=[0-9.])[fFuU]+\b")
@@ -195,6 +195,18 @@ class TestFirmwareConstants(unittest.TestCase):
         self.assertSame("VEHICLE_BRAKE_HOLD_SPEED_M_S", st.BRAKE_HOLD_SPEED_M_S)
         self.assertSame("VEHICLE_BRAKE_HOLD_DELAY_S", st.BRAKE_HOLD_DELAY_S)
         self.assertSame("VEHICLE_DEFAULT_STEER_RATE_RAD_S", st.DEFAULT_STEER_RATE_RAD_S)
+
+    def test_sim_stm32_timing_mirrors_firmware(self):
+        """シムの STM32 の時間の定数（2026-12-08 のレビュー V-4 で未照合だったもの）。"""
+        import sim.stm32 as st
+        ns_per_us = 1000.0
+        self.assertSame("RAS_COMMAND_TIMEOUT_US", st.COMMAND_TIMEOUT_NS / ns_per_us)
+        self.assertSame("LIDAR_TIMEOUT_US", st.LIDAR_TIMEOUT_NS / ns_per_us)
+        self.assertSame("RAS_TELEMETRY_INTERVAL_US", 1e6 / st.TELEMETRY_HZ)
+        self.assertSame("RAS_STATS_INTERVAL_US", 1e6 / st.STATS_HZ)
+        self.assertSame("ULTRASONIC_TRIGGER_INTERVAL_US", st.US_PERIOD_NS / ns_per_us)
+        self.assertSame("VEHICLE_LIDAR_IDLE_OFF_DELAY_S", st.LIDAR_IDLE_OFF_NS / 1e9)
+        self.assertSame("LIDAR_SCAN_FREQ_HZ", 1.0 / st.AUTO_STOP_SENSOR_DELAY_S)
 
     def test_control_param_defaults_match_speed_kf_h(self):
         """`control_params.h` の KF の仮置きは `speed_kf.h` の既定（上位が送る前の動きを v0.26 と同じにする）。"""

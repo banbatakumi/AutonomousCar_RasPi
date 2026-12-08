@@ -282,6 +282,56 @@ class RunConfig:
     pillars: tuple[tuple[float, float, float], ...] = ()
     #: 支柱の縁の1本ずつが「支柱と背景の間の距離」になる確率（mixed pixel。0 で無し）
     mixed_pixel: float = 0.0
+    #: STM32 の時計のドリフト [ppm]。None（既定）なら**時刻同期は完全**（STM32 の時刻をそのまま Pi の時刻に
+    #: 読む、今までの挙動）。数を入れると、STM32 の時計をこのドリフト＋起動オフセットで進め、実機と同じ
+    #: `TimeSync`（PING/PONG 5Hz、線上の時間と受信の揺れつき）で Pi の時刻へ戻す（`StmClockSync`）。
+    #: 収束するまでは io_node と同じく受信時刻で代用する。`--time-sync [PPM]`
+    stm_clock_ppm: float | None = None
+
+
+class StmClockSync:
+    """STM32 の独立した時計と、Pi 側の時刻同期（`raspi/core/timesync.TimeSync`）の写し（`--time-sync`）。
+
+    `sim/stm32.py` の時計（起動オフセット・ドリフト）と、`sim.bench` が通す PING/PONG の往復
+    （PING 22B・PONG の線上の時間、受信の揺れ 0〜1ms）を、slam_bench の仮想時間の中で小さく再現する。
+    TELEMETRY・LiDAR のセクタの時刻は「STM32 の時刻 → `to_pi_ns`」で戻すので、時刻同期の推定誤差と
+    ドリフトの残りが SLAM の入力に入る。"""
+
+    PING_PERIOD_NS = NS // 5
+    BYTE_NS = 10_000                       #: 1Mbps 8N1
+    PING_BYTES, PONG_BYTES, TLM_BYTES = 22, 30, 81
+
+    def __init__(self, ppm: float, seed: int) -> None:
+        from raspi.core.timesync import TimeSync
+        self.sync = TimeSync()
+        self.rate = 1.0 + ppm * 1e-6
+        self.rng = np.random.default_rng(seed + 4242)
+        self.offset_us = int(self.rng.integers(0, 1_000_000))
+        self.next_ping = 0
+        self.fallbacks = 0                 #: 収束前で受信時刻を代用した回数
+
+    def stm_us(self, t_ns: int) -> int:
+        return int(t_ns * self.rate / 1000 + self.offset_us) & 0xFFFFFFFF
+
+    def step(self, t_ns: int) -> None:
+        """PING を 5Hz で往復させる（PONG は即答。T4 には線上の時間と受信の揺れが乗る）。"""
+        if t_ns < self.next_ping:
+            return
+        self.next_ping = t_ns + self.PING_PERIOD_NS
+        t2 = t_ns + self.PING_BYTES * self.BYTE_NS
+        t4 = t2 + self.PONG_BYTES * self.BYTE_NS + int(self.rng.uniform(0, 1e6))
+        u = self.stm_us(t2)
+        self.sync.observe_stm_us(u)
+        self.sync.add_pong(t_ns, u, u, t4)
+
+    def to_pi(self, raw_us: int, rx_ns: int) -> int:
+        """STM32 の時刻 → Pi の時刻。推定できないうちは受信時刻（io_node と同じ代用）。"""
+        self.sync.observe_stm_us(raw_us)
+        t = self.sync.to_pi_ns(raw_us) if self.sync.ready() else None
+        if t is None:
+            self.fallbacks += 1
+            return rx_ns
+        return t
 
 
 @dataclass
@@ -442,6 +492,9 @@ class _Run:
         self.speed_meas = 0.0
         self.vs: VehicleState | None = None
         self.next_tlm = 0
+        #: `--time-sync`: STM32 の時計と時刻同期を通す（None = 時刻同期は完全）
+        self.clock_sync = (StmClockSync(cfg.stm_clock_ppm, cfg.seed)
+                           if cfg.stm_clock_ppm is not None else None)
         self.bias = math.radians(sensors.gyro_bias_dps)
         self.gsig = math.radians(sensors.gyro_noise_dps)
 
@@ -519,22 +572,32 @@ class _Run:
                 sp = round(sp / sensors.speed_quant) * sensors.speed_quant
             yr = (veh.yaw_rate * sensors.gyro_scale + self.bias
                   + (float(rng.normal(0, gsig)) if gsig > 0 else 0.0))
+            t_cap = t_ns
+            if self.clock_sync is not None:
+                cs = self.clock_sync
+                cs.step(t_ns)
+                t_cap = cs.to_pi(cs.stm_us(t_ns), t_ns + cs.TLM_BYTES * cs.BYTE_NS)
             self.vs = VehicleState(speed=sp, yaw_rate=yr, steer_actual=veh.steer_actual,
-                                   t_capture=t_ns + int(sensors.time_offset_ms * 1e6), stopped=abs(sp) < SPEED_DEADBAND_MPS)
+                                   t_capture=t_cap + int(sensors.time_offset_ms * 1e6), stopped=abs(sp) < SPEED_DEADBAND_MPS)
             self.slam.on_vehicle_state(self.vs)
 
     def _collect_scan(self):
         """LiDAR（セクタ単位・伝送遅延つき）→ ScanAssembler。組み上がった点群か None。"""
         t_ns = self.t_ns
-        for gen_ns, pkt in self.lidar.poll(t_ns, self.veh, lambda t: (t // 1000) & 0xFFFFFFFF):
+        cs = self.clock_sync
+        stm = cs.stm_us if cs is not None else (lambda t: (t // 1000) & 0xFFFFFFFF)
+        for gen_ns, pkt in self.lidar.poll(t_ns, self.veh, stm):
             self.queue.append((gen_ns, pkt))
         scan = None
         if self.queue:
             keep = []
             for gen_ns, pkt in self.queue:
                 if gen_ns <= t_ns:
-                    # セクタ先頭の Pi 時刻。時刻同期が収束している前提で、STM32 時刻をそのまま戻す
-                    done = self.asm.feed(pkt, int(pkt.t_start_us) * 1000)
+                    # セクタ先頭の Pi 時刻。既定は時刻同期が完全な前提で STM32 時刻をそのまま戻す。
+                    # `--time-sync` なら時刻同期の推定で戻す
+                    t_pi = (cs.to_pi(int(pkt.t_start_us), gen_ns) if cs is not None
+                            else int(pkt.t_start_us) * 1000)
+                    done = self.asm.feed(pkt, t_pi)
                     if done is not None:
                         scan = done
                 else:
@@ -970,6 +1033,9 @@ def main() -> int:
                     help="FrontendConfig.front_margin を上書き（0で地図の壁より手前の点の除去を切る）")
     ap.add_argument("--speed-quant", type=float, default=0.0,
                     help="車速の読みの量子化の刻み [m/s]（エンコーダの粗さ。例 0.05）")
+    ap.add_argument("--time-sync", type=float, nargs="?", const=3378.0, default=None, metavar="PPM",
+                    help="STM32 の時計（ドリフト PPM、省略時は実車の +3378ppm）と時刻同期（TimeSync・PING 5Hz）を通す。"
+                         "既定は時刻同期が完全（STM32 の時刻をそのまま使う）")
     ap.add_argument("--time-offset-ms", type=float, default=0.0,
                     help="テレメトリの時刻の一定のずれ [ms]（時刻同期の残差。例 100）")
     ap.add_argument("--locate", type=int, default=0,
@@ -1031,7 +1097,7 @@ def main() -> int:
                                 cars=tuple(cars), locate_cars=args.locate_cars,
                                 sensor_overrides=tuple(ov), fov_deg=args.fov,
                                 pillars=tuple(tuple(float(v) for v in q.split(":")) for q in args.pillar),
-                                mixed_pixel=args.mixed_pixel)
+                                mixed_pixel=args.mixed_pixel, stm_clock_ppm=args.time_sync)
                 res = run(cfg, default_factory(**kw), verbose=args.verbose)
                 row = res.row()
                 row["wall_s"] = res.wall_time_s

@@ -184,6 +184,8 @@ DRIVE_MAX_TORQUE_NM = _MAX_TARGET_TORQUE_NM   # raspi/msgs/convert.py が唯一�
 
 #: 積分の刻み。細かくしても運動学モデルでは意味が薄く、粗いと舵の遅れが崩れる
 STEP_S = 0.001
+#: `advance_to` の 1 回で進める上限 [s]。これより長く呼ばれなかった（ホストが止まった）分は捨てる
+ADVANCE_MAX_S = 0.25
 
 _CMD_SCALE = {k: v[0] for k, v in packets.Command.META.items()}
 _TLM_SCALE = {k: v[0] for k, v in packets.Telemetry.META.items()}
@@ -243,6 +245,7 @@ class VirtualStm32:
         #: フェイルセーフで長く停車して駆動電源を切った（ARM し直すまで入れない）
         self._drive_power_cut = False
         self._failsafe_still_s = 0.0
+        self._brake_still_s = 0.0
         #: 駆動電源が入った時刻（MD の起動待ち `SimParams.md_boot_s` の起点。None = 切れている）
         self._power_on_ns: int | None = None
         #: LiDAR の給電（`SimParams.lidar_power_gate` が 1 のときだけ意味を持つ）
@@ -281,6 +284,9 @@ class VirtualStm32:
             packets.Param.BRAKE_HOLD_ENABLE: 1.0,
         }
         self._stats = packets.Stats()
+        #: `advance_to` が 1 回の進みを `ADVANCE_MAX_S` で頭打ちにした回数と、それで消えたシム時間 [s]
+        self.advance_clamps = 0
+        self.advance_lost_s = 0.0
 
     # ── 時計 ──
 
@@ -335,7 +341,7 @@ class VirtualStm32:
     def apply_config(self, param_id: int, value: float) -> bool:
         """`CONFIG_SET` の中身を適用する。知っている `param_id` なら True。
 
-        車に効くのは発進を終える積分の初期値と速度 FF だけ（ほかの `[control]` は値を持つだけ。
+        車に効くのは発進を終える積分の初期値・速度 FF・車速 PI のゲインだけ（ほかの `[control]` は値を持つだけ。
         TC・ABS の ON/OFF は旗の出し方に効く）。`sim.bench` は io_node を通さないので、
         `[control]` をこれで入れる。"""
         self._config[param_id] = value
@@ -345,6 +351,10 @@ class VirtualStm32:
             self.vehicle.set_speed_ff(nm_per_m_s2=value)
         elif param_id == packets.Param.SPEED_FF_RR_NM:
             self.vehicle.set_speed_ff(rr_nm=value)
+        elif param_id == packets.Param.SPEED_KP:
+            self.vehicle.set_speed_gains(kp=value)
+        elif param_id == packets.Param.SPEED_KI:
+            self.vehicle.set_speed_gains(ki=value)
         return param_id in vars(packets.Param).values()
 
     def lamps(self, t_ns: int) -> dict:
@@ -450,8 +460,13 @@ class VirtualStm32:
             self.start(t_ns)
         if t_ns <= self._now:
             return
-        # 一度に進めすぎない（デバッガで止めた後などに何万ステップも回さない）
-        dt_total = min((t_ns - self._now) / NS, 0.25)
+        # 一度に進めすぎない（デバッガで止めた後などに何万ステップも回さない）。**頭打ちにした分のシム時間は
+        # 消える**（車が進まないまま時計だけ進む）ので、回数と消えた秒を数える（`sim.bench` が結果を無効にする）
+        dt_total = (t_ns - self._now) / NS
+        if dt_total > ADVANCE_MAX_S:
+            self.advance_clamps += 1
+            self.advance_lost_s += dt_total - ADVANCE_MAX_S
+            dt_total = ADVANCE_MAX_S
         self._now = t_ns
 
         self._acc += dt_total
@@ -524,10 +539,13 @@ class VirtualStm32:
             powered = self._drive_powered()
             cmd = DriveInput(armed=powered, brake=powered, brake_torque=0.0,
                              target_steer=v.steer_actual)
-            # 止まったまま長く保持し続けない（過熱・電池消耗）。切ったあとは ARM し直すまで入れない
-            if powered and abs(v.speed) < BRAKE_HOLD_SPEED_M_S:
+            # 止まったまま長く保持し続けない（過熱・電池消耗）。切ったあとは ARM し直すまで入れない。
+            # ファームと同じく「制動して止まった」（ブレーキホールドの条件 `_brake_still_s`）が成り立ってから
+            # 数える。その条件は途絶の前の制動の指令から続いていてよい（`vehicle.c` の UpdateBrakeHold は
+            # 上位の制動とフェイルセーフで同じタイマを使う。tools/fwsim/tests/test_vehicle_logic.py が照合）
+            if powered and self._brake_still_s >= BRAKE_HOLD_DELAY_S:
                 self._failsafe_still_s += dt
-                if self._failsafe_still_s >= BRAKE_HOLD_DELAY_S + FAILSAFE_POWER_OFF_S:
+                if self._failsafe_still_s >= FAILSAFE_POWER_OFF_S:
                     self._drive_power_cut = True
                     self._disarm_brake_until = 0
                     self._failsafe_still_s = 0.0
@@ -588,6 +606,11 @@ class VirtualStm32:
             v.grip_lat, v.grip_long = self.surface.scale(v.x, v.y, (self._now - self._t0) / NS)
         v.apply(cmd)
         v.step(dt)
+        # ブレーキホールドの条件（制動していて 0.2m/s 未満が続いている時間。`vehicle.c` の UpdateBrakeHold）
+        if cmd.armed and cmd.brake and abs(v.speed) < BRAKE_HOLD_SPEED_M_S:
+            self._brake_still_s += dt
+        else:
+            self._brake_still_s = 0.0
 
         # 衝突判定は 1cm 動くごと。毎ステップ撃つ必要はない
         px, py = self._last_collision_check

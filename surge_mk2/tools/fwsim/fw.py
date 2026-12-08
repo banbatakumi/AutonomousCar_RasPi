@@ -68,11 +68,20 @@ def _build_dir() -> Path:
     return _BUILD_DIR
 
 
-def build_shared(name: str, sources: list[str], include: str = "src/control") -> ctypes.CDLL:
-    """ファームの C（FW_DIR からの相対パス）を共有ライブラリにして読む。"""
+def build_shared(name: str, sources: list[str], include: str = "src/control", *,
+                 includes: tuple[str, ...] = (), host_sources: tuple[Path, ...] = (),
+                 host_includes: tuple[Path, ...] = ()) -> ctypes.CDLL:
+    """ファームの C（FW_DIR からの相対パス）を共有ライブラリにして読む。
+
+    :param includes: `include` に足すファームのヘッダの場所（FW_DIR からの相対）
+    :param host_sources: このリポジトリ側の C（差し替えの関数。`tools/fwsim/vehicle_host`）
+    :param host_includes: このリポジトリ側のヘッダの場所。**ファームのものより先に探す**（HAL の差し替え）
+    """
     out = _build_dir() / f"lib{name}.so"
-    subprocess.run(["cc", "-O2", "-shared", "-fPIC", f"-I{FW_DIR / include}",
-                    *[str(FW_DIR / s) for s in sources], "-o", str(out), "-lm"], check=True)
+    subprocess.run(["cc", "-O2", "-shared", "-fPIC", *[f"-I{d}" for d in host_includes],
+                    f"-I{FW_DIR / include}", *[f"-I{FW_DIR / d}" for d in includes],
+                    *map(str, host_sources), *[str(FW_DIR / s) for s in sources], "-o", str(out), "-lm"],
+                   check=True)
     return ctypes.CDLL(str(out))
 
 
