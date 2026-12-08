@@ -51,10 +51,15 @@ def _yuv420_to_bgr(frame: np.ndarray, rows: tuple[int, int] | None = None) -> np
 
     y, u, v = yuv420_planes(frame)
     if rows is not None:
-        # 色差は縦が半分なので、偶数行に広げ、さらに上下 2 行（色差 1 行）の余白を付けて切る。
-        # 色差の拡大（線形補間）は隣の行を見るので、余白があれば帯の中は全面の変換と同じ値になる
+        # 色差は縦が半分なので、偶数行に広げ、さらに上下 4 行（色差 2 行）の余白を付けて切る。
+        # 色差の拡大（線形補間）は隣の行を見るので、余白があれば帯の中は全面の変換と同じ値になる。
+        # 余白が色差 1 行だと 1 行の帯で色差が 3 行になり、Pi の OpenCV（5.0、ARM）の resize は
+        # 元が 3 行以下のとき値が 1 ずれる（4 行以上なら全面と一致。Mac では起きない）
         r0, r1 = rows
-        a0, a1 = max(0, (r0 & ~1) - 2), min(y.shape[0], ((r1 + 1) & ~1) + 2)
+        a0, a1 = max(0, (r0 & ~1) - 4), min(y.shape[0], ((r1 + 1) & ~1) + 4)
+        if a1 - a0 < 8:  # 画面の端で余白が削れても色差を 4 行以上にする
+            a1 = min(y.shape[0], a0 + 8)
+            a0 = max(0, a1 - 8)
         y, u, v = y[a0:a1], u[a0 // 2:a1 // 2], v[a0 // 2:a1 // 2]
     h, w = y.shape
     cr = cv2.resize(v, (w, h), interpolation=cv2.INTER_LINEAR)

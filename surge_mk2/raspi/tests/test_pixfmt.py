@@ -70,7 +70,7 @@ class PixfmtTest(unittest.TestCase):
     def test_rows_crop_matches_full_conversion(self) -> None:
         # 帯だけの変換は、全面を変換して切り出したものと同じ（色差に余白を付けて拡大するため）
         full = pixfmt.to_bgr(self.i420, "YUV420")
-        for r0, r1 in ((5, 30), (4, 30), (0, H), (7, 8)):
+        for r0, r1 in ((5, 30), (4, 30), (0, H), (7, 8), (0, 1), (H - 1, H), (H - 2, H)):
             crop = pixfmt.to_bgr(self.i420, "YUV420", (r0, r1))
             self.assertEqual(crop.shape, (r1 - r0, W, 3))
             np.testing.assert_array_equal(crop, full[r0:r1])
