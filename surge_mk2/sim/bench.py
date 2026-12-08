@@ -433,7 +433,7 @@ class Bench:
                 self.planner.vehicle = _rep(self.planner.vehicle, **assume)
             except TypeError as e:
                 raise SystemExit(f"--assume: {e}")
-        learner = getattr(self.planner, "_grip", None)
+        learner = getattr(getattr(self.planner, "grip", None), "learner", None)
         if grip_cfg and learner is not None:
             for k, val in grip_cfg.items():
                 if not hasattr(learner.cfg, k):
@@ -1001,9 +1001,10 @@ class Bench:
     def _sample_grip(self, t: float, st, v) -> None:
         """横グリップの学習の状態を真値と突き合わせる（100Hz）。"""
         pl = self.planner
-        g = getattr(pl, "_grip", None)
-        if g is None or not getattr(pl, "_grip_on", False):
+        gl = getattr(pl, "grip", None)
+        if gl is None or not gl.on:
             return
+        g = gl.learner
         r = self.res
         r.grip_on = True
         tr = t - (self._race_t0 or t)
@@ -1039,7 +1040,7 @@ class Bench:
             self._grip_lv = g.map.level
             r.grip_levels.append((tr, g.map.level))
         r.grip_level, r.grip_ceil = g.map.level, g.map.ceil
-        r.grip_state = g.state(pl._grip_gate)
+        r.grip_state = g.state(gl.gate)
         r.grip_steps = (len(g.steps), sum(1 for x in g.steps if x["ok"]))
         r.grip_true = float(v.spec.mu * v.grip_lat * 9.81)
         lg, sp = g.long, v.spec
@@ -1287,10 +1288,10 @@ class Bench:
         import shutil
 
         from raspi.auto import mapstore
-        save = getattr(self.planner, "_grip_save", None)
-        if save is not None:
-            save()
-        name = getattr(self.planner, "_grip_name", "")
+        gl = getattr(self.planner, "grip", None)
+        if gl is not None:
+            gl.save()
+        name = gl.name if gl is not None else ""
         src = mapstore.MAPS_DIR / f"{name}.grip.json"
         if not name or not src.is_file():
             return "学習した横グリップが無いので保存しない"
@@ -1519,9 +1520,9 @@ def _save_after_run(b: Bench, args: argparse.Namespace, res: Result) -> None:
     if args.save_grip:
         res.notes.append(b.save_grip(Path(args.save_grip)))
     from raspi.auto import mapstore as _ms
-    save = getattr(b.planner, "_grip_save", None)
-    if save is not None:
-        save()
+    gl = getattr(b.planner, "grip", None)
+    if gl is not None:
+        gl.save()
     if args.state and args.map:
         import shutil as _sh
         _st = Path(args.state)

@@ -349,7 +349,7 @@ class TestObstacleBrakeAndMdFault(unittest.TestCase):
 
     def test_obstacle_under_the_nose_still_blocks(self):
         """base_link の 20cm 先・横 5cm（`blocking` が飛ばす足元の帯）でも塞がれ扱いになる。"""
-        self.p._obs = [self.Obstacle(5.0 - 0.05, 0.20, 0.05, 5)]
+        self.p.obstacles.obs = [self.Obstacle(5.0 - 0.05, 0.20, 0.05, 5)]
         hit, dist = self.p._blocking(self.path, 0, self._vs(1.0), self.params)
         self.assertIsNotNone(hit)
         st = self.AutoState(target_speed=2.0)
@@ -366,7 +366,7 @@ class TestObstacleBrakeAndMdFault(unittest.TestCase):
         self.assertLess(self.p._clear_of(xy, self.Obstacle(4.90, 0.22, 0.12, 3)), 0.0)
 
     def test_obstacle_beside_the_body_does_not_block(self):
-        self.p._obs = [self.Obstacle(5.0 - 0.30, 0.20, 0.05, 5)]       # 横 30cm（当たらない）
+        self.p.obstacles.obs = [self.Obstacle(5.0 - 0.30, 0.20, 0.05, 5)]       # 横 30cm（当たらない）
         hit, _ = self.p._blocking(self.path, 0, self._vs(1.0), self.params)
         self.assertIsNone(hit)
 
@@ -464,7 +464,8 @@ class TestObstaclePadFollowsPath(unittest.TestCase):
         return p
 
     def _pad(self, wall_y: float, pad: float = 0.25) -> float:
-        return self._planner(wall_y)._obstacle_pad(Slam2dRaceLine.merged({"obstacle_pad": pad}, hidden=True))
+        p = self._planner(wall_y)
+        return p.obstacles.pad_for(p.slam.grid, p.path.xy, Slam2dRaceLine.merged({"obstacle_pad": pad}, hidden=True))
 
     def test_narrowed_to_the_wall_clearance_of_the_path(self):
         self.assertAlmostEqual(self._pad(-0.20), 0.20, delta=0.03)
@@ -627,15 +628,15 @@ class TestSlam2dRaceLineSavedMapLoad(unittest.TestCase):
             "learned", '{"format": 1, "cell_m": 0.25, "level": 4.5, "ok": 4.4, '
                        '"bad": 4.6, "cells": []}')
         p = Slam2dRaceLine()
-        p._grip_name = "learned"
-        p._grip.map.level = 4.5
+        p.grip.name = "learned"
+        p.grip.learner.map.level = 4.5
 
         p.request_clear_grip("learned")
 
         self.assertIsNotNone(mapstore.load_map("learned"))
         self.assertEqual(mapstore.load_grip("learned"), "")
-        self.assertEqual(p._grip.map.level, 0.0)
-        self.assertEqual(p._grip_name, "learned")   # 次の保存先は同じ地図のまま
+        self.assertEqual(p.grip.learner.map.level, 0.0)
+        self.assertEqual(p.grip.name, "learned")   # 次の保存先は同じ地図のまま
 
     def test_disengage_on_a_saved_map_returns_to_locate_not_explore(self):
         """★ 保存地図で走っている途中に自動運転を解いても、地図作成（EXPLORE）へ戻らない。
@@ -866,7 +867,7 @@ class TestSlam2dRaceLineSavedMapLoad(unittest.TestCase):
         params = Slam2dRaceLine.merged({}, hidden=True)
         p = self._race_on_line(params)
         p.slam.set_pose(2.2, 2.6, 0.5)                   # 真の姿勢 (3.0, 2.0, 0.0) から 1m・29° ずらす
-        p._wd_since = 1e9                                # 疑わしくなくても次の周期に探す
+        p.watch.since = 1e9                                # 疑わしくなくても次の周期に探す
         for _ in range(40):
             p.plan(make_room_scan(3.0, 2.0, 0.0, segs=ROOM), vs(), params, 0.1)
             x, y, _ = p.slam.pose
@@ -883,10 +884,10 @@ class TestSlam2dRaceLineSavedMapLoad(unittest.TestCase):
             self.skipTest("C が組めない環境")
         params = Slam2dRaceLine.merged({}, hidden=True)
         p = self._race_on_line(params)
-        p._wd_since = 1e9
+        p.watch.since = 1e9
         for _ in range(30):
             p.plan(make_room_scan(3.0, 2.0, 0.0, segs=ROOM), vs(), params, 0.1)
-        self.assertEqual(getattr(p, "wd_switches", 0), 0)
+        self.assertEqual(p.watch.switches, 0)
         x, y, _ = p.slam.pose
         self.assertLess(math.hypot(x - 3.0, y - 2.0), 0.1)     # 追跡そのものの精度（この合成の部屋で約 5cm）
 
@@ -909,8 +910,8 @@ class TestSlam2dRaceLineSavedMapLoad(unittest.TestCase):
         self.assertTrue(st.ready)
         self.assertEqual(p._coast_t, 0.0)
         # 戻った直後は自己位置が跳ぶので、横グリップの学習をしばらく止める
-        self.assertGreater(p._grip_quiet_ns, p._grip_gate_t)
-        self.assertEqual(p._grip_quiet_why, "自己位置が戻った直後")
+        self.assertGreater(p.grip.quiet_ns, p.grip.gate_t)
+        self.assertEqual(p.grip.quiet_why, "自己位置が戻った直後")
 
     def test_lost_while_stopped_falls_back_to_locate_and_recovers(self):
         from raspi.auto.slam2d_raceline import LOST_RELOCATE_S

@@ -684,7 +684,7 @@ class TestSlam2dRoutePlanner(unittest.TestCase):
 
         pl = Slam2dRoute()
         try:
-            pl._grip_learned = lambda: (2.5, 2.4, 2.2)
+            pl.grip.learned = lambda: (2.5, 2.4, 2.2)
             pl.request_load("m")
             self._wait(pl)
             self.assertTrue(pl._routes)
@@ -692,7 +692,7 @@ class TestSlam2dRoutePlanner(unittest.TestCase):
             pl.close()
         pl = Slam2dRoute()
         try:
-            pl._grip_learned = lambda: (2.6, 2.4, 2.2)    # 次の起動では学習値が少し違う
+            pl.grip.learned = lambda: (2.6, 2.4, 2.2)    # 次の起動では学習値が少し違う
             pl.request_load("m")
             self.assertEqual(pl._note, "仕上げた経路を地図から読んだ")
             self.assertIsNone(pl._job)                  # 仕上げ前の線から作り直さない
@@ -1255,11 +1255,11 @@ class TestLapCount(unittest.TestCase):
         pl._race_started = True
         pl._routes = {"auto": self.path}
         pl._switch.set_active("auto", self.path)
-        pl._grip_gate = ""                                   # 前の周期は学習してよかった
+        pl.grip.gate = ""                                   # 前の周期は学習してよかった
         p = type(pl).merged({"grip_learn": 1})
         st = pl._race(AutoState(match_score=0.0), None, VehicleState(t_capture=5), p, True)
         self.assertFalse(st.ready)
-        self.assertEqual(pl._grip_gate, "走行を抑えている")
+        self.assertEqual(pl.grip.gate, "走行を抑えている")
 
 
 class TestObstacleFreeMask(unittest.TestCase):
@@ -1553,7 +1553,7 @@ class TestObstacleResponse(unittest.TestCase):
         ring = rl_mod.RaceLine(xy=5.0 * np.column_stack([np.cos(th), np.sin(th)]), v=np.full(400, 1.5),
                                kappa=np.full(400, 0.2), length=2 * np.pi * 5.0)
         a = 3.0 / 5.0
-        self.pl._obs = [Obstacle(5.0 * math.cos(a), 5.0 * math.sin(a), 0.08, 5)]
+        self.pl.obstacles.obs = [Obstacle(5.0 * math.cos(a), 5.0 * math.sin(a), 0.08, 5)]
         self.pl._hint = 0
         res = self.pl._overtake_step(ring, (5.0, 0.0, math.pi / 2), VehicleState(speed=1.0, armed=True),
                                      {**self.p, "obstacle_avoid": 1})

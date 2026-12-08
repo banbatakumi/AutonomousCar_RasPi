@@ -42,7 +42,6 @@ from ..msgs.types import AutoMap, AutoState, Scan, VehicleState
 from ..nav import avoid as av_mod
 from ..nav.body_mask import body_ranges, near_body
 from ..nav import centerline as cl_mod
-from ..nav import grip as grip_mod
 from ..nav import obstacles as obs_mod
 from ..nav import overtake as ot_mod
 from ..nav import raceline as rl_mod
@@ -51,16 +50,17 @@ from ..nav.delay import cmd_delay, cmd_latency, ref_lead, steer_delay
 from ..nav.mpc import MPCConfig, MPCFollower, steer_rate_for
 from ..nav.purepursuit import PursuitConfig, follow, nearest_index
 from ..nav import speedctl
-from ..nav.understeer import UndersteerLearner
 from ..proto.generated.packets import FLG_FAULT_DRIVE_UNDERVOLTAGE, MDS_COMM_OK
 from . import mapstore
 from ._slam2d_nav import WALL_HIT_WEIGHT, Slam2dNav, occgrid_from_trinary
 from .base import CMD_HZ, ParamSpec, Planner
 from .follow_the_gap import FollowTheGap
 from .park_to_point import ParkToPoint
-from .raceline_parts import (Alias, AvoidState, DetourState, FollowState, GripState, LapCounter, LineState,
-                             LocateState, MapPublish, MapState, ObstacleState, RouteCache, SafetyState,
-                             WatchState)
+from .raceline_grip import GripLink
+from .raceline_obstacles import ObstacleTracker
+from .raceline_parts import (Alias, AvoidState, DetourState, FollowState, LapCounter, LineState,
+                             LocateState, MapPublish, MapState, ObstacleState, RouteCache, SafetyState)
+from .raceline_watch import PoseWatch
 
 __all__ = ["Slam2dRaceLine"]
 
@@ -105,9 +105,6 @@ _CATCH_UP_GAP = 0.3
 _SIGHT_GAP = 0.05
 #: 見通しの上限で 1 周がこの倍率を超えて遅くなったら reason に出す（`_sight_note`）
 _SIGHT_NOTE_RATIO = 1.03
-#: 障害物検出で「壁の近くを無視する幅」を経路に合わせて詰めるときの下限 [m]（`_obstacle_pad`。
-#: 実機の自己位置のずれは p95 2〜3cm・最大 7cm。壁の点が隣の空きセルへ落ちるぶんは残す）
-_OBS_PAD_MIN = 0.15
 #: 車体のすぐ前（`blocking` が飛ばす足元の帯）で、車体外形と障害物の余裕がこれを切ったら止まる [m]
 _NEAR_CLEAR = 0.02
 #: 障害物で制動している途中に検出が途切れても、制動を保つ時間 [s]
@@ -394,13 +391,6 @@ GROUP_STEER = "本番走行: 舵"
 GROUP_SAFETY = "本番走行: 安全"
 GROUP_AVOID = "本番走行: 障害物の回避"
 GROUP_GRIP = "本番走行: 路面の限界の学習"
-#: 学習で上げた速度を反映しない、車の先の距離 [m] と時間 [s]（足元の目標速度を跳ばさない、`_grip_hold`）
-_GRIP_AHEAD_M = 1.5
-_GRIP_AHEAD_S = 0.6
-#: 学習した値を地図の横へ保存する間隔 [s]
-_GRIP_SAVE_S = 10.0
-#: 別の線へ乗り換えてから、学習を止めておく時間 [s]
-_GRIP_SWITCH_QUIET_S = 1.5
 
 #: 速度プロファイルを決める設定（変わったら `_retime` で作り直す）
 SPEED_KEYS = ("v_max", "v_min", "lat_max", "accel_max", "brake_max")
@@ -787,10 +777,6 @@ def submit_job(fn, *args, urgent: bool = False, **kwargs):
         return worker_pool(urgent).submit(fn, *args, **kwargs)
 
 
-#: 学習の門（`_grip_gate`）を `plan()` が最後に決めてからこれ以上経ったら、計画が止まっている（点群が来ない・
-#: 計画が詰まっている）とみなして学習に標本を入れない [ns]。点群 10Hz の 3 周期ぶん（`_grip_observe`）
-_GRIP_GATE_STALE_NS = 300_000_000
-
 #: 急ぎのワーカー（`submit_job(urgent=True)`）に投げる計算の属性名（`_drop_job` が止めるワーカーを選ぶ）
 _URGENT_JOBS = frozenset({"_stop_job"})
 
@@ -800,29 +786,6 @@ _LOC_HINT_TTL_S = 120.0
 #: 今の推定姿勢を種に`LOCATE`（全域探索）へ戻る。凍結地図の上の追跡は予測の周りの±0.4m・±15°
 #: しか探さないので、それより外へずれると追跡のままでは戻れない
 LOST_RELOCATE_S = 1.0
-#: 自己位置の見張り（`_watch_pose`）: 疑わしくなくても全域の探索で照らし合わせる間隔 [s]
-_WD_PERIOD_S = 5.0
-#: 見張りの全域探索を何周期に分けるか（走行中は計画の時間に足されるので LOCATE より細かく。Pi で 1 塊 約 25ms）
-_WD_CHUNKS = 12
-#: 外した点（地図に無い物・壁の向こう）の割合がこれを超えたら疑わしい（誤った姿勢に貼り付くと増える）
-_WD_DROPPED = 0.35
-#: 全域の最良に乗り換える条件: 今の姿勢の得点が最良のこの割合未満・最良の得点がこれ以上・2 位（別の場所）が
-#: 最良のこの割合未満（曖昧なら乗り換えない）
-_WD_SWITCH_RATIO = 0.75
-_WD_MIN_SCORE = 0.6
-_WD_UNIQUE_RATIO = 0.85
-#: 全域の照合のいちばん良い候補が今の姿勢から 0.3m・10° 以内なら「今の姿勢で合っている」（直さない）。
-#: 別の候補として数えるのは、いちばん良い候補から 1.0m か 60° 以上離れたもの（同じ姿勢の近傍の候補を除く）
-_WD_SAME_M = 0.3
-_WD_SAME_RAD = math.radians(10.0)
-_WD_OTHER_M = 1.0
-_WD_OTHER_RAD = math.radians(60.0)
-#: 有効な点がこれ未満の点群は「何も見えていない」（持ち上げられた・覆われた）。その後の見失いは推測航法で続けない
-_BLANK_POINTS = 60
-#: 車体の傾き（`pitch`・`roll`、重力で補正済み）がこれを超えて `_TILT_CYCLES` 周期続いたら、持ち上げられた疑い。
-#: 坂道ショートカット（②）より大きく、でこぼこ道（⑦）の一瞬の傾きは拾わない
-_TILT_RAD = math.radians(20.0)
-_TILT_CYCLES = 3
 #: 走行の途中で見失い、候補が絞れない（似た場所が複数）とき、反応型（FTG）で這う距離 [m] と速さ [m/s]。
 #: 見える物が変わると候補が分かれる。決勝では人がクリックで教えられない
 _CRAWL_M = 0.6
@@ -1112,37 +1075,17 @@ class Slam2dRaceLine(Planner):
     _locate_seed = Alias("_locc", "locate_seed")
     _locate_pose = Alias("_locc", "locate_pose")
     _locate_seed_r = Alias("_locc", "locate_seed_r")
-
-    # 走行中の自己位置の見張り（`WatchState`）
-    _reloc_race = Alias("_watchc", "reloc_race")
-    _crawl_left = Alias("_watchc", "crawl_left")
-    _kidnap_suspect = Alias("_watchc", "kidnap_suspect")
-    _tilt_n = Alias("_watchc", "tilt_n")
-    _wd_job = Alias("_watchc", "wd_job")
-    _wd_since = Alias("_watchc", "wd_since")
-    _wd_scorer = Alias("_watchc", "wd_scorer")
-    _wd_scorer_seq = Alias("_watchc", "wd_scorer_seq")
-    wd_switches = Alias("_watchc", "wd_switches")
-    _wd_note = Alias("_watchc", "wd_note")
-    _loc_fine = Alias("_watchc", "loc_fine")
+    _loc_fine = Alias("_locc", "loc_fine")
+    _reloc_race = Alias("_locc", "reloc_race")
+    _crawl_left = Alias("_locc", "crawl_left")
 
     # 障害物の検出・止まる/抜ける判断（`ObstacleState`）
-    _obs_free = Alias("_obsc", "obs_free")
-    _obs_near = Alias("_obsc", "obs_near")
-    _obs_wdist = Alias("_obsc", "obs_wdist")
-    _obs_free_key = Alias("_obsc", "obs_free_key")
-    _obs_pad = Alias("_obsc", "obs_pad")
-    _obs_pad_ref = Alias("_obsc", "obs_pad_ref")
     _hit_now = Alias("_obsc", "hit_now")
-    _vel_tracker = Alias("_obsc", "vel_tracker")
-    _obs_t = Alias("_obsc", "obs_t")
     _detour_side = Alias("_obsc", "detour_side")
     _v_now = Alias("_obsc", "v_now")
     _blocked_t = Alias("_obsc", "blocked_t")
     _stuck_t = Alias("_obsc", "stuck_t")
     _brake_hold = Alias("_obsc", "brake_hold")
-    _prev_obs = Alias("_obsc", "prev_obs")
-    _obs = Alias("_obsc", "obs")
 
     # 経路から作って使い回す物（`RouteCache`）
     _sight = Alias("_routec", "sight")
@@ -1193,29 +1136,6 @@ class Slam2dRaceLine(Planner):
     _map_dirty = Alias("_mappubc", "map_dirty")
     _map_ver = Alias("_mappubc", "map_ver")
 
-    # 学習を走行へつなぐ状態（`GripState`）
-    _us_saved = Alias("_gripc", "us_saved")
-    _grip_on = Alias("_gripc", "grip_on")
-    _grip_name = Alias("_gripc", "grip_name")
-    _grip_gate = Alias("_gripc", "grip_gate")
-    _grip_gate_t = Alias("_gripc", "grip_gate_t")
-    _grip_ax = Alias("_gripc", "grip_ax")
-    _grip_u = Alias("_gripc", "grip_u")
-    _grip_catch = Alias("_gripc", "grip_catch")
-    _grip_vp = Alias("_gripc", "grip_vp")
-    _grip_quiet_ns = Alias("_gripc", "grip_quiet_ns")
-    _grip_quiet_why = Alias("_gripc", "grip_quiet_why")
-    _grip_sat_ns = Alias("_gripc", "grip_sat_ns")
-    _grip_sat_cross = Alias("_gripc", "grip_sat_cross")
-    _grip_cache = Alias("_gripc", "grip_cache")
-    _grip_hold_cap = Alias("_gripc", "grip_hold_cap")
-    _grip_plain = Alias("_gripc", "grip_plain")
-    _grip_ver = Alias("_gripc", "grip_ver")
-    _grip_tok = Alias("_gripc", "grip_tok")
-    _grip_capped = Alias("_gripc", "grip_capped")
-    _grip_saved = Alias("_gripc", "grip_saved")
-    _grip_save_t = Alias("_gripc", "grip_save_t")
-
     def __init__(self) -> None:
         #: 状態の部品（上の `Alias` の行き先）。`reset()` より先に作る
         self._lapc = LapCounter()
@@ -1223,14 +1143,16 @@ class Slam2dRaceLine(Planner):
         self._avoidc = AvoidState()
         self._followc = FollowState()
         self._locc = LocateState()
-        self._watchc = WatchState()
+        #: 走行中の自己位置の見張り（`raceline_watch.py`）
+        self.watch = PoseWatch()
         self._obsc = ObstacleState()
+        #: 障害物の検出（`raceline_obstacles.py`）。確かな障害物は `obstacles.obs`
+        self.obstacles = ObstacleTracker()
         self._routec = RouteCache()
         self._safec = SafetyState()
         self._detourc = DetourState()
         self._linec = LineState()
         self._mappubc = MapPublish()
-        self._gripc = GripState()
         self._last_p: dict[str, float] | None = None
         #: 自動運転に入っているか（`planning_node` が毎周期 `set_engaged` で渡す）。
         #: **入っていない EXPLORE は人のラジコンでの地図作成**として扱う。
@@ -1246,21 +1168,8 @@ class Slam2dRaceLine(Planner):
         #: `_side_margin` の写し: ((経路の xy の id, 内側, 外側), (左の余裕, 右の余裕))
         self._side_cache: tuple | None = None
         self.vehicle = Vehicle.load()
-        #: 横グリップの学習（`nav/grip.py`、`grip_learn` が 1 の間だけ働く）。舵角から出る曲率に
-        #: 掛ける遅れはヨーの応答ぶん（舵そのものの遅れは実舵角に入っている）
-        self._grip = self._grip_make()
-        #: アンダーステア勾配の学習（`nav/understeer.py`）。遅れはヨーの応答ぶん
-        self._us = UndersteerLearner(
-            self.vehicle.steer_map,
-            lag_s=(2.0 * self.vehicle.yaw_damping / self.vehicle.yaw_natural_freq_rad_s
-                   if self.vehicle.yaw_natural_freq_rad_s > 1e-6 else 0.0),
-            lock=self.vehicle.max_steer * self.vehicle.steer_servo_gain)
-        self._us_saved = (0.0, 0.0)
-        #: 学習を路面の記録から始めたか（`_grip_load_surface`）と、そのときの記録 `(横, 減速, 比)`。
-        #: 記録の値はこの路面で確かめた天井として扱い、その上は試さない
-        #: 計画のラップ [s] と、それを出した `path.v`（`GripLearner` へ渡す）
-        self._grip_plan: tuple = (None, -1.0, 0.0, 0.0)
-        self._grip_on = False
+        #: 走行中の学習（横グリップ・前後の包絡・アンダーステア）の学習器と、それを走行へつなぐ状態（`raceline_grip.py`）
+        self.grip = GripLink(self.vehicle)
         self.ftg = FollowTheGap()
         self.slam = Slam2dNav(resolution=MAP_RES, size_m=MAP_SIZE_M,
                               lidar_x=self.vehicle.lidar_x, lidar_y=self.vehicle.lidar_y,
@@ -1277,8 +1186,9 @@ class Slam2dRaceLine(Planner):
         self._avoidc.reset()
         self._followc.reset()
         self._locc.reset()
-        self._watchc.reset()
+        self.watch.reset()
         self._obsc.reset()
+        self.obstacles.reset()
         self._routec.reset()
         self._safec.reset()
         self._detourc.reset()
@@ -1298,14 +1208,9 @@ class Slam2dRaceLine(Planner):
         self._drop_job("_build_job")
         # 地図の版は向こうの定数で決まる（`MapPublish.map_seq` の注記）
         self._map_seq = -_MAP_EVERY
-        # 学習の状態は、戻す前に今の値を地図の横へ保存する（`_grip_save` は戻す前の地図名・保存済みの鍵を読む）
-        self._grip_save()
-        self._gripc.reset()
-        self._grip.reset()
-        self._us.reset()
-        # 速度の作り直しの鍵に入れる通し番号は戻さず 1 つ進める（分ける前の `getattr(self, "_grip_tok", 0) + 1` と同じ。
-        # 前の走行の鍵と重ならないようにするため）
-        self._grip_tok += 1
+        # 学習の状態は、戻す前に今の値を地図の横へ保存する。速度の作り直しの鍵に入れる通し番号（`GripLink.tok`）は
+        # 戻さず 1 つ進める（前の走行の鍵と重ならないようにするため）
+        self.grip.reset()
 
     def on_vehicle_state(self, vs: VehicleState) -> None:
         """`planning_node`が`vehicle_state`を受けるたびに呼ぶ（100Hz）。
@@ -1316,10 +1221,10 @@ class Slam2dRaceLine(Planner):
         横グリップの学習（`nav/grip.py`）の前兆もここで見る（100Hz）。
         """
         self.slam.on_vehicle_state(vs)
-        if self._grip_on and self.phase == RACE:
-            self._grip_observe(vs)
+        if self.grip.on and self.phase == RACE:
+            self.grip.observe(vs, self.slam.pose_now(vs), self.vehicle)
         if self.phase == RACE:
-            self._us_observe(vs)
+            self.grip.observe_us(vs)
 
     def set_engaged(self, engaged: bool) -> None:
         self._engaged = bool(engaged)
@@ -1429,7 +1334,7 @@ class Slam2dRaceLine(Planner):
         self._line_next = None
         self._submit_line(self._last_p or {s.key: s.default for s in self.params})
         self._speed_key = None            # 速度は今の設定で作り直す（`_retime`）
-        self._grip_load(name)
+        self.grip.load(name)
         self.phase = LOCATE
         self._localizer = None
         self._loc_cands = None
@@ -1442,20 +1347,20 @@ class Slam2dRaceLine(Planner):
         """保存済み地図の学習値だけを消す（GUI の「学習値を消す」）。
 
         `mapstore.clear_grip` は telemetry_node も呼ぶが、**こちらでも消す**。
-        走行中は planner が学習値を持っており、次に `_grip_save()` が走ると
+        走行中は planner が学習値を持っており、次に `grip.save()` が走ると
         消したファイルをそのまま書き戻すため（telemetry_node → `auto/ctrl` →
         ここ、の順は保証されない）。地図・経路・経由点・仕上げた経路の写しには触らない。
 
-        消したあとは `_grip_load(name)` で、その地図を初めて読んだときと同じ状態
-        （同定値、または路面の記録があればそこ）から始め直す。`_grip_name` を
-        いったん空にするのは、`_grip_load` の冒頭の `_grip_save()` に**今の古い値**を
+        消したあとは `grip.load(name)` で、その地図を初めて読んだときと同じ状態
+        （同定値、または路面の記録があればそこ）から始め直す。`grip.name` を
+        いったん空にするのは、`grip.load` の冒頭の `grip.save()` に**今の古い値**を
         書かせないため。
         """
         mapstore.clear_grip(name)
-        if name != self._grip_name:
+        if name != self.grip.name:
             return
-        self._grip_name = ""
-        self._grip_load(name)
+        self.grip.name = ""
+        self.grip.load(name)
 
     def _submit_line(self, p: dict[str, float]) -> None:
         """読み込んだ地図の中心線から、今の設定でラインを引き直す（ワーカーへ投げる）。"""
@@ -1509,8 +1414,8 @@ class Slam2dRaceLine(Planner):
         self._prev_idx = -1
         self._speed_key = None
         self._map_dirty = True
-        self._grip_quiet(self._grip_gate_t, "線を乗り換えた直後")
-        self._grip.new_line()
+        self.grip.quiet(self.grip.gate_t, "線を乗り換えた直後")
+        self.grip.learner.new_line()
 
     def _try_adopt_line(self, vs: VehicleState, p: dict[str, float]) -> None:
         """裏で引き直したラインへ、**乗り移れる場所に来たら**差し替える（RACE 中）。
@@ -1621,20 +1526,20 @@ class Slam2dRaceLine(Planner):
         if self.phase == DONE:
             return self._done(st)
         self._hit_now = False
-        self._watch_blank(scan)
-        self._wd_note = ""
+        self.watch.blank(scan, self._last_vs)
+        self.watch.note = ""
         if self._watch_pose(st, scan, u, p):
             u = u._replace(lost=False)
         st = self._race(st, scan, vs, p, u.lost)
-        if self._wd_note:
-            st.reason = f"{self._wd_note}・{st.reason}"
+        if self.watch.note:
+            st.reason = f"{self.watch.note}・{st.reason}"
         self._record_state(st, p)
         self._signal_step(st)
         # 速度を追従の値より抑えた（障害物・推測航法など）・制動するなら、目標車速のランプは
         # 指定しない（＝STM32 の上限で動かす。プロファイルの緩い傾きのままだと減速が遅れる）
         if st.brake or not st.ready or st.target_speed < self._tick_raw - 1e-6:
-            # 横グリップの前兆で落としている間だけは、落とす速さを指定する（`_grip_cap`）
-            g = self._grip_cap() if self._grip_capped and st.ready and not st.brake else None
+            # 横グリップの前兆で落としている間だけは、落とす速さを指定する（`GripLink.cap`）
+            g = self.grip.cap() if self.grip.capped and st.ready and not st.brake else None
             st.accel_limit = g[1] if g is not None else 0.0
         self._arm_tick(st, p)
         return st
@@ -1653,7 +1558,7 @@ class Slam2dRaceLine(Planner):
                 st.ot_lead_s = round(float(lead.s_lo), 3)
                 st.ot_lead_d = round(0.5 * (float(lead.d_lo) + float(lead.d_hi)), 3)
                 st.ot_lead_u = round(float(lead.u), 3)
-        us = self._us
+        us = self.grip.us
         st.grip = {**st.grip, "us_k": round(us.k, 6), "us_ready": 1.0 if us.ready else 0.0,
                    "us_lock": round(us.a_lock or 0.0, 3)}
 
@@ -1670,7 +1575,7 @@ class Slam2dRaceLine(Planner):
                 or self.phase != RACE):
             return
         # 横グリップの前兆で落とした値は持ち越さない（`tick` が 100Hz の最新の値を直に読む）
-        cap = (st.target_speed if st.target_speed < self._tick_raw - 1e-6 and not self._grip_capped
+        cap = (st.target_speed if st.target_speed < self._tick_raw - 1e-6 and not self.grip.capped
                else math.inf)
         self._tick_ctx = (path, p, cap, self._hint)
 
@@ -1695,7 +1600,7 @@ class Slam2dRaceLine(Planner):
             speed, ramp = sat, 0.0
         if speed > cap:
             speed, ramp = cap, 0.0                 # 抑えた値へは STM32 の上限で向かう
-        g = self._grip_cap()
+        g = self.grip.cap()
         if g is not None and g[0] < speed:
             return pp.steer, g[0], self._ramp(p, g[1])     # 横グリップの前兆（`nav/grip.py`）
         return pp.steer, speed, self._ramp(p, ramp)
@@ -1738,28 +1643,28 @@ class Slam2dRaceLine(Planner):
         kap = float(np.abs(path.kappa[j])) if len(path.kappa) == n else 0.0
         lim = self._lim(p)
         # 横の限界（摩擦円の半径）。学習していればその場所の値、していなければ同定値
-        grip = self._grip_levels(path)
+        grip = self.grip.levels(path)
         grip = grip[1] if grip is not None else None
         a_grip = float(grip[j]) if grip is not None else fixed_grip(p, self.vehicle)
-        if self._grip_on:
+        if self.grip.on:
             if self._ref_acc_src is not path.v:
                 self._ref_acc, self._ref_acc_src = speedctl.path_accel(path), path.v
             if self._ref_k_src is not path.xy:
                 # プロファイルと同じ曲率（`raceline.speed_kappa`）で、計画の横の使い具合を出す
                 self._ref_k, self._ref_k_src = rl_mod.speed_kappa(path.xy, path.closed), path.xy
-            self._grip_ax = float(self._ref_acc[j])
-            self._grip_vp = speedctl._lerp(path.v, pos, path.closed)
+            self.grip.ax = float(self._ref_acc[j])
+            self.grip.vp = speedctl._lerp(path.v, pos, path.closed)
             k_s = float(self._ref_k[j]) if len(self._ref_k) == n else kap
-            self._grip_u = float(path.v[j]) ** 2 * k_s / max(a_grip, 1e-6)
+            self.grip.u = float(path.v[j]) ** 2 * k_s / max(a_grip, 1e-6)
         # 横の使い具合は、線の曲率から出す値と実測（ヨーレート × 車速）の大きい方。線より強く曲がっている
         # （線から外れて戻る・舵の遅れ・リアが出始めた）ときは、実際に使っている横のぶん前へ使える力が減る
         u = max(max(vs.speed, 0.0) ** 2 * kap, abs(float(vs.speed) * float(vs.yaw_rate))) / max(a_grip, 1e-6)
-        if self._grip_on and self._grip.map.acc:
-            a_room = rl_mod.env_at(self._grip.map.acc, u)      # 学習した包絡のその横の使い具合の値
+        if self.grip.on and self.grip.learner.map.acc:
+            a_room = rl_mod.env_at(self.grip.learner.map.acc, u)      # 学習した包絡のその横の使い具合の値
         else:
             a_room = lim.a_accel * math.sqrt(max(0.0, 1.0 - u * u))
-        self._grip_catch = vs.speed < float(path.v[j]) - _CATCH_UP_GAP
-        if self._grip_catch:
+        self.grip.catch = vs.speed < float(path.v[j]) - _CATCH_UP_GAP
+        if self.grip.catch:
             # 車速がプロファイルよりずっと低い（迂回の後・走り出し・減速の後）。今の車速から
             # 摩擦円の中で追いつく速度へ置き換えてから前倒しする（`speedctl.catch_up`）
             local = speedctl.catch_up(path, j, vs.speed, a_accel=lim.a_accel,
@@ -2256,8 +2161,8 @@ class Slam2dRaceLine(Planner):
         self.phase = st.phase = RACE
         self._reloc_race = False
         self._crawl_left = 0.0
-        self._kidnap_suspect = False
-        self._wd_job = None
+        self.watch.kidnap_suspect = False
+        self.watch.job = None
         self._locate_seed = None
         self._locate_seed_r = None
         # クリックのヒントは使い切り（残すと、次に読む別の地図の探索までその周りに絞る）
@@ -2494,7 +2399,7 @@ class Slam2dRaceLine(Planner):
         #   誤る（車間を詰めて試したとき「前方 0.0m に障害物。停止」が出て止まった）
         age = self.slam.age_s(vs)
         if age > 0.0:
-            self._obs = [_advanced(o, age) for o in self._obs]
+            self.obstacles.obs = [_advanced(o, age) for o in self.obstacles.obs]
         ot = self._overtake_step(path, now, vs, p)
         followed = self._avoid_path or self._with_sight(path, p)
         pp = self._follow(followed, now, vs, p, cfg, self._hint)
@@ -2549,59 +2454,23 @@ class Slam2dRaceLine(Planner):
 
     def _us_k(self, p: dict[str, float]) -> float:
         """追従の舵の換算に入れるアンダーステア勾配 K [rad/(m/s²)]（`nav/understeer.py`。学習前は保存値か 0）。"""
-        return self._us.k
+        return self.grip.us.k
 
     def _us_note(self, p: dict[str, float]) -> str:
         """reason の注記: 学習したアンダーステア勾配（使っていなければ空）と、MPC を使えなかった理由。"""
         if p["ctrl_mode"] >= 0.5 and self._mpc.fallback:
-            return f"・MPC の代わりに Pure Pursuit（{self._mpc.fallback}）" + self._us_note_k(p)
+            return f"・MPC の代わりに Pure Pursuit（{self._mpc.fallback}）" + self.grip.us_note()
         if p["ctrl_mode"] >= 0.5 and (self._mpc.slip or self._mpc.dkappa):
             # MPC が推定しているモデルに無いずれ（`nav/mpc.py` の外乱オブザーバ）。実機で値を確かめるため
             return (f"・横すべり {math.degrees(self._mpc.slip):+.1f}°・曲がりのずれ {self._mpc.dkappa:+.2f}/m"
-                    + self._us_note_k(p))
-        return self._us_note_k(p)
-
-    def _us_note_k(self, p: dict[str, float]) -> str:
-        us = self._us
-        if us.ready:
-            note = f"・舵の効き K {us.k * 1000:.2f}e-3"
-        elif us.prior:
-            note = f"・舵の効き K {us.prior * 1000:.2f}e-3（保存値）"
-        else:
-            note = ""
-        if us.a_lock is not None:
-            note += f"・舵の上限で横 {us.a_lock:.1f}m/s²"
-        return note
-
-    def _us_observe(self, vs: VehicleState) -> None:
-        """車両状態 1 つぶんをアンダーステアの学習へ渡す（100Hz）。
-
-        **横グリップの学習のゲート（舵が上限・障害物・自己位置の戻り等）は使わない。** K は舵・ヨーレート・
-        車速だけの関係で、自己位置にも経路にも依らない。標本を選ぶのは学習器自身の条件（車速・舵の速さ・
-        残差）だけにする。横グリップのゲートを使うと（`surge_20261106_024246` で確認）、
-        「舵が上限（の直後）」が横加速度のいちばん大きい区間（|a_y| 平均 4.3m/s²、RACE の約 35%）を捨て、
-        アンダーステアが大きい標本ほど落ちる選び方になって K が 1.9e-3 → 0.5e-3 と下がり続けた
-        （同じ記録をゲート無しで通すと約 2.1e-3 で安定）。"""
-        t = vs.t_capture / 1e9
-        self._us.observe(t, float(vs.speed), float(vs.yaw_rate), float(vs.steer_actual),
-                         float(vs.accel[0]) if vs.imu_ok and len(vs.accel) > 0 else None)
-        if not self._grip_on and t - self._grip_save_t > _GRIP_SAVE_S:
-            self._grip_save_t = t
-            self._grip_save()
+                    + self.grip.us_note())
+        return self.grip.us_note()
 
     def _detect_obstacles(self, st: AutoState, scan: Scan, p: dict[str, float]) -> None:
-        """障害物を検出して `self._obs`（2周期続いたもの）と `st.obstacles` に載せる。"""
+        """障害物を検出して `self.obstacles.obs`（2周期続いたもの）と `st.obstacles` に載せる（`ObstacleTracker`）。"""
         g = self.slam.grid
-        base = self.path.xy if self.path is not None else None
-        key = (g.seq, p["obstacle_pad"])
-        if key != self._obs_free_key or base is not self._obs_pad_ref:
-            # 凍結地図では変わらない。毎周期作ると格子全体の膨張で数msかかる
-            self._obs_pad = pad = self._obstacle_pad(p)
-            self._obs_free = obs_mod.free_mask(g, pad)
-            self._obs_near = obs_mod.free_mask(g, obs_mod.near_pad(pad))
-            self._obs_wdist = obs_mod.wall_distance(g)
-            self._obs_free_key, self._obs_pad_ref = key, base
-        pad = self._obs_pad
+        tr = self.obstacles
+        tr.refresh(g, self.path.xy if self.path is not None else None, p)
         pts = self.slam.deskew_scan(scan)
         if len(pts):
             # 車体の外形＋10cm 以内の点は障害物にしない（`body_mask.OBSTACLE_BODY_EXTRA_M`）
@@ -2609,50 +2478,14 @@ class Slam2dRaceLine(Planner):
             if not keep.all():
                 # `Points.__len__` が点の数を返すので `_replace` は使えない（NamedTuple の作り直しが長さを見る）
                 pts = type(pts)(pts.x[keep], pts.y[keep], pts.hit[keep], pts.t_ref_ns, pts.corrected)
-        now = obs_mod.detect(g, pts, self.slam.pose,
-                             wall_pad=pad, free=self._obs_free, near=self._obs_near, wall_dist=self._obs_wdist,
-                             behind=self.slam.behind_wall)
-        self._obs_t += self._dt
-        # 確かな物を 1 周期見落としたら、追跡が予測の位置で埋める（`obstacles._COAST_S`。LD06 の継ぎ目を方位が越えた周）
-        now = self._vel_tracker.update(self._obs_t, now)
-        self._obs = obs_mod.confirm(now, self._prev_obs)
-        # ★ すぐ近く（今の速度で止まれる距離＋0.6m 以内）に出た物は、2周期目を待たずに扱う。
-        #   見通しの悪いコーナーの先の障害物は、見えた時点でもう 1m も無い。確認を待つ 0.1s の間に
-        #   1.8m/s で 18cm 進み、止まり切れずに当たった（sim.bench の toyota）。
-        #   近い物は点が多く（`min_points` は距離によらない）、単発のノイズで出ることは少ない
+        # すぐ近く（今の速度で止まれる距離＋0.6m 以内）に出た物は 2 周期目を待たずに扱う（`ObstacleTracker.detect`）
+        near = None
         if p["obstacle_avoid"] > 0 or p["obstacle_stop"] > 0:
             v = abs(self._v_now)
             near = v * v / (2.0 * max(self._lim(p).a_brake, 0.1)) + v * self._lim(p).react_s \
                 + self.vehicle.front_overhang + 0.6
-            px, py = self.slam.pose.x, self.slam.pose.y
-            for o in now:
-                if (math.hypot(o.x - px, o.y - py) - o.r <= near
-                        and not any(o is c for c in self._obs)):
-                    self._obs.append(o)
-        self._prev_obs = now
-        st.obstacles = [v for o in self._obs for v in (o.x, o.y, o.r)]
-
-    def _obstacle_pad(self, p: dict[str, float]) -> float:
-        """実際に使う「壁の近くを無視する幅」[m]: 設定 `obstacle_pad` を、経路が壁にいちばん寄る所の
-        壁までの距離まで詰めたもの（`_OBS_PAD_MIN` より下へは詰めない）。
-
-        ★ ラインは頂点で壁から「車体半幅＋`line_margin`」（0.08 なら 17cm）を通る。無視する幅が
-        それより大きいと、**経路の真上に置かれた物**の点がすべて無視する帯に落ち、足元の帯へ入る
-        まで見つからない。実機（`obstacle_pad` 0.25・経路から壁まで 最小 15cm）で、
-        壁から 19cm に立った人の脚が 1.7m 手前から毎周 4〜9 点写っていたのに候補にならず、
-        2.3m/s のまま 0.4m 手前まで来た。同じ記録を通し直すと、0.15 なら 1.8m 手前で見つかる
-        （障害物の無い 654 周期の誤検出は 0 のまま）。
-        """
-        pad = float(p["obstacle_pad"])
-        if self.path is None or pad <= _OBS_PAD_MIN:
-            return pad
-        g = self.slam.grid
-        col, row = g.to_cell(self.path.xy[:, 0], self.path.xy[:, 1])
-        ok = g.inside(col, row)
-        if not ok.any():
-            return pad
-        dist = obs_mod.wall_distance(g)
-        return min(pad, max(_OBS_PAD_MIN, float(dist[row[ok], col[ok]].min())))
+        tr.detect(g, pts, self.slam.pose, self.slam.behind_wall, self._dt, near)
+        st.obstacles = [v for o in tr.obs for v in (o.x, o.y, o.r)]
 
     def _blocking(self, path: rl_mod.RaceLine, index: int, vs: VehicleState,
                   p: dict[str, float]) -> tuple[obs_mod.Obstacle | None, float]:
@@ -2668,11 +2501,11 @@ class Slam2dRaceLine(Planner):
         n = len(path)
         step = path.length / (n if path.closed else max(1, n - 1))
         hit, dist = obs_mod.blocking(
-            self._obs, path.xy, index,
+            self.obstacles.obs, path.xy, index,
             half_width=self.vehicle.half_width + p["line_margin"],
             ahead_m=ahead + self.vehicle.front_overhang,
             step=step, skip_m=self.vehicle.front_overhang, closed=path.closed)
-        if hit is None and self._obs and (p["obstacle_avoid"] > 0 or p["obstacle_stop"] > 0):
+        if hit is None and self.obstacles.obs and (p["obstacle_avoid"] > 0 or p["obstacle_stop"] > 0):
             hit = self._near_hit(path, index, step)
             if hit is not None:
                 dist = self.vehicle.front_overhang
@@ -2694,7 +2527,7 @@ class Slam2dRaceLine(Planner):
         if len(idx) < 2:
             return None
         xy = path.xy[idx]
-        for o in self._obs:
+        for o in self.obstacles.obs:
             if self._clear_of(xy, o) < _NEAR_CLEAR:
                 return o
         return None
@@ -2857,7 +2690,7 @@ class Slam2dRaceLine(Planner):
             return None
         self._ot_rebase(path)
         mine = self._avoid is not None and self._avoid_how == "追い抜き"
-        if not self._obs and not mine:
+        if not self.obstacles.obs and not mine:
             self._ot_prev = None
             self._ot_status, self._ot_lead = "clear", None
             return ot_mod.OvertakeResult("clear", None, None, [], None, 0, "")
@@ -2874,7 +2707,7 @@ class Slam2dRaceLine(Planner):
         cfg = replace(cfg, env=kw.get("env"), a_accel=float(kw.get("a_accel", lim.a_accel)),
                       a_brake=float(kw.get("a_brake", lim.a_brake)))
         res = ot_mod.plan(path, idx, pose, float(vs.speed), base.v, a_lat, self._avoid_room(path, p),
-                          list(self._obs), cfg, prev=self._ot_prev if mine else None,
+                          list(self.obstacles.obs), cfg, prev=self._ot_prev if mine else None,
                           s_cum=self._ot_scum, a_grip=kw.get("a_grip"))
         status = self._ot_apply(path, idx, res, mine, p)
         self._ot_status, self._ot_lead = status, res.lead
@@ -2970,7 +2803,7 @@ class Slam2dRaceLine(Planner):
         ★ 重心＋半径の円（`obs_mod.blocking`）で見ると、斜め後ろから見た車は半径が 20cm 近くに
         なり、横へ出終わって並んでいる最中も「線の上」と出て、車間の上限で止まった（sim.bench --mover）。
         """
-        moving = [o for o in self._obs if o.speed >= obs_mod.MOVING_MIN_SPEED and o.pts is not None]
+        moving = [o for o in self.obstacles.obs if o.speed >= obs_mod.MOVING_MIN_SPEED and o.pts is not None]
         if not moving:
             return None
         v = max(vs.speed, 0.0)
@@ -3015,7 +2848,7 @@ class Slam2dRaceLine(Planner):
         base = body.clearance(path.xy[ext])
         if bool((wall < np.minimum(p["avoid_clear"], base - 0.02)).any()):
             return f"壁{float(wall.min()) * 100:.0f}cm"
-        for o in self._obs:
+        for o in self.obstacles.obs:
             if o.pts is not None:
                 c = av_mod.clearance_to_points(wxy, self._footprint(), o.pts)
                 if c < p["avoid_clear"]:
@@ -3035,7 +2868,7 @@ class Slam2dRaceLine(Planner):
             return ot.lead.src, ot.lead.s_lo
         # ★ 並んでいる相手で「通れない」と出ても止まらない（止まると、避けない相手に当てられる）。
         #   車体のすぐ前で当たる物だけを見る
-        if not self._obs:
+        if not self.obstacles.obs:
             return None, math.inf
         n = len(followed)
         step = followed.length / max(n, 1)
@@ -3098,7 +2931,7 @@ class Slam2dRaceLine(Planner):
         key = (self._skey(p), p["obstacle_avoid"] > 0, p["obstacle_stop"] > 0, p["sight_use"],
                self.slam.grid.seq)
         if self._sighted_src is not path or self._sighted_key != key:
-            hold = self._grip_hold(path)
+            hold = self.grip.hold(path)
             if hold is not None:
                 cap = np.minimum(cap, hold)
             self._sighted = self._timed(path, p, cap)
@@ -3341,74 +3174,40 @@ class Slam2dRaceLine(Planner):
 
     # ── 自己位置の見張り（誤った姿勢への貼り付き・車を動かされた） ──
 
-    def _watch_blank(self, scan: Scan) -> None:
-        """何も見えない点群（持ち上げた・覆った）を数える。見えたまま見失ったのと区別する（`_localization_ok`）。"""
-        n = int(np.count_nonzero(np.asarray(scan.dist, dtype=np.float64) > 0.0))
-        if n < _BLANK_POINTS:
-            self._kidnap_suspect = True
-        # 実機で手に持つと、LiDAR は傾いて床や天井を拾うので空にはならない。車体の傾きで見る
-        vs = self._last_vs
-        tilted = vs is not None and max(abs(vs.pitch), abs(vs.roll)) > _TILT_RAD
-        self._tilt_n = self._tilt_n + 1 if tilted else 0
-        if self._tilt_n >= _TILT_CYCLES:
-            self._kidnap_suspect = True
+    def _global_matcher(self):
+        """今の地図の分枝限定法の前処理（`globalmatch.GlobalMatcher`。LOCATE と共用、地図の版が変わったら作り直す）。"""
+        g = self.slam.grid
+        if self._gmatch is None or self._gmatch.seq != g.seq:
+            self._gmatch = gm_mod.GlobalMatcher(g)
+        return self._gmatch
 
     def _watch_pose(self, st: AutoState, scan: Scan, u, p: dict[str, float]) -> bool:
         """走行中に全域の探索（分枝限定法）で今の姿勢を照らし合わせ、はっきり良い別の姿勢があれば乗り換える。
 
         ★ 凍結地図の追跡は、合わない点を「地図に無い物」として外すので、離れた所へ置き直されると残りの点で
         **誤った姿勢に貼り付き**、見失いにならないまま走り続けた（`sim.bench --place`、2026-11-19 の基準値で
-        3 件とも戻らず）。疑わしいとき（外した点が多い・一致度が低い・見失い）と `_WD_PERIOD_S` ごとに、
-        点群 1 つを `_WD_CHUNKS` 周期に分けて全域で探し、その点群の時刻の姿勢と比べる。乗り換えたら True。
+        3 件とも戻らず）。いつ探すかと粗い候補の選別は `PoseWatch.search`。ここでは候補を LOCATE と同じ尺度で
+        今の姿勢と比べ、乗り換えるなら姿勢を入れ直す。乗り換えたら True。
         """
+        w = self.watch
         if not gm_mod.available() or self.phase != RACE:
-            self._wd_job = None
+            w.job = None
             return False
-        self._wd_since += self._dt
-        job = self._wd_job
-        if job is None:
-            suspicious = (u.lost or u.score < p["min_score"] + 0.1 or self.slam.filter_doubt
-                          or self.slam.dropped_ratio > _WD_DROPPED)
-            if not (suspicious or self._wd_since >= _WD_PERIOD_S):
-                return False
-            g = self.slam.grid
-            if self._gmatch is None or self._gmatch.seq != g.seq:
-                self._gmatch = gm_mod.GlobalMatcher(g)
-            pts = self.slam.deskew_scan(scan)
-            self._wd_pts, self._wd_pose0 = pts, tuple(self.slam.pose)
-            # 乗り換えるのは今の姿勢より得点が高い候補だけなので、今の姿勢の得点を下限にする（枝刈りが早く効く）
-            floor = max(_LOCATE_MIN_SCORE_BB, self._gmatch.score_at(pts, self._wd_pose0))
-            self._wd_job = self._gmatch.begin(pts, LOCATE_CANDIDATES, chunks=_WD_CHUNKS, min_score=floor)
-            self._wd_since = 0.0
+        found = w.search(self.slam, scan, u, p["min_score"], self._dt, self._global_matcher,
+                         LOCATE_CANDIDATES, _LOCATE_MIN_SCORE_BB)
+        if found is None:
             return False
-        if not job.step():
-            return False
-        self._wd_job = None
-        cands = job.result()
-        if not cands:
-            return False
-        best = cands[0]
-        x0, y0, yaw0 = self._wd_pose0
-        near = (math.hypot(best.x - x0, best.y - y0) <= _WD_SAME_M
-                and abs(math.atan2(math.sin(best.yaw - yaw0), math.cos(best.yaw - yaw0))) <= _WD_SAME_RAD)
-        if near or best.score < _WD_MIN_SCORE:
-            return False
-        cur = self._gmatch.score_at(self._wd_pts, self._wd_pose0)
-        others = [c for c in cands[1:] if math.hypot(c.x - best.x, c.y - best.y) > _WD_OTHER_M
-                  or abs(math.atan2(math.sin(c.yaw - best.yaw), math.cos(c.yaw - best.yaw))) > _WD_OTHER_RAD]
-        if cur >= _WD_SWITCH_RATIO * best.score or (others and others[0].score >= _WD_UNIQUE_RATIO * best.score):
-            return False
+        best, cur = found
+        x0, y0, yaw0 = w.pose0
         # 仕上げて、LOCATE と同じ尺度（`pick_locate`、全点が地図に乗るか）で今の姿勢と比べる。今の姿勢も同じ窓で
         # 仕上げる（追跡の姿勢は少しずれていることがあり、そのままだと不利に比べてしまう）
         win = {"trans": gm_mod.REFINE_TRANS, "rot": gm_mod.REFINE_ROT}
-        ref = self.slam.refine(self._wd_pts, Pose2D(best.x, best.y, best.yaw), **win)
-        ref_cur = self.slam.refine(self._wd_pts, Pose2D(x0, y0, yaw0), **win)
+        ref = self.slam.refine(w.pts, Pose2D(best.x, best.y, best.yaw), **win)
+        ref_cur = self.slam.refine(w.pts, Pose2D(x0, y0, yaw0), **win)
         if ref is None or ref.inlier < p["min_score"]:
             return False
-        g = self.slam.grid
-        if self._wd_scorer_seq != g.seq:
-            self._wd_scorer, self._wd_scorer_seq = LocateScorer(g), g.seq
-        scored = [(locate_score(r), locate_score_robust(self._wd_scorer.fit(self._wd_pts, r.pose, self.slam.lidar_xy)), r)
+        scorer = w.scorer_for(self.slam.grid)
+        scored = [(locate_score(r), locate_score_robust(scorer.fit(w.pts, r.pose, self.slam.lidar_xy)), r)
                   for r in (ref, ref_cur) if r is not None]
         pick, _why = pick_locate(scored)
         if pick is not ref:
@@ -3421,11 +3220,11 @@ class Slam2dRaceLine(Planner):
         bx, by, byaw = ref.pose
         cb, sb = math.cos(byaw), math.sin(byaw)
         self.slam.set_pose(bx + cb * dx - sb * dy, by + sb * dx + cb * dy, byaw + dyaw)
-        self.wd_switches += 1
+        w.switches += 1
         self._begin_race(st)
         st.pose_x, st.pose_y, st.pose_yaw = self.slam.pose
-        self._wd_note = (f"自己位置を全域の探索で直した（{math.hypot(bx - x0, by - y0):.1f}m 離れた姿勢へ。"
-                         f"得点 {cur:.2f} → {best.score:.2f}）")
+        w.note = (f"自己位置を全域の探索で直した（{math.hypot(bx - x0, by - y0):.1f}m 離れた姿勢へ。"
+                  f"得点 {cur:.2f} → {best.score:.2f}）")
         return True
 
     def _localization_ok(self, st: AutoState, lost: bool, p: dict[str, float]) -> bool | None:
@@ -3436,11 +3235,11 @@ class Slam2dRaceLine(Planner):
         別の部屋が一瞬見えただけで急停止する。経路に乗る前（自己位置の復元直後）は続行しない。
         """
         if not (lost or st.match_score < p["min_score"]):
-            self._kidnap_suspect = False
+            self.watch.kidnap_suspect = False
             if self._coast_t > 0.0:
                 # 見失いから戻った周期は、自己位置が最大で探し直しの幅（数十cm）跳ぶ。直後の横偏差を
                 # 横グリップの前兆（線から外れた）と取り違えない
-                self._grip_quiet(self._grip_gate_t, "自己位置が戻った直後")
+                self.grip.quiet(self.grip.gate_t, "自己位置が戻った直後")
             self._coast_t = 0.0
             self._lost_still_t = 0.0
             return False
@@ -3448,7 +3247,7 @@ class Slam2dRaceLine(Planner):
         # ★ 何も見えない点群（持ち上げられた）の後の見失いは、車を置き直された疑い。推測航法の姿勢は当てに
         #   ならないので続行せず止まって探す（基準値では続行の 1.5 秒で壁に当たっていた）
         if (self._joined and p["coast_s"] > 0.0 and self._coast_t <= p["coast_s"]
-                and not self._kidnap_suspect):
+                and not self.watch.kidnap_suspect):
             return True
         st.reason = (f"自己位置が信用できない（一致度 {st.match_score:.2f} < "
                      f"{p['min_score']:.2f}"
@@ -3473,7 +3272,7 @@ class Slam2dRaceLine(Planner):
         （`globalmatch`）なら数周期で終わるので、種の周りに絞らない（置き直された車は種から遠い）。"""
         self._lost_still_t = 0.0
         self._coast_t = 0.0
-        self._kidnap_suspect = False
+        self.watch.kidnap_suspect = False
         self._reloc_race = True
         if gm_mod.available():
             self._locate_pose = tuple(self.slam.pose)
@@ -3558,24 +3357,24 @@ class Slam2dRaceLine(Planner):
         key = self._skey(p)
         if key == self._speed_key or self.path is None:
             return
-        self.path = self._timed(self.path, p, self._grip_hold(self.path))
+        self.path = self._timed(self.path, p, self.grip.hold(self.path))
         self._speed_key = key
         self._map_dirty = True
 
     # ── 横グリップの学習（`nav/grip.py`。`slam2d_route` と共通） ──
 
     def _skey(self, p: dict[str, float]) -> tuple:
-        """速度プロファイルを作り直す鍵。学習中は、学習した値の版（`_grip_tok`）も入れる。"""
-        lock = self._lock_a(p)
-        return speed_key(p) + ((self._grip_tok,) if self._grip_on else ()) + ((lock,) if lock is not None else ())
+        """速度プロファイルを作り直す鍵。学習中は、学習した値の版（`GripLink.tok`）も入れる。"""
+        lock = self.grip.lock_a()
+        return speed_key(p) + ((self.grip.tok,) if self.grip.on else ()) + ((lock,) if lock is not None else ())
 
     def _spd(self, p: dict[str, float], path: rl_mod.RaceLine) -> dict:
         """`path` に速度を付ける設定（`speed_kwargs`）。学習中は点ごとの横の限界と、学習した
         加速・減速の上限を通す。"""
-        lv = self._grip_levels(path)
+        lv = self.grip.levels(path)
         if lv is None:
             return speed_kwargs(p, self.vehicle)
-        m = self._grip.map
+        m = self.grip.learner.map
         # 前後の上限は、横の使い具合ごとの包絡（実測から学習した g-g 図、`grip.LongLearner`）
         return speed_kwargs(p, self.vehicle, dict(a_lat=lv[0], a_grip=lv[1], a_accel=m.accel,
                                                   a_brake=m.decel, env=(tuple(m.acc), tuple(m.dec))))
@@ -3584,14 +3383,9 @@ class Slam2dRaceLine(Planner):
                v_cap: np.ndarray | None = None) -> rl_mod.RaceLine:
         """周回の経路に今の設定と学習値で速度を付ける。舵が上限になる所は `lock_speed_cap` で抑える。"""
         rl = self._lock_capped(path, p, v_cap)
-        # `_grip_begin` が「足元は前の速度のまま」の上限に使う
-        self._grip_plain = (path.xy, rl.v)
+        # `GripLink.begin` が「足元は前の速度のまま」の上限に使う
+        self.grip.plain = (path.xy, rl.v)
         return rl
-
-    def _lock_a(self, p: dict[str, float]) -> float | None:
-        """速度の計画に使う、舵の上限で出せる横加速度（まだ測れていなければ `None`）。鍵に使うので 0.1 刻みに丸める。"""
-        a = self._us.a_lock
-        return None if a is None else round(a, 1)
 
     def _lock_capped(self, path: rl_mod.RaceLine, p: dict[str, float],
                      v_cap: np.ndarray | None, **ends) -> rl_mod.RaceLine:
@@ -3599,142 +3393,46 @@ class Slam2dRaceLine(Planner):
         `v_start`・`v_end`（`retime` へそのまま渡す）。"""
         kw = self._spd(p, path)
         rl = rl_mod.retime(path, v_cap=v_cap, **kw, **ends)
-        cap = lock_speed_cap(path, rl.v, p, self.vehicle, self._lock_a(p), self._us_k(p))
+        cap = lock_speed_cap(path, rl.v, p, self.vehicle, self.grip.lock_a(), self._us_k(p))
         if cap is None:
             return rl
         return rl_mod.retime(path, v_cap=cap if v_cap is None else np.minimum(v_cap, cap), **kw, **ends)
 
-    def _grip_quiet(self, t_ns: int, why: str) -> None:
-        """時刻 `t_ns` から `_GRIP_SWITCH_QUIET_S` のあいだ学習を止める（`_grip_end` のゲート）。"""
-        self._grip_quiet_ns = int(t_ns) + int(_GRIP_SWITCH_QUIET_S * 1e9)
-        self._grip_quiet_why = why
-
-    def _grip_learned(self) -> tuple[float, float, float] | None:
-        """学習した全体の値 `(横, 加速, 減速)` [m/s²]（学習していない・まだ値が無いなら `None`）。"""
-        m = self._grip.map
-        if not self._grip_on or m.level <= 0.0 or m.accel <= 0.0 or m.decel <= 0.0:
-            return None
-        return m.level, m.accel, m.decel
-
-    def _grip_scalar(self) -> dict | None:
-        """`speed_kwargs` の `grip` に渡す全体の値（回避の線の比較用）。"""
-        lv = self._grip_learned()
-        if lv is None:
-            return None
-        return dict(a_lat=lv[0], a_grip=lv[0], a_accel=lv[1], a_brake=lv[2])
-
     def _lim(self, p: dict[str, float]) -> Limits:
         """今の走りの上限（学習中は学習した値）。"""
-        return limits(p, self.vehicle, self._grip_learned())
+        return limits(p, self.vehicle, self.grip.learned())
 
     def _kappa_lim(self, p: dict[str, float]) -> float:
         """今の線が守るべき曲率の上限（`kappa_limit`。ラインを引くときと同じ横の上限・K で測る）。"""
         return kappa_limit(p, self.vehicle, None, self._us_k(p))
-
-    def _grip_levels(self, path: rl_mod.RaceLine) -> tuple[np.ndarray, np.ndarray] | None:
-        """経路の各点の `(求める横加速度, 限界の見積もり)` [m/s²]（学習していなければ `None` = 同定値）。"""
-        if not self._grip_on:
-            return None
-        g = self._grip
-        key = g.ver
-        for ref, k, arr in self._grip_cache:
-            if ref is path.xy and k == key:
-                return arr
-        arr = g.levels(path.xy)
-        self._grip_cache = [(path.xy, key, arr)] + self._grip_cache[:2]
-        return arr
 
     def _grip_tight(self, path: rl_mod.RaceLine, p: dict[str, float]) -> np.ndarray:
         """経路の各点が「曲がり切れない区間」（の前後 0.4m）にあるか（`_tight`）。そこは舵が上限に張り付き、速度に
         関係なく膨らむ。グリップの前兆と取り違えないよう、学習から外す。"""
         return self._tight(path, p)
 
-    def _grip_hold(self, path: rl_mod.RaceLine) -> np.ndarray | None:
-        """学習で上げた直後、車の先の一定距離は前の速度のままにする上限（点ごと。無ければ `None`）。"""
-        h = self._grip_hold_cap
-        return h[1] if h is not None and h[0] is path.xy else None
-
-    def _grip_make(self) -> grip_mod.GripLearner:
-        v = self.vehicle
-        return grip_mod.GripLearner(yaw_wn=v.yaw_natural_freq_rad_s, yaw_zeta=v.yaw_damping)
-
     def _grip_begin(self, vs: VehicleState, p: dict[str, float]) -> None:
-        """周期の初めに学習の設定を渡し、値が変わっていれば速度の作り直しを予約する。
-
-        ★ 上げた速度は車より十分先の点にだけ反映する。上げただけの変更なら、車の先
-        `_GRIP_AHEAD_M`（または `_GRIP_AHEAD_S` 秒ぶん）は今の速度を上限に残し、そこを抜けたら外す。
-        下げる変更は全体へすぐ反映する。
-        """
-        on = p.get("grip_learn", 0) > 0
-        if on != self._grip_on:
-            self._grip_on = on
-            self._grip_hold_cap = None
-            self._grip_ver = (-1, -1)
-        # この先の判断で止まる・抑える場合に備えて、いったん「学習しない」にしておく（`_grip_end`）
-        self._grip_gate = "走行を抑えている"
-        self._grip_gate_t = int(vs.t_capture)
-        self._grip_capped = False
-        if not on:
-            return
-        g = self._grip
-        down_only = p["grip_down_only"] > 0
-        v = self.vehicle
-        g.configure(init_level=p["grip_init"] * v.a_lat_max,
-                    max_level=p["grip_max"],
-                    down_only=down_only)
-        # 安全装置 2（線から外れた）のしきい値も壁からの余裕に合わせる（`_cross_cap` と同じ割合。内外の小さい方）。
-        # 固定の 0.12m は余裕 0.08m より大きく、壁に届いてから働いていた
-        g.cfg.cross_thr = _SAT_CROSS_FRAC * min(wall_margins(p))
-        # 前後の上限の包絡は、校正の値（直線）に既定の形を掛けた所から始め、計画が包絡で決まっている所で実際に出た値に
-        # 合わせる（`grip.LongLearner`）。校正の値は出発点にだけ使う。天井は目標車速のランプの上限
-        # `[safety] cmd_accel_limit_m_s2`（それより上は指令が届かない）
-        g.long.configure(acc_init=v.a_accel_max, dec_init=v.a_decel_max,
-                         acc_max=v.speed_ramp_max_m_s2, dec_max=v.speed_ramp_max_m_s2,
-                         down_only=down_only, loop_tau_s=v.speed_loop_tau_s)
-        path, i = self.path, self._hint
-        n = len(path) if path is not None else 0
-        hold = self._grip_hold_cap
-        ver = (g.ver + g.long.ver, g.ver_down + g.long.ver_down)
-        if ver != self._grip_ver:
-            raised = self._grip_ver[0] >= 0 and ver[1] == self._grip_ver[1]
-            self._grip_ver = ver
-            self._grip_tok += 1
-            self._grip_hold_cap = None
-            if raised and path is not None and path.closed and 0 <= i < n and len(path.v) == n:
-                m = int(max(_GRIP_AHEAD_M, abs(vs.speed) * _GRIP_AHEAD_S) / (path.length / n)) + 1
-                cap = np.full(n, np.inf)
-                idx = (i + np.arange(min(m, n))) % n
-                plain = self._grip_plain
-                src = plain[1] if plain is not None and plain[0] is path.xy and len(plain[1]) == n \
-                    else path.v
-                cap[idx] = src[idx]
-                self._grip_hold_cap = (path.xy, cap, i, m)
-            else:
-                g.long.note_change()            # 足元のプロファイルが変わる
-        elif hold is not None and (path is None or hold[0] is not path.xy
-                                   or (i - hold[2]) % max(n, 1) >= hold[3]):
-            self._grip_hold_cap = None          # 窓を抜けた。上限を外して作り直す
-            self._grip_tok += 1
-            g.long.note_change()
+        """周期の初めに学習の設定を渡す（`GripLink.begin`）。安全装置 2（線から外れた）のしきい値は壁からの余裕に
+        合わせる（`_cross_cap` と同じ割合。内外の小さい方）。"""
+        self.grip.begin(vs, p, self.vehicle, _SAT_CROSS_FRAC * min(wall_margins(p)), self.path, self._hint)
 
     def _grip_end(self, st: AutoState, vs: VehicleState, p: dict[str, float],
                   path: rl_mod.RaceLine, pp, hit, coasting: bool, md_note: str) -> str:
-        """この周期が「通常の周回」なら学習を許し、前兆で落とした速度を指令に掛ける。reason の注記を返す。
+        """この周期が「通常の周回」なら学習を許し、前兆で落とした速度を指令に掛ける（`GripLink.end`）。reason の注記を返す。
 
-        学習を止める: 経路に乗るまで・推測航法（自己位置の一致度が低い）・障害物の回避・MD 無応答・
+        学習を止める（門）: 経路に乗るまで・推測航法（自己位置の一致度が低い）・障害物の回避・MD 無応答・
         舵が上限・曲がり切れない区間・見通しで速度を抑えている区間。止まる／制動する周期は
-        `_grip_begin` が入れた「走行を抑えている」のまま。
+        `GripLink.begin` が入れた「走行を抑えている」のまま。
         """
-        if not self._grip_on:
+        gl = self.grip
+        if not gl.on:
             return ""
-        g = self._grip
         i = pp.index
         followed = self._tick_path
         gate = ""
         # 「舵が上限」と、その後の横偏差が戻るまで（`_GRIP_SAT_*`）
         sat = abs(st.target_steer) >= GRIP_STEER_GATE * self.vehicle.max_steer
-        self._grip_sat_ns, self._grip_sat_cross = steer_sat_hold(
-            self._grip_sat_ns, self._grip_sat_cross, sat, abs(pp.cross_track), vs.t_capture)
+        gl.sat_ns, gl.sat_cross = steer_sat_hold(gl.sat_ns, gl.sat_cross, sat, abs(pp.cross_track), vs.t_capture)
         if not self._joined:
             gate = "経路に乗るまで"
         elif coasting:
@@ -3745,153 +3443,16 @@ class Slam2dRaceLine(Planner):
             gate = "MD無応答"
         elif sat:
             gate = "舵が上限"
-        elif self._grip_sat_ns:
+        elif gl.sat_ns:
             gate = "舵が上限の直後"
-        elif vs.t_capture < self._grip_quiet_ns:
-            gate = self._grip_quiet_why or "線を乗り換えた直後"
+        elif vs.t_capture < gl.quiet_ns:
+            gate = gl.quiet_why or "線を乗り換えた直後"
         elif 0 <= i < len(path) and self._grip_tight(path, p)[i]:
             gate = "曲がり切れない区間"
         elif (followed is not None and followed is not path and len(followed) == len(path)
               and 0 <= i < len(path) and followed.v[i] < path.v[i] - 0.02):
             gate = "見通しの上限"
-        self._grip_gate = gate
-        g.observe_cross(0.0 if gate else pp.cross_track)
-        if path.closed and len(path.v) == len(path):
-            # 計画のラップ（減速を試す形を重ねる前の速度で）と、横の上限だけを学習の「比べる相手」へ
-            # 戻したときのラップ。加速・減速が変わって縮んだぶんを、横を上げた効果と分ける
-            plain = self._grip_plain
-            v = plain[1] if plain is not None and plain[0] is path.xy and len(plain[1]) == len(path) \
-                else path.v
-            ref = g.ref_level
-            if self._grip_plan[0] is not v or self._grip_plan[1] != ref:
-                lap_ref = 0.0
-                if ref > 0.0:
-                    # 横の上限だけを採用済みの段に戻す（前後の包絡は今のまま）
-                    kw = dict(self._spd(p, path))
-                    kw["a_lat"] = kw["a_grip"] = np.full(len(path), max(ref, g.floor))
-                    lap_ref = rl_mod._travel_time(path.xy, rl_mod.retime(path, **kw).v, True)
-                self._grip_plan = (v, ref, rl_mod._travel_time(path.xy, v, True), lap_ref)
-            g.observe_plan(self._grip_plan[2], self._grip_plan[3])
-        t = vs.t_capture / 1e9
-        cap = self._grip_cap()
-        if cap is not None and cap[0] < st.target_speed:
-            st.target_speed, st.accel_limit = cap
-            self._grip_capped = True
-        if t - self._grip_save_t > _GRIP_SAVE_S:
-            self._grip_save_t = t
-            self._grip_save()
-        m = g.map
-        lg = g.long
-        # 記録から判定を追えるように（`AutoState.grip`）。実機では真値が無いので、これが唯一の手がかり
-        st.grip = {
-            "lat": round(m.level, 3), "acc": round(m.accel, 3), "dec": round(m.decel, 3),
-            "v_plan": round(self._grip_vp or 0.0, 3), "a_plan": round(self._grip_ax, 3),
-            "events": len(g.events),
-            "win": lg.windows, "lag_dec": round(float(lg.last), 3),
-            **lg.diag(),
-            # この地図で学習を終えた値（`GripMap.best_*`）から始めたか・その値（0 = まだ無い）
-            "from_best": 1.0 if g.from_best else 0.0,
-            "best_lat": round(m.best_lat, 3),
-            **g.diag(),
-        }
-        last = f"・直近 {g.events[-1]['kind']}" if g.events else ""
-        prior = "・地図の確定値から開始" if g.from_best else ""
-        # 前後は包絡（横の使い具合 0/0.5/1）。u = 0 の点は直線で全開にする所が無いコースでは測れず、出発点のまま残る
-        env = lambda vals: "/".join(f"{x:.2f}" for x in vals)  # noqa: E731
-        return (f"・学習 横 {m.level:.2f}・加速 {env(m.acc)}・減速 {env(m.dec)}m/s²"
-                f"（{g.state(gate)}・前兆 {len(g.events)}回{last}{prior}）")
-
-    def _grip_cap(self) -> tuple[float, float] | None:
-        """前兆で落としている `(目標速度 [m/s], 落とす速さ [m/s²])`。落としていなければ `None`。
-
-        落とす速さを限界の一部に抑えるのは、強く減速するとそのぶん横に使える力が減るため。
-        """
-        g = self._grip
-        if not self._grip_on or g.cap is None:
-            return None
-        return g.cap, max(0.5, g.cfg.cap_decel * g.map.level)
-
-    def _grip_observe(self, vs: VehicleState) -> None:
-        """車両状態 1 つぶんを学習へ渡す（100Hz）。姿勢は車速とジャイロで今へ進めたもの。"""
-        t = int(vs.t_capture)
-        gate = self._grip_gate
-        if not gate and t - self._grip_gate_t > _GRIP_GATE_STALE_NS:
-            gate = "計画が止まっている"
-        g = self._grip
-        x, y, _ = self.slam.pose_now(vs)
-        v = self.vehicle
-        kappa = math.tan(v.steer_map.effective(vs.steer_actual)) / v.wheelbase
-        # 追いつく途中（`speedctl.catch_up`）は、計画の加速度ではなく今の車速から届く速度を指令して
-        # いる。加速・減速の測定には使わない（横は見る）
-        g.observe(t / 1e9, x, y, vs.speed, vs.yaw_rate, kappa, a_x=self._grip_ax, gate=gate,
-                  tc_active=vs.tc_active, v_plan=self._grip_vp,
-                  long_gate="追いつく途中" if self._grip_catch else "", u_plan=self._grip_u,
-                  a_y=float(vs.accel[1]) if vs.imu_ok and len(vs.accel) > 1 else None)
-
-    def _grip_load(self, name: str) -> None:
-        """地図 `name` の横に保存した学習値を読む（無ければ初期値から）。地図をまたぐ記録は持たない。"""
-        self._grip_save()
-        g = self._grip
-        g.reset()
-        self._grip_name = name
-        self._grip_cache = []
-        self._grip_hold_cap = None
-        self._grip_ver = (-1, -1)
-        self._grip_tok += 1
-        self._grip_saved = (0, 0.0)
-        self._us.reset()
-        self._us_saved = (0.0, 0.0)
-        text = mapstore.load_grip(name)
-        if not text:
-            return                              # 新しい地図は同定値 × `grip_init` から学習する
-        try:
-            m = grip_mod.GripMap.from_json(text)
-            g.load(m)
-            # アンダーステア勾配は保存した値から（推定が使えるようになるまではこのまま）
-            self._us.reset(prior=m.understeer, lock_prior=m.lock_ay)
-            self._us_saved = (m.understeer, m.lock_ay)
-        except (ValueError, TypeError, KeyError):
-            pass                                # 壊れた・古い形式。初期値から学習し直す
-
-    def _grip_save(self) -> None:
-        """学習した値を地図の横へ書く（学習器が保存に値すると言い（`worth_saving`）、前回から
-        変わっているときだけ）。"""
-        g = getattr(self, "_grip", None)
-        name = getattr(self, "_grip_name", "")
-        if g is None or not name:
-            return
-        g.mark_best()
-        us = self._us
-        if us.ready:
-            g.map.understeer, g.map.understeer_s = us.k, us.strong_s
-        lock_ay = us.a_lock or 0.0
-        g.map.lock_ay = lock_ay
-        us_now = (us.k if us.ready else self._us_saved[0], lock_ay)
-        us_new = abs(us_now[0] - self._us_saved[0]) > 1e-4 or abs(us_now[1] - self._us_saved[1]) > 0.01
-        if not g.worth_saving():
-            if us_new:
-                # 横グリップは保存する段階でない（読み込んだ値を `back_off` 倍した途中など）。ファイルの K・`a_lock` だけを書き換える
-                self._us_saved = us_now
-                try:
-                    text = mapstore.load_grip(name)
-                    m = grip_mod.GripMap.from_json(text) if text else grip_mod.GripMap()
-                    m.understeer, m.understeer_s = g.map.understeer, g.map.understeer_s
-                    m.lock_ay = lock_ay
-                    mapstore.save_grip(name, m.to_json())
-                except (OSError, ValueError):
-                    pass
-            return
-        m = g.map
-        self._us_saved = us_now
-        key = (g.ver + g.long.ver, m.best_lat, tuple(m.best_acc), tuple(m.best_dec), round(m.understeer, 5),
-               round(m.lock_ay, 2))
-        if key == self._grip_saved:
-            return
-        self._grip_saved = key
-        try:
-            mapstore.save_grip(name, g.map.to_json())
-        except OSError:
-            pass
+        return gl.end(st, vs, path, pp.cross_track, gate, lambda: self._spd(p, path))
 
     # ── 経路に乗る・外れたら乗り直す（`slam2d_route` と共通） ──
 
@@ -3958,7 +3519,7 @@ class Slam2dRaceLine(Planner):
         # `_job`・`_stop_job` は `slam2d_route`
         for name in ("_line_job", "_build_job", "_job", "_stop_job"):
             self._drop_job(name)
-        self._grip_save()
+        self.grip.save()
 
     # ── GUI へ渡す重い状態 ──
 

@@ -269,7 +269,7 @@ class TestRecordState(unittest.TestCase):
     def _planner(self, status, lead):
         from types import SimpleNamespace
         us = SimpleNamespace(k=0.0021, ready=True, a_lock=4.8)
-        return SimpleNamespace(_ot_status=status, _ot_lead=lead, _avoid_ms=3.456, _us=us)
+        return SimpleNamespace(_ot_status=status, _ot_lead=lead, _avoid_ms=3.456, grip=SimpleNamespace(us=us))
 
     def test_overtake_and_understeer_are_recorded(self):
         from raspi.auto.slam2d_raceline import Slam2dRaceLine

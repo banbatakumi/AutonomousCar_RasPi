@@ -1067,8 +1067,8 @@ class Slam2dRoute(Slam2dRaceLine):
             # 障害物を避けている間も乗り換えない（避ける経路の元が変わって外れる）
             sw = self._switch.step(tuple(pose), vs.speed, tol=SWITCH_TOL, a_brake=self._lim(p).a_brake)
             if sw.switched:
-                self._grip_quiet(int(vs.t_capture), "線を乗り換えた直後")
-                self._grip.new_line()
+                self.grip.quiet(int(vs.t_capture), "線を乗り換えた直後")
+                self.grip.learner.new_line()
                 self._hint = sw.hint
                 self._prev_idx = -1
                 self._map_dirty = True
@@ -1130,12 +1130,12 @@ class Slam2dRoute(Slam2dRaceLine):
         向かう開いた経路は、始点・終点の速度の条件があるので付け直さない。
         """
         # 舵の上限で出せる横加速度を学んだら、横グリップを学習していなくても付け直す（`lock_speed_cap`）
-        if not (self._grip_on or self._lock_a(p) is not None) or not path.closed:
+        if not (self.grip.on or self.grip.lock_a() is not None) or not path.closed:
             return path
         key = self._skey(p)
         if self._grip_src is not path or self._grip_src_key != key:
             self._grip_src, self._grip_src_key = path, key
-            self._grip_out = self._timed(path, p, self._grip_hold(path))
+            self._grip_out = self._timed(path, p, self.grip.hold(path))
         return self._grip_out
 
     def _maybe_finish(self, pose, vs: VehicleState, p: dict[str, float]) -> None:

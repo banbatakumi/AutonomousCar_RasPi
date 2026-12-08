@@ -844,9 +844,9 @@ class TestPlannerWiring(unittest.TestCase):
         p = {**self.p, "grip_learn": 1.0, "grip_init": 1.0}
         pl._grip_begin(self.vs(), p)
         v0 = self._retimed(p)
-        lv = pl._grip.map.level
-        pl._grip.map.level = 0.8 * lv
-        pl._grip._bump(down=True)
+        lv = pl.grip.learner.map.level
+        pl.grip.learner.map.level = 0.8 * lv
+        pl.grip.learner._bump(down=True)
         v1 = self._retimed(p)
         self.assertLess(v1[150], v0[150] - 0.2)         # コーナーは遅くなる
         np.testing.assert_allclose(v1[150], v0[150] * math.sqrt(0.8), rtol=0.02)
@@ -856,8 +856,8 @@ class TestPlannerWiring(unittest.TestCase):
         pl = self.pl
         p = {**self.p, "grip_learn": 1.0, "grip_init": 0.8}
         v0 = self._retimed(p, hint=140)
-        pl._grip.map.level *= 1.1
-        pl._grip._bump()                        # 上げただけ
+        pl.grip.learner.map.level *= 1.1
+        pl.grip.learner._bump()                        # 上げただけ
         v1 = self._retimed(p, hint=140)
         step = pl.path.length / len(pl.path)
         near = int(1.2 / step)
@@ -866,8 +866,8 @@ class TestPlannerWiring(unittest.TestCase):
         v2 = self._retimed(p, hint=140 + int(3.0 / step))                          # 窓を抜けた
         self.assertGreater(v2[150], v0[150] + 0.05)
         # 下げる変更は足元にもすぐ効く
-        pl._grip.map.level *= 0.8
-        pl._grip._bump(down=True)
+        pl.grip.learner.map.level *= 0.8
+        pl.grip.learner._bump(down=True)
         v3 = self._retimed(p, hint=140)
         self.assertLess(v3[150], v2[150] - 0.1)
 
@@ -875,7 +875,7 @@ class TestPlannerWiring(unittest.TestCase):
         pl = self.pl
         p = {**self.p, "grip_learn": 1.0}
         self._retimed(p)
-        m = pl._grip.map
+        m = pl.grip.learner.map
         self.assertAlmostEqual(pl._lim(p).a_brake, m.decel)
         self.assertAlmostEqual(pl._spd(p, pl.path)["a_brake"], m.decel)
         self.assertEqual(pl._spd(p, pl.path)["a_accel"], m.accel)
@@ -889,19 +889,19 @@ class TestPlannerWiring(unittest.TestCase):
         ms.save_map("m", resolution=0.05, origin_x=0.0, origin_y=0.0,
                     trinary=np.ones((8, 8), dtype=np.uint8), centerline_xy=np.zeros((0, 2)),
                     raceline_xy=np.zeros((0, 2)), raceline_v=np.zeros(0))
-        pl._grip_load("m")
-        g = pl._grip
+        pl.grip.load("m")
+        g = pl.grip.learner
         g.configure(init_level=4.0, max_level=8.0, down_only=False)
-        pl._grip_save()
+        pl.grip.save()
         self.assertEqual(ms.load_grip("m"), "")         # 1 周も測っていない間は保存しない
         g._measured = True
-        pl._grip_save()
+        pl.grip.save()
         self.assertAlmostEqual(json.loads(ms.load_grip("m"))["level"], 4.0)
-        pl._grip_load("m")
-        self.assertAlmostEqual(pl._grip.map.level, 4.0 * pl._grip.cfg.back_off)
+        pl.grip.load("m")
+        self.assertAlmostEqual(pl.grip.learner.map.level, 4.0 * pl.grip.learner.cfg.back_off)
         (ms.MAPS_DIR / "m.grip.json").write_text("{broken")
-        pl._grip_load("m")                      # 壊れていても走れる（初期値から）
-        self.assertEqual(pl._grip.map.level, 0.0)
+        pl.grip.load("m")                      # 壊れていても走れる（初期値から）
+        self.assertEqual(pl.grip.learner.map.level, 0.0)
 
     def _new_map(self, name):
         self.mapstore.save_map(name, resolution=0.05, origin_x=0.0, origin_y=0.0,
@@ -912,48 +912,48 @@ class TestPlannerWiring(unittest.TestCase):
         """学習値は地図の横にしか置かない。別の地図で学習した値も、車・床の記録も、新しい地図へは持ち込まない。"""
         pl, ms = self.pl, self.mapstore
         self._new_map("a")
-        pl._grip_load("a")
-        g = pl._grip
+        pl.grip.load("a")
+        g = pl.grip.learner
         g.configure(init_level=3.5, max_level=8.0, down_only=False)
         g.long.configure(acc_init=3.0, dec_init=1.9, dec_max=4.0, down_only=False)
         g.map.level, g.map.ceil = 5.5, 6.2
         g.map.dec = [3.0, 2.8, 2.0]
         g._measured = True
-        pl._grip_save()
+        pl.grip.save()
         names = {p.name for p in ms.MAPS_DIR.iterdir()}
         self.assertIn("a.grip.json", names)
         self.assertFalse([n for n in names if n.startswith("_")], names)    # 地図に属さない記録は書かない
 
         self._new_map("b")
-        pl._grip_load("b")
-        g = pl._grip
+        pl.grip.load("b")
+        g = pl.grip.learner
         self.assertEqual(g.map.level, 0.0)
         self.assertEqual(g.map.ceil, 0.0)
         g.configure(init_level=3.5, max_level=8.0, down_only=False)
         self.assertAlmostEqual(g.map.level, 3.5)        # 同定値 × grip_init から
 
         # 学習値のある地図に戻れば、その地図の値を使う
-        pl._grip_load("a")
-        self.assertAlmostEqual(pl._grip.map.level, 5.5 * pl._grip.cfg.back_off)
+        pl.grip.load("a")
+        self.assertAlmostEqual(pl.grip.learner.map.level, 5.5 * pl.grip.learner.cfg.back_off)
 
     def test_map_best_values_start_the_next_run_without_probing(self):
         """この地図で学習を終えた値（best）は、次の走行で back_off を掛けずにそのまま使い、探索もしない。"""
         pl, ms = self.pl, self.mapstore
         self._new_map("a")
-        pl._grip_load("a")
-        g = pl._grip
+        pl.grip.load("a")
+        g = pl.grip.learner
         g.configure(init_level=3.5, max_level=8.0, down_only=False)
         g.long.configure(acc_init=3.0, dec_init=1.9, dec_max=3.0, down_only=False)
         g.map.level = 5.96
         g.map.dec = [3.0, 2.8, 2.0]
         g.converged, g._measured = True, True
-        pl._grip_save()
+        pl.grip.save()
         saved = json.loads(ms.load_grip("a"))
         self.assertAlmostEqual(saved["best_lat"], 5.96)
         self.assertEqual(saved["best_dec_env"], [3.0, 2.8, 2.0])
 
-        pl._grip_load("a")
-        g = pl._grip
+        pl.grip.load("a")
+        g = pl.grip.learner
         self.assertTrue(g.from_best)
         self.assertAlmostEqual(g.map.level, 5.96)        # 0.92 倍しない
         self.assertEqual(g.map.dec, [3.0, 2.8, 2.0])
@@ -966,17 +966,17 @@ class TestPlannerWiring(unittest.TestCase):
         """終えた後に安全装置で下げたら、終え直さないまま走行をやめても best は下がっている。"""
         pl, ms = self.pl, self.mapstore
         self._new_map("a")
-        pl._grip_load("a")
-        g = pl._grip
+        pl.grip.load("a")
+        g = pl.grip.learner
         g.configure(init_level=3.5, max_level=8.0, down_only=False)
         g.long.configure(acc_init=3.0, dec_init=1.9, dec_max=3.0, down_only=False)
         g.map.level = 5.96
         g.map.dec = [3.0, 2.8, 2.0]
         g.converged, g._measured = True, True
-        pl._grip_save()
+        pl.grip.save()
         g.converged = False
         g.map.level = 5.6
-        pl._grip_save()
+        pl.grip.save()
         self.assertAlmostEqual(json.loads(ms.load_grip("a"))["best_lat"], 5.6)
 
 if __name__ == "__main__":

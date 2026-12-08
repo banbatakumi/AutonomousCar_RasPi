@@ -13,8 +13,19 @@
   まず置き場所だけを分けた）
 - `Slam2dRaceLine` は分ける前の属性名（`self._lap_idx` など）を `Alias` で部品へつないでいる。
   テスト・`planning_node`・`sim.bench`・`slam2d_route` が使っている名前はそのまま読み書きできる
-- 初期値は分ける前の `reset()` と同じ。毎回作り直していた物（リスト・`VelocityTracker` など）は
-  `default_factory` で毎回作り直す
+- 初期値は分ける前の `reset()` と同じ。毎回作り直していた物（リストなど）は `default_factory` で毎回作り直す
+
+## 状態と判断を一緒に分けたもの（2026-12-08 のコードレビュー VC-1・VC-2）
+
+`Alias` で平坦な名前へ戻すと、全メソッドが全状態に触れられるので分けた効果が薄い。機能のまとまりが閉じている
+ものは、状態と判断をまとめて別のクラスへ移し、`Alias` を消して持ち主から明示的に触るようにした:
+
+- 走行中の学習（横グリップ・前後の包絡・アンダーステア）→ `raceline_grip.GripLink`（`self.grip`）
+- 走行中の自己位置の見張り → `raceline_watch.PoseWatch`（`self.watch`）
+- 障害物の検出 → `raceline_obstacles.ObstacleTracker`（`self.obstacles`）
+
+ここに残った部品は、LOCATE・RACE・追い抜き・Hybrid A*・`slam2d_route` の多くのメソッドが読み書きしており、
+まだ `Alias` でつないでいる。
 - ワーカーの計算（`*_job`）は部品の `reset()` では消さない。消す前に取り消す（`Future.cancel`）必要が
   あるので、`Slam2dRaceLine.reset()` が先に `_drop_job` で取り消してから部品を戻す
 """
@@ -39,8 +50,8 @@ if TYPE_CHECKING:
     from ..msgs.types import AutoMap
     from .park_to_point import ParkToPoint
 
-__all__ = ["Alias", "AvoidState", "DetourState", "FollowState", "GripState", "LapCounter", "LineState",
-           "LocateState", "MapPublish", "MapState", "ObstacleState", "RouteCache", "SafetyState", "WatchState"]
+__all__ = ["Alias", "AvoidState", "DetourState", "FollowState", "LapCounter", "LineState",
+           "LocateState", "MapPublish", "MapState", "ObstacleState", "RouteCache", "SafetyState"]
 
 
 class Alias:
@@ -209,50 +220,20 @@ class LocateState(_Part):
     locate_pose: tuple[float, float, float] | None = None
     #: `on_disengage` の種の周りを探す半径 [m]。解いてから止まるまでに転がる分（None = 既定）
     locate_seed_r: float | None = None
-
-
-@dataclass
-class WatchState(_Part):
-    """走行中の自己位置の見張り（全域の照合で取り違えを直す `_watch_pose`・傾き・見失いからの這い進み）の状態。"""
-
+    #: 自己位置の探索が細かい段に入っているか（`_locate`）
+    loc_fine: bool = False
     #: 走行中に見失って特定し直した（再特定の後の RACE）
     reloc_race: bool = False
     #: 見失った後、止まらずに這って進んでよい残りの距離 [m]
     crawl_left: float = 0.0
-    #: 連れ去り（持ち上げて置き直された）の疑い
-    kidnap_suspect: bool = False
-    #: 車体の傾きが続いた周期数
-    tilt_n: int = 0
-    #: 全域の照合の計算（`globalmatch.MatchJob`）と、前に始めてからの経過 [s]
-    wd_job: object | None = None
-    wd_since: float = 0.0
-    #: 全域の照合の候補の採点器と、その地図の版
-    wd_scorer: object | None = None
-    wd_scorer_seq: int | None = None
-    #: 全域の照合で姿勢を直した回数（`sim.bench` が読む）と、その注記
-    wd_switches: int = 0
-    wd_note: str = ""
-    #: 自己位置の探索が細かい段に入っているか（`_locate`）
-    loc_fine: bool = False
 
 
 @dataclass
 class ObstacleState(_Part):
-    """障害物の検出と、それで止まる・抜ける判断（`_detect_obstacles`・`_obstacle_response`）の状態。"""
+    """障害物で止まる・抜ける判断（`_obstacle_response`）の状態。検出そのものは `raceline_obstacles.ObstacleTracker`。"""
 
-    #: 障害物の候補にしてよいセル（`obs_mod.free_mask`）と、それを作った (地図の版, 幅)
-    obs_free: np.ndarray | None = None
-    obs_near: np.ndarray | None = None
-    obs_wdist: np.ndarray | None = None
-    obs_free_key: tuple | None = None
-    #: 実際に使っている無視幅（`_obstacle_pad`）と、それを決めた経路
-    obs_pad: float = 0.0
-    obs_pad_ref: np.ndarray | None = None
     #: この周期、前方を塞ぐ障害物を見ているか（`_track`）
     hit_now: bool = False
-    #: 障害物の速度を出す（動く物の予測に使う）
-    vel_tracker: obs_mod.VelocityTracker = field(default_factory=obs_mod.VelocityTracker)
-    obs_t: float = 0.0
     #: Hybrid A* の迂回先の向き（+1=左 -1=右 0=不明）
     detour_side: int = 0
     #: 直近の車速（障害物の「近い」の範囲に使う）
@@ -262,8 +243,6 @@ class ObstacleState(_Part):
     stuck_t: float = 0.0
     #: 障害物で制動してから検出が途切れている時間 [s]（`None` = 制動していない）
     brake_hold: float | None = None
-    prev_obs: list[obs_mod.Obstacle] = field(default_factory=list)
-    obs: list[obs_mod.Obstacle] = field(default_factory=list)
 
 
 @dataclass
@@ -355,48 +334,3 @@ class MapPublish(_Part):
     map_dirty: bool = True
     #: `snapshot()` で `AutoMap` を詰め直した回数
     map_ver: int = 0
-
-
-@dataclass
-class GripState(_Part):
-    """横グリップ・前後・アンダーステアの学習を走行へつなぐ状態（学習器そのものは `_grip`・`_us`）。
-
-    `reset()` の前に持ち主が `_grip_save()` で保存する（読むのはここの `grip_name`・`grip_saved`・`us_saved`）。
-    """
-
-    #: `grip_tok` は戻さない（速度の作り直しの鍵に入れる通し番号。持ち主の `reset()` が 1 つ進める）
-    _keep = ("grip_tok",)
-
-    us_saved: tuple = (0.0, 0.0)
-    grip_on: bool = False
-    #: 読み込んだ地図の名前（学習した横グリップの保存先）
-    grip_name: str = ""
-    #: 学習を止めている理由（空 = 学習してよい）と、それを決めた時刻 [ns]
-    grip_gate: str = "走行していない"
-    grip_gate_t: int = 0
-    #: 今の場所で計画している前後の加速度 [m/s²]（`_speed_cmd`）
-    grip_ax: float = 0.0
-    #: 同じく、計画の横の使い具合（横加速度 ÷ 横の限界。前後の包絡の学習が使う）
-    grip_u: float = 0.0
-    #: 追いつく途中か（`_speed_cmd`）と、プロファイルの速度 [m/s]
-    grip_catch: bool = False
-    grip_vp: float | None = None
-    #: この時刻 [ns] までは学習しない（別の線へ乗り換えた直後。横へ数 cm 跳ぶぶんが前兆に見える）と、その理由
-    grip_quiet_ns: int = 0
-    grip_quiet_why: str = ""
-    #: 「舵が上限」が最後に掛かっていた時刻 [ns]（0 = 「舵が上限の直後」も解けている）と、その間の横偏差の最大 [m]
-    grip_sat_ns: int = 0
-    grip_sat_cross: float = 0.0
-    #: 経路の各点の `(求める横加速度, 限界)`（`_grip_levels`）: [(経路の点, 鍵, 配列の組)]（直近の3本）
-    grip_cache: list[tuple] = field(default_factory=list)
-    #: 上げた速度を車の先にだけ反映するための上限（`_grip_hold`）:
-    #: (経路の点, 点ごとの上限, 窓の始まりの添字, 窓の点の数)
-    grip_hold_cap: tuple | None = None
-    grip_plain: tuple | None = None
-    #: 速度へ反映済みの学習の版 `(ver, ver_down)` と、速度の作り直しの鍵に入れる通し番号
-    grip_ver: tuple = (-1, -1)
-    grip_tok: int = 0
-    #: 前兆で落とした速度をこの周期の指令に掛けたか
-    grip_capped: bool = False
-    grip_saved: tuple = (0, 0.0)
-    grip_save_t: float = 0.0

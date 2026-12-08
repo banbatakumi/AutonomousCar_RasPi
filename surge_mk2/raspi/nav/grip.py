@@ -1087,7 +1087,7 @@ class GripLearner:
 
     def _bump(self, down: bool = False) -> None:
         """速度プロファイルに効く値が変わった。上げただけの変更は、車の足元のプロファイルを
-        変えない（planner の `_grip_hold`）ので、加速・減速の測定は止めない。"""
+        変えない（planner の `GripLink.hold`）ので、加速・減速の測定は止めない。"""
         self.ver += 1
         if down:
             self.ver_down += 1

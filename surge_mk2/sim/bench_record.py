@@ -21,11 +21,12 @@ _LONG_HEADER = ("t,v,a_plan,gate,v_plan,v_true,ax_true,grip_long,u_y,"
 
 def trace_grip(planner) -> str:
     """横グリップの学習の値（trace の最後の4列）。学習が無い・切ってあるなら 0。"""
-    g = getattr(planner, "_grip", None)
-    if g is None or not getattr(planner, "_grip_on", False):
+    gl = getattr(planner, "grip", None)
+    if gl is None or not gl.on:
         return "0,0,0,"
+    g = gl.learner
     return (f"{g.map.level:.3f},{g.last_cross_gain:.4f},"
-            f"{g.cap if g.cap is not None else 0.0:.3f},{planner._grip_gate}")
+            f"{g.cap if g.cap is not None else 0.0:.3f},{gl.gate}")
 
 
 class TraceWriter:
@@ -38,7 +39,7 @@ class TraceWriter:
         self._f.write(_HEADER)
         self._long_f = None
         # 加速・減速の学習（`nav/grip.LongLearner`）へ渡した値と、その瞬間の真値（`<trace>.long.csv`）
-        lg = getattr(getattr(planner, "_grip", None), "long", None)
+        lg = getattr(getattr(getattr(planner, "grip", None), "learner", None), "long", None)
         if lg is not None:
             self._long_f = open(str(path) + ".long.csv", "w")
             self._long_f.write(_LONG_HEADER)
