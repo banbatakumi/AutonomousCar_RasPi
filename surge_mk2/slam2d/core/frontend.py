@@ -65,6 +65,9 @@ __all__ = ["FrontendConfig", "FrontendUpdate", "Frontend", "Keyframe", "rotate_i
            "inflate_info"]
 
 NS = 1_000_000_000
+#: twist のサンプルの時刻がこれ以上戻ったら、時刻の系が変わったとみて履歴を捨てる（`Frontend.add_twist`）。
+#: 届く順の入れ替わり（数十 ms）では捨てない
+_TIME_RESET_NS = NS
 #: 壁の向こうの判定で、LiDAR からこれより近い壁は無いものとして撃つ [m]（車体の上）
 _BEHIND_START = 0.2
 #: 壁の向こうの判定で、レイを距離の順に何束に分けて撃つか（`_not_behind_wall`）
@@ -278,7 +281,21 @@ class Frontend:
         if not (math.isfinite(twist.vx) and math.isfinite(twist.vy)
                 and math.isfinite(twist.yaw_rate)):
             return
+        if self.twists.t and int(t_ns) < self.twists.t[-1] - _TIME_RESET_NS:
+            # 時刻が大きく戻った（記録の再生のやり直し・時計の付け直し）。履歴は時刻が戻るサンプルを
+            # 捨てるので、そのままだと新しい時刻のサンプルが二度と入らない
+            self.reset_time()
         self.twists.add(t_ns, twist)
+
+    def reset_time(self) -> None:
+        """時刻の履歴（twist の履歴と点群の基準時刻）を捨てる。**姿勢・地図は触らない。**
+
+        時刻の系が変わったとき（再生のやり直し・時計の付け直し）に呼ぶ。次の周期は時刻の差を使わず、
+        呼び出し側の `dt` と今の twist で予測する（`update()` の最初の周期と同じ扱い）。
+        `add_twist()` は時刻が `_TIME_RESET_NS` 以上戻ったサンプルを見ると自分で呼ぶ。
+        """
+        self.twists.clear()
+        self._t_ref = 0
 
     def update(self, raw: RawScan, dt: float) -> FrontendUpdate:
         """1周ぶんの点群を取り込んで姿勢を更新する。
@@ -353,7 +370,15 @@ class Frontend:
         return pts, twist, buf, use_traj
 
     def _advance_time(self, pts: ScanPoints, dt: float) -> tuple[float, int]:
-        """点群の基準時刻を進め、前回からの経過 `span`[s] と前回の基準時刻を返す。"""
+        """点群の基準時刻を進め、前回からの経過 `span`[s] と前回の基準時刻を返す。
+
+        ★ 時刻が前の周より戻った周も、そのまま今回の時刻を基準にする。`_predict` の `buf.delta(前回, 今回)`
+          は戻った時間ぶんの動きの逆（後ろへ戻す予測）になるが、**姿勢は点群の時刻のもの**なのでそれで
+          整合している。予測を恒等にすると、時刻のゆらぎで戻った周の次の周が戻ったぶんを余計に進めて
+          前へ出る（2026-12-08 sim.slam_bench harsh の circuit_chicane_b で RACE の誤差 13→63cm、
+          基準時刻を据え置く形でも 13→335cm に悪化した）。時計が付け直されて大きく戻った場合は
+          `add_twist` が `reset_time()` で履歴を捨てる。
+        """
         span = dt
         if self._t_ref and pts.t_ref_ns:
             span = (pts.t_ref_ns - self._t_ref) / NS
@@ -745,10 +770,14 @@ class Frontend:
         想定している。捨てるのは直近の追跡状態だけ。
         """
         self.grid = grid
+        # ★ 地図から作ったキャッシュは**全部**捨てる。どれも `grid.seq` で古さを見ているが、`seq` は
+        #   格子ごとの数なので、別の格子が偶然同じ値だと前の地図のマスクを使い続ける（形が違えば添字が外れる）
         self._frozen_field = None
         self._frozen_seq = -1
         self._behind_mask = None
         self._behind_seq = -1
+        self._open_mask = None
+        self._open_seq = -1
         self.lost_streak = 0
 
     def refine(self, pts: ScanPoints, guess: Pose2D, *, trans: float | None = None,

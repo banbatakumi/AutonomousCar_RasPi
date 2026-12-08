@@ -18,6 +18,15 @@ MCAP で読めるのは protobuf / ros / flatbuffer / **json** であって、ms
 **メッセージ型を足したときにスキーマを書き忘れる余地を無くす**ため、
 手書きしない（Foxglove 用の可視化トピックだけは例外で、下に手書きしてある）。
 
+## 書いたものは1秒ごとにファイルへ出す
+
+`mcap.writer.Writer` は chunk（既定 1MiB・圧縮前）が溜まるまでメッセージをメモリに持つ。
+画像を記録しない・流量の低い記録では1MiBに数十秒〜分かかり、その間に電源断や SIGKILL が
+来ると丸ごと消えていた。`flush_interval_s`（既定 1秒）ごとに chunk を閉じて OS へ渡す
+（chunk は小さくなるが、オフライン変換のように速く書く場合は先に 1MiB に達するので変わらない）。
+OS へ渡すだけなのでプロセスが落ちても残るが、電源断に備えるには `fsync_interval_s` も要る
+（SD では fsync が数十〜数百 ms 止まりうるので既定は切。呼び出し側が選ぶ）。
+
 ## 時刻は UNIX epoch に直して書く
 
 バス上の時刻は `CLOCK_MONOTONIC`（Pi の起動からの経過）なので、そのまま
@@ -38,7 +47,10 @@ MCAP で読めるのは protobuf / ros / flatbuffer / **json** であって、ms
 `foxglove.*` のスキーマ名しか解釈しない。そこで**同じデータを別トピックにも書く**。
 
 - `/viz/scan` … `foxglove.PointCloud`。**無効点（`dist=0`）は落とす。**
-  0 を残すと原点に壁があるように描かれる（`msgs.convert` の ScanAssembler と同じ理由）
+  0 を残すと原点に壁があるように描かれる（`msgs.convert` の ScanAssembler と同じ理由）。
+  点は **base_link（後輪車軸中心）の座標**で、LiDAR の取付位置（`config/vehicle.toml` の
+  `[sensors.lidar]` x・y・yaw）を足してある。`Scan` は LiDAR を中心にした距離なので、足さないと
+  地図・軌跡との重ね描きが取付位置ぶん（実機は前へ 7cm）ずれる
 - `/viz/image/front` … `foxglove.CompressedImage`（JPEG）
 
 ステレオ関連は、`logger_node` が `/image/front`・`/image/left` の参照と `/scan/stereo` の生データを記録する。
@@ -49,13 +61,14 @@ from __future__ import annotations
 
 import base64
 import math
-import struct
+import os
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
 import msgspec
+import numpy as np
 
 __all__ = [
     "McapLog",
@@ -78,8 +91,10 @@ else:
 VIZ_SCAN_TOPIC = "/viz/scan"
 VIZ_IMAGE_PREFIX = "/viz/image/"
 
-#: 座標系の名前。**車両座標**（x=前・y=左・反時計回りが正）。
-#: LiDAR は車体に固定なので Phase 0 では車両座標と同一に扱う
+#: 点群を置く座標系の名前。**車両座標**（base_link＝後輪車軸中心。x=前・y=左・反時計回りが正）。
+#: LiDAR の中心とは取付位置ぶん違うので、`pointcloud_from_scan` が `mount` を足してから置く
+#: （lidar フレームと静的 tf を出す形にしなかったのは、Foxglove が tf の届く前の時刻へ
+#: シークしたときに点群が描けなくなるのと、`slam_replay` の `pose` を使う置き方と1つにするため）
 LIDAR_FRAME_ID = "base_link"
 
 _COMPRESSION = {"zstd": "ZSTD", "lz4": "LZ4", "none": "NONE"}
@@ -88,10 +103,20 @@ _encode = msgspec.json.encode
 
 
 def default_mcap_path(directory: str | Path = "logs", prefix: str = "surge") -> Path:
-    """`logs/surge_20260808_153012.mcap` を作る（`.sfl` と同じ命名規則）。"""
+    """`logs/surge_20260808_153012.mcap` を**空のファイルとして作って**返す（`.sfl` と同じ命名規則）。
+
+    名前は秒単位なので、同じ秒に2回呼ぶと重なる（記録の停止→開始・2つのプロセス）。`McapLog` は
+    `"wb"` で開く（変換の道具は同じ出力先を上書きしてよい）ので、重なると先の記録を切り詰める。
+    ここで排他的に作って名前を予約し、重なれば `_1`・`_2`… を付ける（`framelog.open_exclusive`）。
+    `McapLog` が開くと、予約した空のファイルを切り詰めるだけになる。
+    """
+    from .framelog import open_exclusive
+
     d = Path(directory)
     d.mkdir(parents=True, exist_ok=True)
-    return d / f"{prefix}_{time.strftime('%Y%m%d_%H%M%S', time.localtime())}.mcap"
+    f, path = open_exclusive(d / f"{prefix}_{time.strftime('%Y%m%d_%H%M%S', time.localtime())}.mcap")
+    f.close()
+    return path
 
 
 def json_schema(cls: type) -> dict[str, Any]:
@@ -153,7 +178,7 @@ FOXGLOVE_COMPRESSED_IMAGE_SCHEMA: dict[str, Any] = {
     },
 }
 
-#: 単位行列の姿勢。**点群は既に車両座標に直してある**ので変換は要らない
+#: 単位行列の姿勢。**点群は既に車両座標に直してある**（取付位置も足してある）ので変換は要らない
 _IDENTITY_POSE = {"position": {"x": 0.0, "y": 0.0, "z": 0.0},
                   "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}}
 
@@ -161,8 +186,10 @@ _XYZ_FIELDS = [{"name": "x", "offset": 0, "type": _FLOAT32},
                {"name": "y", "offset": 4, "type": _FLOAT32},
                {"name": "z", "offset": 8, "type": _FLOAT32}]
 
-#: 添字（車両角[deg]）→ 単位ベクトル。毎周 720回の三角関数を回す意味がない
-_DIR = [(math.cos(math.radians(d)), math.sin(math.radians(d))) for d in range(360)]
+#: 添字（車両角[deg]）→ 単位ベクトル。毎周 720回の三角関数を回す意味がない。
+#: `math` で作る（`np.cos(np.radians(...))` と最後の1ビットが違いうる。1点ずつ作っていた頃とバイト一致させる）
+_COS = np.array([math.cos(math.radians(d)) for d in range(360)])
+_SIN = np.array([math.sin(math.radians(d)) for d in range(360)])
 
 
 def _stamp(unix_ns: int) -> dict[str, int]:
@@ -170,7 +197,8 @@ def _stamp(unix_ns: int) -> dict[str, int]:
 
 
 def pointcloud_from_scan(scan, unix_ns: int, frame_id: str = LIDAR_FRAME_ID,
-                         pose: dict | None = None) -> dict:
+                         pose: dict | None = None,
+                         mount: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> dict:
     """`Scan` → `foxglove.PointCloud`。**無効点は落とす。**
 
     `dist=0` は「そこに何も無い」ではなく「測れなかった」なので、
@@ -179,23 +207,44 @@ def pointcloud_from_scan(scan, unix_ns: int, frame_id: str = LIDAR_FRAME_ID,
 
     :param pose: `frame_id` の中での点群の原点（車両の姿勢）。省略時は単位姿勢。
         **tf を使わずに別の推定の姿勢で点群を置く**ときに使う（`raspi/tools/slam_replay.py`）
+    :param mount: LiDAR の取付位置 `(x, y, yaw)`（base_link から。[m]・[rad]）。点をこのぶん
+        回して足し、base_link の座標にする（`McapLog.write_viz_scan` は `config/vehicle.toml` の値を渡す）
     """
-    buf = bytearray()
-    dist = scan.dist
-    for deg in range(min(360, len(dist))):
-        d = dist[deg]
-        if d <= 0.0:
-            continue
-        cx, sy = _DIR[deg]
-        buf += struct.pack("<3f", d * cx, d * sy, 0.0)
+    dist = np.asarray(scan.dist[:360], dtype=np.float64)
+    n = dist.size
+    ok = dist > 0.0
+    d = dist[ok]
+    x = d * _COS[:n][ok]
+    y = d * _SIN[:n][ok]
+    mx, my, myaw = mount
+    if myaw:
+        c, s = math.cos(myaw), math.sin(myaw)
+        x, y = c * x - s * y, s * x + c * y
+    if mx or my:
+        x, y = x + mx, y + my
+    xyz = np.zeros((d.size, 3), dtype="<f4")
+    xyz[:, 0] = x
+    xyz[:, 1] = y
     return {
         "timestamp": _stamp(unix_ns),
         "frame_id": frame_id,
         "pose": pose if pose is not None else _IDENTITY_POSE,
         "point_stride": 12,
         "fields": _XYZ_FIELDS,
-        "data": base64.b64encode(bytes(buf)).decode("ascii"),
+        "data": base64.b64encode(xyz.tobytes()).decode("ascii"),
     }
+
+
+def _vehicle_lidar_mount() -> tuple[float, float, float]:
+    """`config/vehicle.toml` の LiDAR の取付位置。読めなければ 0（取付位置を足さない）。"""
+    try:
+        from ..core.vehicle import Vehicle
+        veh = Vehicle.load()
+    except Exception as e:                  # noqa: BLE001  記録は止めない。理由は出す
+        print(f"!! mcap_log: LiDAR の取付位置を読めない（点群は LiDAR 中心のまま）: {e}",
+              file=sys.stderr)
+        return (0.0, 0.0, 0.0)
+    return (veh.lidar_x, veh.lidar_y, veh.lidar_yaw)
 
 
 def compressed_image(jpeg: bytes, unix_ns: int, frame_id: str) -> dict:
@@ -243,9 +292,12 @@ class _CountingWriter:
     def tell(self) -> int:
         return self.count
 
-    # `mcap.writer.Writer` と `McapLog` が使うのは write・tell・flush・close だけ（明示的に委ねる）
+    # `mcap.writer.Writer` と `McapLog` が使うのは write・tell・flush・fileno・close だけ（明示的に委ねる）
     def flush(self) -> None:
         self._raw.flush()
+
+    def fileno(self) -> int:
+        return self._raw.fileno()
 
     def close(self) -> None:
         self._raw.close()
@@ -266,6 +318,12 @@ class McapLog:
     :param t0_unix_ns: 同上の epoch 側
     :param compression: `zstd` / `lz4` / `none`
     :param metadata: MCAP のメタデータ `surge` に載せる情報（記録元・引数など）
+    :param lidar_mount: `/viz/scan` の点に足す LiDAR の取付位置 `(x, y, yaw)`。省略時は
+        `config/vehicle.toml` から最初の点群で読む（`pointcloud_from_scan`）
+    :param flush_interval_s: chunk を閉じてファイルへ出す間隔 [s]（モジュール docstring）。
+        `None` なら chunk が `chunk_size` に達するまで出さない
+    :param fsync_interval_s: 出した後に fsync する間隔 [s]。`None`（既定）ならしない。標準出力には効かない
+    :param chunk_size: chunk の大きさ（圧縮前）[B]。`mcap` の既定と同じ 1MiB
     :raises RuntimeError: `mcap` が入っていない
 
     ## 標準出力に流せる（SD カードを削らないため）
@@ -292,7 +350,11 @@ class McapLog:
     def __init__(self, path: str | Path, *, t0_mono_ns: int | None = None,
                  t0_unix_ns: int | None = None, compression: str = "zstd",
                  metadata: dict[str, Any] | None = None,
-                 publish_at_write: bool = False) -> None:
+                 publish_at_write: bool = False,
+                 lidar_mount: tuple[float, float, float] | None = None,
+                 flush_interval_s: float | None = 1.0,
+                 fsync_interval_s: float | None = None,
+                 chunk_size: int = 1024 * 1024) -> None:
         if not HAS_MCAP:
             raise RuntimeError(
                 "mcap が入っていません。`pip install mcap` してください "
@@ -322,7 +384,8 @@ class McapLog:
             raw_f = open(self.path, "wb")
             self._f = _CountingWriter(raw_f)
         try:
-            self._w = Writer(self._f, compression=getattr(CompressionType, name))
+            self._w = Writer(self._f, compression=getattr(CompressionType, name),
+                             chunk_size=chunk_size)
             self._w.start(profile="", library="surge-mk2")
         except Exception:
             # ここで失敗すると呼び出し側は `self` を持てない（`close()` を
@@ -330,6 +393,17 @@ class McapLog:
             if raw_f is not None:
                 raw_f.close()
             raise
+        self.lidar_mount = lidar_mount
+        self._mount_noted = False
+        self._flush_interval_s = flush_interval_s
+        self._fsync_interval_s = None if self.to_stdout else fsync_interval_s
+        now = time.monotonic()
+        self._next_flush = now + flush_interval_s if flush_interval_s is not None else math.inf
+        self._next_fsync = (now + fsync_interval_s if self._fsync_interval_s is not None
+                            else math.inf)
+        #: chunk を閉じる口（`mcap` に公開の口が無いので名前修飾された非公開のもの。
+        #: 無い版なら `chunk_size` に達したときだけ出る）
+        self._finalize_chunk = getattr(self._w, "_Writer__finalize_chunk", None)
         self._schemas: dict[str, int] = {}
         self._channels: dict[str, int] = {}
         self._seq: dict[str, int] = {}
@@ -454,6 +528,32 @@ class McapLog:
                             data=data, sequence=seq)
         self.counts[topic] = self.counts.get(topic, 0) + 1
         self.written += 1
+        self._maybe_flush()
+
+    def _maybe_flush(self) -> None:
+        """`flush_interval_s` が経っていれば chunk を閉じて出す。`OSError` は呼び出し側が捕まえる。"""
+        now = time.monotonic()
+        if now < self._next_flush:
+            return
+        self._flush_chunk()
+        self._next_flush = now + (self._flush_interval_s or 0.0)
+        if now >= self._next_fsync:
+            os.fsync(self._f.fileno())
+            self._next_fsync = now + (self._fsync_interval_s or 0.0)
+
+    def _flush_chunk(self) -> None:
+        if self._finalize_chunk is not None:
+            self._finalize_chunk()          # 空の chunk なら何も書かない
+        self._f.flush()
+
+    def flush(self) -> None:
+        """溜まっている chunk を閉じてファイル（OS）へ出す。**例外を投げない**（`write` と同じ）。"""
+        if self._closed or self._broken:
+            return
+        try:
+            self._flush_chunk()
+        except OSError as e:
+            self._mark_broken(e)
 
     def copy_message(self, schema, channel, message) -> None:
         """別の MCAP のメッセージを**中身を解釈せずに**写す（`mcap.reader` の3つ組）。
@@ -483,6 +583,7 @@ class McapLog:
                                 sequence=message.sequence)
             self.counts[channel.topic] = self.counts.get(channel.topic, 0) + 1
             self.written += 1
+            self._maybe_flush()
         except OSError as e:
             self._mark_broken(e)
 
@@ -491,8 +592,24 @@ class McapLog:
     def write_viz_scan(self, scan, *, t_mono_ns: int | None = None,
                        topic: str = VIZ_SCAN_TOPIC, frame_id: str = LIDAR_FRAME_ID,
                        pose: dict | None = None) -> None:
+        """点群を `frame_id`（既定 base_link）に置いて書く。点には LiDAR の取付位置（`lidar_mount`）を足す。"""
+        self._check_open()
+        if not self._mount_noted:
+            self._mount_noted = True
+            source = "引数" if self.lidar_mount is not None else "config/vehicle.toml [sensors.lidar]"
+            if self.lidar_mount is None:
+                self.lidar_mount = _vehicle_lidar_mount()
+            if not self._broken:
+                try:
+                    self._w.add_metadata("lidar_mount", {
+                        "x": str(self.lidar_mount[0]), "y": str(self.lidar_mount[1]),
+                        "yaw": str(self.lidar_mount[2]),
+                        "source": source})
+                except OSError as e:
+                    self._mark_broken(e)
         t = t_mono_ns if t_mono_ns is not None else (scan.t_capture or scan.t_pub)
-        self.write_dict(topic, pointcloud_from_scan(scan, self.to_unix_ns(t), frame_id, pose),
+        self.write_dict(topic, pointcloud_from_scan(scan, self.to_unix_ns(t), frame_id, pose,
+                                                    self.lidar_mount),
                         "foxglove.PointCloud", FOXGLOVE_POINTCLOUD_SCHEMA, t)
 
     def write_viz_image(self, jpeg: bytes, cam: str, t_mono_ns: int) -> None:

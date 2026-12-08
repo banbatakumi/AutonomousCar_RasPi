@@ -507,5 +507,55 @@ class TestCorrectedDelta(unittest.TestCase):
         self.assertAlmostEqual(raw.yaw, 0.01, delta=1e-6)
 
 
+class TestLoadMapDropsCaches(unittest.TestCase):
+    def test_open_mask_of_the_old_map_is_not_reused(self):
+        """★ `load_map` は地図から作ったキャッシュを全部捨てる。`seq` は格子ごとの数なので、
+        別の格子が同じ `seq` だと前の地図の「空きと確定した所」のマスクを使い続けていた。"""
+        fe = _frozen_tracker()
+        fe.update(make_raw_scan(3.0 + 0.02 * 20, 2.0, 0.0, segs=ROOM + BOX, max_range=8.0), 0.1)
+        self.assertIsNotNone(fe._open_mask)
+        other = OccGrid(resolution=0.025, size_m=10.0, origin=(-2.0, -2.0))
+        other.seq = fe.grid.seq
+        other.freeze()
+        fe.load_map(other)
+        self.assertIsNone(fe._open_mask)
+        self.assertIsNone(fe._behind_mask)
+        self.assertIsNone(fe._frozen_field)
+
+
+class TestTimeGoesBack(unittest.TestCase):
+    """時計が付け直されて時刻が大きく戻ったとき、twist の履歴を捨てて入れ直せる。
+    （少し戻った周を後ろへ戻す予測は、姿勢が点群の時刻のものなので正しい。`Frontend._advance_time`）"""
+
+    def _tracker(self):
+        tw = Twist2D(1.0, 0.0, 0.0)
+        fe = _make_frontend(motion=ExternalTwistModel(lambda: tw), kf_dist=0.05)
+        t = NS
+        for i in range(5):
+            for k in range(1, 11):
+                fe.add_twist(t - NS // 10 + k * NS // 100, tw)
+            fe.update(_timed_scan(0.1 * i, t), 0.1)
+            t += NS // 10
+        return fe, t - NS // 10
+
+    def test_clock_reset_clears_the_twist_history(self):
+        """時刻が大きく戻ったら履歴を捨てる。捨てないと、新しい時刻のサンプルが二度と入らない。"""
+        fe, _ = self._tracker()
+        n = len(fe.twists)
+        self.assertGreater(n, 2)
+        fe.add_twist(NS // 10, Twist2D(1.0, 0.0, 0.0))          # 最後のサンプル（約1.4s）から1s以上戻る
+        self.assertEqual(list(fe.twists.t), [NS // 10])
+        self.assertEqual(fe._t_ref, 0)
+
+    def test_reset_time_keeps_pose_and_map(self):
+        fe, _ = self._tracker()
+        pose, kfs = fe.pose, len(fe.keyframes)
+        fe.reset_time()
+        self.assertEqual(len(fe.twists), 0)
+        self.assertEqual(fe._t_ref, 0)
+        self.assertEqual(fe.pose, pose)
+        self.assertEqual(len(fe.keyframes), kfs)
+
+
 if __name__ == "__main__":
     unittest.main()

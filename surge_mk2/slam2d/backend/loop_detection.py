@@ -23,6 +23,7 @@
    - 総当たりの1位が2位（1位から`ambiguity_dist`以上離れた候補）より十分高い
      （対称・繰り返し形状での取り違えを弾く）
    - 照合できた点が`min_used`以上、当たり率`min_inlier`以上、RMS`max_rms`以下
+   - 今の推定から動かす量（並進・回転）が、走った距離に比例した上限以下
 
 拘束の情報行列は位置合わせのヘッセ行列（割引済み）。通路のように1方向しか
 決まらない照合では、その方向だけが強い拘束になる。
@@ -43,6 +44,14 @@ from ..core.types import Cov3, Pose2D, between, wrap_angle
 
 __all__ = ["LoopDetectorConfig", "LoopCandidate", "find_loop_closure",
            "find_loop_closure_steps", "build_submap"]
+
+
+#: 回転の補正量の上限の既定（`LoopDetectorConfig.max_rot_correction*`）[deg]・[deg/m]。
+#: sim.slam_bench（9コース×2シード、2026-12-08）で採った拘束の回転の補正量は real で最大 3.1°、
+#: harsh で最大 23°（走った距離 20.7m）。harsh を全部通す傾き（6° を引いて 0.82°/m）に 1.5倍の余裕を見た。
+#: 長い周（約20m 以上）では総当たりの幅（`search_rot`）の方が狭く、効くのは短い周での取り違え
+DEFAULT_ROT_BASE_DEG = 6.0
+DEFAULT_ROT_PER_M_DEG = 1.2
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +92,12 @@ class LoopDetectorConfig:
     #: 地図の精度が0.56→0.36 に崩れた）を止められない
     max_correction: float = 0.3
     max_correction_per_m: float = 0.04
+    #: 同じく回転の補正量の上限[rad]（`max_rot_correction + max_rot_correction_per_m × 走った距離`）。
+    #: 並進だけを見ていると、点の多い所でぴったり合う**回った取り違え**（壁の角・対称な区間）が
+    #: 総当たりの幅（`search_rot` 30°）いっぱいまで通る。回頭のずれはジャイロの倍率・ゼロ点の誤差の
+    #: 積み重ねで、走った距離（≒回った量）に比例して育つ
+    max_rot_correction: float = math.radians(DEFAULT_ROT_BASE_DEG)
+    max_rot_correction_per_m: float = math.radians(DEFAULT_ROT_PER_M_DEG)
     register: RegisterConfig = RegisterConfig()
     #: 拘束に足す「モデル化していない誤差」（`core/frontend.inflate_info`）
     sigma_xy: float = 0.02
@@ -218,6 +233,9 @@ def find_loop_closure_steps(keyframes: Sequence[Keyframe], new_index: int, *,
     corr = math.hypot(r.pose.x - cur.pose.x, r.pose.y - cur.pose.y)
     if corr > config.max_correction + config.max_correction_per_m * gap:
         return None                     # ドリフトの見積もりに対して動かしすぎ
+    if abs(wrap_angle(r.pose.yaw - cur.pose.yaw)) > (config.max_rot_correction
+                                                    + config.max_rot_correction_per_m * gap):
+        return None                     # 回転も同じ（回った取り違え）
     delta = between(src.pose, r.pose)
     # ★ g2o の `EdgeSE2` の誤差は `Z⁻¹·(X₁⁻¹X₂)`——並進の誤差は**測定ぶん回した座標系
     #   （dst 側）**で表される。src の向きで回すと、通路のような「横だけ強い」拘束が

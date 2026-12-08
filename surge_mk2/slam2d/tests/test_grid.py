@@ -67,6 +67,23 @@ class TestOccGrid(unittest.TestCase):
         self.assertAlmostEqual(float(d[0]), 1.0, delta=0.08)   # 上の壁 y=4
         self.assertAlmostEqual(float(d[1]), 3.0, delta=0.08)   # 下の壁 y=0
 
+    def test_raycast_rejects_a_mask_of_another_shape(self):
+        """★ C 版は形を知らずに `height`×`width` として読む。形の違うマスクは撃つ前に断る。"""
+        from slam2d.core import grid as grid_mod
+        small = np.zeros((self.g.height - 3, self.g.width), dtype=bool)
+        for native in (True, False):
+            saved = grid_mod.USE_NATIVE
+            grid_mod.USE_NATIVE = native
+            try:
+                with self.subTest(native=native), self.assertRaises(ValueError):
+                    self.g.raycast(np.float32(3.0), np.float32(3.0),
+                                   np.array([0.0, 1.0]), 4.0, mask=small, fill=0)
+            finally:
+                grid_mod.USE_NATIVE = saved
+        ok = np.zeros((self.g.height, self.g.width), dtype=bool)
+        d = self.g.raycast(3.0, 3.0, np.array([0.0]), 4.0, mask=ok, fill=0)
+        self.assertEqual(d.shape, (1,))
+
     def test_dilate(self):
         m = np.zeros((7, 7), dtype=bool)
         m[3, 3] = True

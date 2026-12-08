@@ -122,6 +122,157 @@ class TestPointCloud(unittest.TestCase):
         self.assertEqual([f["name"] for f in cloud["fields"]], ["x", "y", "z"])
         self.assertEqual(len(base64.b64decode(cloud["data"])), 360 * 12)
 
+    def test_numpy_output_matches_the_per_point_struct_pack(self):
+        """★ P-7: numpy で作っても、1点ずつ `struct.pack` していた頃と**バイト単位で同じ**。"""
+        import random
+        rnd = random.Random(3)
+        dist = [0.0 if rnd.random() < 0.2 else rnd.uniform(0.02, 12.0) for _ in range(360)]
+        ref = bytearray()
+        for deg, d in enumerate(dist):
+            if d > 0.0:
+                ref += struct.pack("<3f", d * math.cos(math.radians(deg)),
+                                   d * math.sin(math.radians(deg)), 0.0)
+        got = base64.b64decode(pointcloud_from_scan(Scan(dist=dist), 0)["data"])
+        self.assertEqual(got, bytes(ref))
+
+    def test_short_and_empty_scans(self):
+        self.assertEqual(pointcloud_from_scan(Scan(dist=[]), 0)["data"], "")
+        self.assertEqual(len(self._points(pointcloud_from_scan(Scan(dist=[1.0] * 10), 0))), 10)
+
+    def test_mount_moves_the_points_to_base_link(self):
+        """★ VC-7: LiDAR は base_link（後輪車軸中心）より前にある。点は取付位置ぶん足して置く。"""
+        scan = Scan(dist=[0.0] * 360)
+        scan.dist[0] = 2.0
+        scan.dist[90] = 3.0
+        (x0, y0, _), (x90, y90, _) = self._points(
+            pointcloud_from_scan(scan, 0, mount=(0.07, 0.01, 0.0)))
+        self.assertAlmostEqual(x0, 2.07, places=5)
+        self.assertAlmostEqual(y0, 0.01, places=5)
+        self.assertAlmostEqual(x90, 0.07, places=5)
+        self.assertAlmostEqual(y90, 3.01, places=5)
+        # 取付の向き: 90° 回すと正面の点は左へ
+        (x0, y0, _), _ = self._points(pointcloud_from_scan(scan, 0, mount=(0.0, 0.0, math.pi / 2)))
+        self.assertAlmostEqual(x0, 0.0, places=5)
+        self.assertAlmostEqual(y0, 2.0, places=5)
+
+
+@requires_mcap
+class TestMcapLidarMount(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.path = Path(self._td.name) / "t.mcap"
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _first_point(self, topic="/viz/scan"):
+        (_, cloud), = read_back(self.path)["msgs"][topic]
+        return struct.unpack_from("<3f", base64.b64decode(cloud["data"]), 0)
+
+    def _scan(self):
+        scan = Scan(dist=[0.0] * 360, t_capture=1)
+        scan.dist[0] = 1.0
+        return scan
+
+    def test_default_mount_comes_from_vehicle_toml(self):
+        from raspi.core.vehicle import Vehicle
+        veh = Vehicle.load()
+        with McapLog(self.path, t0_mono_ns=0, t0_unix_ns=0) as log:
+            log.write_viz_scan(self._scan())
+        x, y, _ = self._first_point()
+        self.assertAlmostEqual(x, 1.0 + veh.lidar_x, places=5)
+        self.assertAlmostEqual(y, veh.lidar_y, places=5)
+        meta = read_back(self.path)["metadata"]
+        self.assertIn("lidar_mount", meta)
+
+    def test_explicit_mount_wins(self):
+        with McapLog(self.path, t0_mono_ns=0, t0_unix_ns=0, lidar_mount=(0.0, 0.0, 0.0)) as log:
+            log.write_viz_scan(self._scan())
+        self.assertAlmostEqual(self._first_point()[0], 1.0, places=5)
+
+
+@requires_mcap
+class TestMcapFlush(unittest.TestCase):
+    """★ B-11: 既定の chunk（1MiB・圧縮前）が溜まるまで、メッセージはメモリにしか無かった。
+    電源断や SIGKILL で、低い流量の記録なら数十秒〜分のぶんが消える。"""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.path = Path(self._td.name) / "t.mcap"
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _messages_on_disk(self) -> int:
+        """閉じていない（索引の無い）ファイルから、読めるメッセージの数。"""
+        from mcap.records import Message
+        from mcap.stream_reader import StreamReader
+        n = 0
+        with open(self.path, "rb") as f:
+            try:
+                for rec in StreamReader(f).records:      # chunk は展開して流してくれる
+                    n += isinstance(rec, Message)
+            except Exception:       # noqa: BLE001  末尾が書きかけ（索引が無い）のは当然
+                pass
+        return n
+
+    def test_messages_reach_the_file_within_the_flush_interval(self):
+        t = [100.0]
+        with mock.patch("raspi.rec.mcap_log.time.monotonic", lambda: t[0]):
+            log = McapLog(self.path, flush_interval_s=1.0)
+            for _ in range(5):
+                log.write("/vehicle_state", VehicleState(speed=1.0, t_capture=1))
+            self.assertEqual(self._messages_on_disk(), 0)    # まだ1秒経っていない
+            t[0] += 1.5
+            log.write("/vehicle_state", VehicleState(speed=1.0, t_capture=2))
+            self.assertEqual(self._messages_on_disk(), 6)
+            log.close()
+        self.assertEqual(len(read_back(self.path)["msgs"]["/vehicle_state"]), 6)
+
+    def test_explicit_flush(self):
+        log = McapLog(self.path, flush_interval_s=None)
+        log.write("/vehicle_state", VehicleState(speed=1.0, t_capture=1))
+        self.assertEqual(self._messages_on_disk(), 0)
+        log.flush()
+        self.assertEqual(self._messages_on_disk(), 1)
+        log.close()
+        self.assertEqual(len(read_back(self.path)["msgs"]["/vehicle_state"]), 1)
+
+    def test_fsync_only_when_asked(self):
+        calls = []
+        t = [100.0]
+        with mock.patch("raspi.rec.mcap_log.time.monotonic", lambda: t[0]), \
+             mock.patch("raspi.rec.mcap_log.os.fsync", lambda fd: calls.append(fd)):
+            log = McapLog(self.path, flush_interval_s=1.0)
+            t[0] += 2
+            log.write("/vehicle_state", VehicleState(speed=1.0, t_capture=1))
+            self.assertEqual(calls, [])
+            log.close()
+            log = McapLog(Path(self._td.name) / "u.mcap", flush_interval_s=1.0, fsync_interval_s=1.0)
+            t[0] += 2
+            log.write("/vehicle_state", VehicleState(speed=1.0, t_capture=1))
+            self.assertEqual(len(calls), 1)
+            log.close()
+
+    def test_the_private_finalizer_of_the_installed_mcap_exists(self):
+        """`mcap.writer.Writer` に chunk を閉じる公開の口が無いので、名前修飾された非公開の
+        メソッドを呼んでいる。版を上げて名前が変わったらここで気づく（無ければ chunk_size だけに頼る）。"""
+        from mcap.writer import Writer
+        self.assertTrue(callable(getattr(Writer, "_Writer__finalize_chunk", None)))
+
+
+class TestDefaultMcapPath(unittest.TestCase):
+    def test_back_to_back_calls_reserve_distinct_files(self):
+        """★ B-10: 秒単位の名前でも、続けて呼べば別のファイルになる（作って予約する）。"""
+        from raspi.rec.mcap_log import default_mcap_path
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch("raspi.rec.mcap_log.time.strftime", return_value="20261208_120000"):
+                a = default_mcap_path(d)
+                b = default_mcap_path(d)
+            self.assertNotEqual(a, b)
+            self.assertTrue(a.exists() and b.exists())
+            self.assertEqual(b.name, "surge_20261208_120000_1.mcap")
+
 
 # ── McapLog ─────────────────────────────────────────────────────────────
 

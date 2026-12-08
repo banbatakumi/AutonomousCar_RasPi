@@ -385,7 +385,13 @@ class OccGrid:
         壁を手前に動かすのが目的ではない）。
 
         `step`（既定は半セル）は、太らせ済みで厚みのある`mask`なら1セルまで粗くできる。
+
+        :raises ValueError: `mask` の形が格子（`height`×`width`）と違う。**C 版は形を知らずに
+            `height`×`width` として読む**ので、小さいマスクだと配列の外を読む（numpy 版は添字の例外）
         """
+        if mask is not None and np.shape(mask) != (self.height, self.width):
+            raise ValueError(f"raycast の mask の形 {np.shape(mask)} が格子 "
+                             f"{(self.height, self.width)} と違う")
         grid = self.wall_mask() if mask is None else mask
         if fill > 0:
             grid = dilate(grid, fill)

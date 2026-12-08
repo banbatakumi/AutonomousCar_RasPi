@@ -133,15 +133,30 @@ class TestCheckDiskGenerationalDelete(TempDirCase):
         self.assertFalse(status.stalled)
 
     def test_stops_when_deleting_does_not_free_space(self):
-        """消しても空きが増えない（原因がログ以外）なら、1本で打ち切ること。
+        """消しても空きが増えない（原因がログ以外）のが `STALL_STREAK` 回続いたら打ち切ること。
         30秒ごとに呼ばれるので、打ち切らないと数分で全ログを消し切る。"""
-        for i in range(5):
+        for i in range(6):
             self._touch(f"f{i}.sfl", age_s=500 - i)
         with mock.patch("raspi.rec.logclean.shutil.disk_usage",
                         return_value=fake_disk_usage(100, 1)):
             status = logclean.check_disk(self.tmp, critical_free_pct=5.0, keep_newest=0)
-        self.assertEqual(status.deleted, ["f0.sfl"])
+        self.assertEqual(status.deleted, [f"f{i}.sfl" for i in range(logclean.STALL_STREAK)])
         self.assertTrue(status.stalled)
+
+    def test_a_concurrent_write_does_not_stop_the_cleanup(self):
+        """★ 消した直後に、同時に書いている記録が空きを食っても（1回だけ減る）打ち切らない。
+        以前は1回で `stalled` になり、空きが戻らないまま次の呼び出しを待っていた。"""
+        for i in range(4):
+            self._touch(f"f{i}.sfl", age_s=500 - i)
+        # 最初の1本の後は書き込みに食われて減り、その後は消すたびに空く
+        usages = iter([fake_disk_usage(100, 2.0), fake_disk_usage(100, 1.9),
+                       fake_disk_usage(100, 3.0), fake_disk_usage(100, 6.0)])
+        with mock.patch("raspi.rec.logclean.shutil.disk_usage",
+                        side_effect=lambda _p: next(usages)):
+            status = logclean.check_disk(self.tmp, critical_free_pct=5.0, keep_newest=0)
+        self.assertFalse(status.stalled)
+        self.assertEqual(status.deleted, ["f0.sfl", "f1.sfl", "f2.sfl"])
+        self.assertAlmostEqual(status.free_pct, 6.0)
 
     def test_newest_files_are_kept(self):
         """新しい順に `keep_newest` 本は、空きが戻らなくても消さないこと。"""

@@ -213,5 +213,36 @@ class TestFrontendIdentical(unittest.TestCase):
         self.assertTrue(np.array_equal(ma, mb))
 
 
+
+class TestBuildFailureIsReported(unittest.TestCase):
+    """★ P-4: C 版を組めないとき、黙って Python 版（数倍遅い）に落ちない。"""
+
+    def test_failure_warns_and_shows_in_status(self):
+        import subprocess
+        from unittest import mock
+
+        from slam2d.core import cbuild
+        err = subprocess.CalledProcessError(1, ["cc"], stderr=b"cc: error: no such thing")
+        with mock.patch.dict("os.environ", {"SURGE_NO_NATIVE": ""}), \
+             mock.patch.object(cbuild, "_build", side_effect=err), \
+             self.assertLogs("slam2d.core.cbuild", level="WARNING") as logs:
+            lib = cbuild.load(native.SOURCE, "test-fail", {})
+        self.assertIsNone(lib)
+        self.assertIn("test-fail", logs.output[0])
+        st = cbuild.status()["test-fail"]
+        self.assertTrue(st.startswith("failed:"), st)
+        self.assertIn("no such thing", st)
+
+    def test_disabled_and_ok_are_distinguished(self):
+        from unittest import mock
+
+        from slam2d.core import cbuild
+        with mock.patch.dict("os.environ", {"SURGE_NO_NATIVE": "1"}):
+            self.assertIsNone(cbuild.load(native.SOURCE, "test-off", {}))
+        self.assertEqual(cbuild.status()["test-off"], "disabled")
+        if NATIVE:
+            self.assertEqual(cbuild.status()["slam2d"], "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

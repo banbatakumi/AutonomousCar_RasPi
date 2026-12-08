@@ -506,5 +506,125 @@ class TestAsyncFrameLog(TempDirCase):
         self.assertTrue(all(n == "sfl-writer" for n in calls))
 
 
+class TestSameNameRestart(TempDirCase):
+    """★ B-10: 停止→開始を1秒以内にすると同じ名前になる。旧スレッドが書き終える前に新しい記録が
+    同じファイルを `"wb"` で開くと、切り詰められて「新ヘッダ＋穴＋旧レコード」の壊れたファイルになっていた。"""
+
+    def test_second_writer_on_the_same_path_does_not_truncate_the_first(self):
+        p = self.tmp / "a.sfl"
+        a = FrameLogWriter(p, flush_interval_s=0.0)
+        a.write_rx(1, packets.Telemetry.TYPE, 0, b"old0")
+        b = FrameLogWriter(p, flush_interval_s=0.0)          # 旧スレッドがまだ書いている間に開く
+        a.write_rx(2, packets.Telemetry.TYPE, 1, b"old1")
+        b.write_rx(3, packets.Telemetry.TYPE, 0, b"new0")
+        a.close()
+        b.close()
+        self.assertNotEqual(a.path, b.path)
+        self.assertEqual(a.path, p)
+        for w, want in ((a, [b"old0", b"old1"]), (b, [b"new0"])):
+            with FrameLogReader(w.path) as r:
+                recs = list(r)
+                self.assertFalse(r.truncated)
+                self.assertFalse(r.corrupt)
+            self.assertEqual([x.payload for x in recs if x.kind == Kind.RX], want)
+            self.assertEqual(recs[-1].json()["name"], "close")
+
+    def test_async_logs_opened_back_to_back_get_distinct_files(self):
+        p = default_log_path(self.tmp)
+        a = AsyncFrameLog(p)
+        a.write_tx(1, 1, 1, b"a")
+        b = AsyncFrameLog(default_log_path(self.tmp))       # 同じ秒なら同じ名前を返しうる
+        b.write_tx(2, 1, 1, b"b")
+        a.close(wait_s=5.0)
+        b.close(wait_s=5.0)
+        self.assertNotEqual(a.path, b.path)
+        for log, want in ((a, b"a"), (b, b"b")):
+            with FrameLogReader(log.path) as r:
+                self.assertEqual([x.payload for x in r if x.kind == Kind.TX], [want])
+
+    def test_default_log_path_skips_existing_names(self):
+        p1 = default_log_path(self.tmp)
+        p1.write_bytes(b"")
+        with mock.patch("raspi.rec.framelog.time.strftime", return_value=p1.stem.split("_", 1)[1]):
+            p2 = default_log_path(self.tmp)
+        self.assertNotEqual(p1, p2)
+        self.assertFalse(p2.exists())
+
+
+class TestCorruptTail(TempDirCase):
+    """★ B-11: ゼロ埋め・ごみの末尾を正常なレコードとして読まない。"""
+
+    def _sample(self, p: Path) -> int:
+        with FrameLogWriter(p) as w:
+            w.write_rx(1000, packets.Telemetry.TYPE, 0, b"\x01\x02")
+            w.write_event(2000, "x")
+        with FrameLogReader(p) as r:
+            return len(list(r))
+
+    def test_zero_filled_tail_sets_corrupt_and_stops(self):
+        """電源断で、ファイルの長さだけ伸びて中身が 0 のブロックが末尾に付くことがある。"""
+        p = self.tmp / "a.sfl"
+        n = self._sample(p)
+        with open(p, "ab") as f:
+            f.write(bytes(4096))
+        with FrameLogReader(p) as r:
+            recs = list(r)
+        self.assertEqual(len(recs), n)
+        self.assertTrue(r.corrupt)
+        self.assertFalse(r.truncated)
+        self.assertIn("t_ns", r.corrupt_reason)
+
+    def test_garbage_kind_and_flags_and_length_are_detected(self):
+        cases = {
+            "kind": struct.pack("<BBBBQH", 9, 0, 0, 0, 5000, 0),
+            "flags": struct.pack("<BBBBQH", Kind.RX, 1, 0, 0x80, 5000, 0),
+            "length": struct.pack("<BBBBQH", Kind.RX, 1, 0, 0, 5000, 300) + bytes(300),
+            "event_fields": struct.pack("<BBBBQH", Kind.EVENT, 7, 0, 0, 5000, 2) + b"{}",
+            "empty_event": struct.pack("<BBBBQH", Kind.EVENT, 0, 0, 0, 5000, 0),
+        }
+        for what, tail in cases.items():
+            with self.subTest(what=what):
+                p = self.tmp / f"{what}.sfl"
+                n = self._sample(p)
+                with open(p, "ab") as f:
+                    f.write(tail)
+                with FrameLogReader(p) as r:
+                    recs = list(r)
+                self.assertEqual(len(recs), n)
+                self.assertTrue(r.corrupt)
+
+    def test_healthy_log_is_not_corrupt(self):
+        p = self.tmp / "a.sfl"
+        self._sample(p)
+        with FrameLogReader(p) as r:
+            list(r)
+        self.assertFalse(r.corrupt)
+        self.assertEqual(r.corrupt_reason, "")
+
+
+class TestAsyncDropEvent(TempDirCase):
+    def test_drops_are_written_as_an_event_once_caught_up(self):
+        """溢れて捨てた件数は、追いついた時点で EVENT `dropped` として残る（黙って欠けない）。"""
+        import threading
+        gate = threading.Event()
+        orig = FrameLogWriter.__init__
+
+        def slow_init(self_, *a, **kw):
+            gate.wait(5.0)
+            orig(self_, *a, **kw)
+
+        with mock.patch.object(FrameLogWriter, "__init__", slow_init):
+            log = AsyncFrameLog(self.tmp / "b.sfl", queue_max=10)
+            for i in range(100):
+                log.write_tx(1000 + i, 1, i & 0xFF, b"x")
+            gate.set()
+            log.close(wait_s=5.0)
+        with FrameLogReader(self.tmp / "b.sfl") as r:
+            ev = [x.json() for x in r if x.kind == Kind.EVENT]
+        drops = [e for e in ev if e["name"] == "dropped"]
+        self.assertEqual(sum(e["n"] for e in drops), 90)
+        self.assertEqual(drops[-1]["total"], 90)
+
+
 if __name__ == "__main__":
     unittest.main()

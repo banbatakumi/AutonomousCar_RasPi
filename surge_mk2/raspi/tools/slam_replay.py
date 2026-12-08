@@ -167,6 +167,10 @@ class SlamReplay:
         #: planning_node と同じく、車体の内側の点は SLAM に渡さない（`raspi/nav/body_mask.py`）
         self._body = body_ranges(veh.footprint, veh.lidar_x, veh.lidar_y)
         self.log = log
+        if log.lidar_mount is None:
+            # 点群の重ね描き（`/viz/slam2d/scan`）は SLAM と同じ取付位置で置く。SLAM の姿勢は base_link
+            # （後輪車軸中心）のもので、点は LiDAR 中心の距離なので、足さないと地図より取付位置ぶん後ろに描かれる
+            log.lidar_mount = (veh.lidar_x, veh.lidar_y, veh.lidar_yaw)
         self.nav = Slam2dNav(resolution=MAP_RES, size_m=MAP_SIZE_M,
                              lidar_x=veh.lidar_x, lidar_y=veh.lidar_y,
                              max_range=MAP_MAX_RANGE, loop_closure=loop_closure)

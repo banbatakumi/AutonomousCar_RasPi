@@ -98,6 +98,15 @@ class TestFindLoopClosure(unittest.TestCase):
                                  max_correction_per_m=0.0)
         self.assertIsNone(find_loop_closure(kfs, len(kfs) - 1, config=cfg))
 
+    def test_implausible_rotation_is_rejected(self):
+        """★ 回転の補正量にも、走った距離に比例した上限がある（並進だけ見ていると回った取り違えが通る）。"""
+        kfs = _keyframes(_straight_and_back(drift=(0.0, 0.1, math.radians(6.0))))
+        loose = LoopDetectorConfig(min_path_gap=4.0, radius=1.5)
+        self.assertIsNotNone(find_loop_closure(kfs, len(kfs) - 1, config=loose))
+        tight = LoopDetectorConfig(min_path_gap=4.0, radius=1.5,
+                                   max_rot_correction=math.radians(2.0), max_rot_correction_per_m=0.0)
+        self.assertIsNone(find_loop_closure(kfs, len(kfs) - 1, config=tight))
+
     def test_large_drift_is_found_with_the_wide_search(self):
         """50cm・6°のドリフトでも、粗→細の多段探索で拾える。
 

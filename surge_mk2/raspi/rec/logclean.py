@@ -37,6 +37,7 @@ __all__ = [
     "DEFAULT_MAX_DELETE_PER_CALL",
     "DEFAULT_KEEP_NEWEST",
     "ACTIVE_GUARD_S",
+    "STALL_STREAK",
 ]
 
 #: 世代管理の削除候補にする拡張子。`.sfl`（UART生ログ）と `.mcap`（オフライン
@@ -60,6 +61,11 @@ DEFAULT_MAX_DELETE_PER_CALL = 50
 #: 新しい順にこの本数は消さない。空きを食っているのがログ以外（OS のジャーナル・記録中の
 #: 1本の肥大など）のとき、消しても回復しないのに直近の走行記録まで失うのを防ぐ
 DEFAULT_KEEP_NEWEST = 3
+
+#: 消しても空きが増えなかったのが**この回数続いたら**打ち切る（`DiskStatus.stalled`）。1回で
+#: 打ち切ると、同時に書いている記録（io_node の `.sfl`・logger_node の `.mcap`。ext4 は数秒ごとに
+#: まとめてブロックを確保する）が消した直後に空きを食っただけで、本物の原因（ログ以外）と見分けられない
+STALL_STREAK = 3
 
 #: 最後の書き込みからこの秒数以内のファイルは消さない（誰かが記録中）。`protect` で守れるのは
 #: 呼んだプロセス自身のファイルだけで、io_node の `.sfl` と logger_node の `.mcap` は互いを
@@ -87,7 +93,7 @@ class DiskStatus:
     #: 実際に削除したファイル名（古い順）
     deleted: list[str] = field(default_factory=list)
     freed_bytes: int = 0
-    #: 消したのに空きが増えなかったので打ち切った（原因はログ以外にある）
+    #: 消したのに空きが増えないのが `STALL_STREAK` 回続いたので打ち切った（原因はログ以外にある）
     stalled: bool = False
     #: 空き容量そのものが取得できなかった場合の理由。非 None なら他のフィールドは無意味
     error: str | None = None
@@ -147,6 +153,7 @@ def check_disk(log_dir: str | Path, *,
     candidates = [p for p in candidates
                   if p not in protect_set and _safe_mtime(p) <= newest_ok]
 
+    no_gain = 0
     for p in candidates:
         if len(status.deleted) >= max_delete:
             break
@@ -164,11 +171,16 @@ def check_disk(log_dir: str | Path, *,
         except OSError:
             break
         if size > 0 and usage.free <= prev_free:
-            # 消したのに空きが増えていない。空きを食っているのはログではない（または
-            # 誰かが開いたままのファイルだった）ので、これ以上消しても記録を失うだけ
-            status.stalled = True
-            status.free_bytes = usage.free
-            break
+            no_gain += 1
+            if no_gain >= STALL_STREAK:
+                # 消しても空きが増えないのが続いた。空きを食っているのはログではない（または
+                # 誰かが開いたままのファイルだった）ので、これ以上消しても記録を失うだけ。
+                # 1回だけなら同時の書き込みが食った分かもしれないので続ける（`STALL_STREAK`）
+                status.stalled = True
+                status.free_bytes = usage.free
+                break
+        else:
+            no_gain = 0
         status.free_bytes = usage.free
         status.total_bytes = usage.total
         status.free_pct = (usage.free / usage.total * 100.0) if usage.total else 100.0
