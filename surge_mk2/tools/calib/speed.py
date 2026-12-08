@@ -47,11 +47,10 @@ from . import loop
 from .encoder import _stm_time
 from .log import Log
 from .result import Result
+from .vehicle_consts import MASS_KG, WHEEL_RADIUS_M
 
 __all__ = ["PlantFit", "fit_plant", "design_pi", "PiDesign", "analyze", "WHEEL_RADIUS_M", "MASS_KG"]
 
-WHEEL_RADIUS_M = 0.030
-MASS_KG = 2.0
 G_NOMINAL = 1.0 / (WHEEL_RADIUS_M * MASS_KG)
 #: ファームの値（`drive.h`）。1輪あたりのトルクの上限・制御周期
 MAX_TORQUE_NM = MAX_TARGET_TORQUE_NM

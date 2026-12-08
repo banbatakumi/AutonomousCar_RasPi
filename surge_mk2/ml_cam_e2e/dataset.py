@@ -7,8 +7,8 @@
 （`raspi/nodes/cam_e2e_node.py`）と同じ関数なので、学習した絵と実車で
 モデルに入る絵が食い違わない。
 
-向きをずらす拡張（`yaw_max_deg > 0`）は `yaw_aug.py`、ブレ・ノイズ・色味・JPEG の外乱
-（`photo_strength > 0`）は `photo_aug.py` 参照。拡張しない絵（検証・評価）は推論と同じ
+向きをずらす拡張（`yaw_max_deg > 0`）は `ml_common/yaw_aug.py`、ブレ・ノイズ・色味・JPEG の外乱
+（`photo_strength > 0`）と明るさの揺らぎ・反転は `ml_common/augment.py` 参照（`ml_e2e` と共通）。拡張しない絵（検証・評価）は推論と同じ
 中央の窓（`crop_window`）になる。
 
 ## 左右2台
@@ -27,7 +27,6 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
 
 import numpy as np  # noqa: E402
@@ -35,16 +34,11 @@ import torch  # noqa: E402
 from torch.utils.data import Dataset  # noqa: E402
 
 from raspi.core.cam_e2e_preproc import crop_margin_px, crop_window, normalize, resize_area  # noqa: E402
-import photo_aug  # noqa: E402
-from samples import Sample, left_path, load_rgb, speed_norm, steer_norm  # noqa: E402
-from yaw_aug import sample_psi, yawed_window  # noqa: E402
+from ml_common.augment import brightness_jitter, flip_pair, photo_pair  # noqa: E402
+from ml_cam_e2e.samples import Sample, left_path, load_rgb, speed_norm, steer_norm  # noqa: E402
+from ml_common.yaw_aug import sample_psi, yawed_window  # noqa: E402
 
 __all__ = ["load_rgb", "DriveDataset"]
-
-#: 明るさ（加算）とコントラスト（乗算）の揺らぎ幅。照明や露出の違いに
-#: 引きずられないようにする程度の弱い値
-_BRIGHTNESS = 25.0
-_CONTRAST = 0.2
 
 
 class DriveDataset(Dataset):
@@ -72,13 +66,13 @@ class DriveDataset(Dataset):
         self.std = std
         #: 左右の切り落とし（`cam_e2e_preproc.crop_window`）。推論と同じ値
         self.crop_x = crop_x
-        #: 向きをずらす拡張の最大角 [deg]。0 で拡張しない（`yaw_aug.py`）
+        #: 向きをずらす拡張の最大角 [deg]。0 で拡張しない（`ml_common/yaw_aug.py`）
         self.yaw_max_deg = yaw_max_deg
         #: 戻す舵の係数: δ' = δ − k·ψ
         self.yaw_k = yaw_k
         self.fx_px = fx_px
         self.body_mask = body_mask
-        #: ブレ・ノイズ・色味・JPEG の外乱の強さの倍率。0 で無効（`photo_aug.py`）
+        #: ブレ・ノイズ・色味・JPEG の外乱の強さの倍率。0 で無効（`ml_common/augment.py`）
         self.photo_strength = photo_strength
         #: 左カメラの fx と車体マスク（モジュールdocstring「左右2台」）
         self.fx_px_left = fx_px_left
@@ -98,8 +92,7 @@ class DriveDataset(Dataset):
         if self.augment and self.photo_strength > 0:
             # 元の解像度で掛ける（縮小の後だとノイズが強すぎ、ブレが細かすぎる）。
             # 乱数は np.random から種を取り、学習の seed で再現できるようにする。左右は同じ種（同じ外乱）
-            seed = np.random.randint(0, 2**31)
-            rgbs = [photo_aug.apply(r, np.random.default_rng(seed), self.photo_strength) for r in rgbs]
+            rgbs = photo_pair(rgbs, self.photo_strength)
         if self.augment and self.yaw_max_deg > 0:
             psi = sample_psi(self.yaw_max_deg)
             fxs = (self.fx_px, self.fx_px_left)
@@ -118,11 +111,9 @@ class DriveDataset(Dataset):
                 # 「右カーブの絵に左へ切れという教師信号」になり学習が矛盾する
                 # （DAVE-2/DonkeyCar系の定番手法）。速度は左右で変わらない。
                 # 左右は入れ替えてから鏡像にする（モジュールdocstring「左右2台」）
-                smalls = [x[:, ::-1, :] for x in smalls[::-1]]
+                smalls = flip_pair(smalls)
                 steer = -steer
-            gain = 1.0 + np.random.uniform(-_CONTRAST, _CONTRAST)
-            bias = np.random.uniform(-_BRIGHTNESS, _BRIGHTNESS)
-            smalls = [np.clip(x.astype(np.float32) * gain + bias, 0.0, 255.0) for x in smalls]
+            smalls = brightness_jitter(smalls)
 
         img = np.concatenate([normalize(x, self.mean, self.std)[0] for x in smalls], axis=0)
         return torch.from_numpy(img), torch.tensor([steer, speed], dtype=torch.float32)

@@ -37,6 +37,9 @@
 （logger_node は同期中の左右を同じ瞬間の組として焼く）。右を manifest の行にし、左は同じ名前に `_left` を付けて隣に置く
 （`samples.left_path`）。組にならなかった右の画像は「左のコマが無い」で落とす（同期していない間の記録）。
 
+記録したときの校正値（`max_steer`・`steer_link`・fx。記録のメタデータ `provenance`）を、記録ごとに `calib.json` へ
+書く（`samples.py`「記録したときの校正値」）。無い古い記録は `null` で、学習は `--assume-current-calib` が無ければ止まる。
+
 何枚がどの理由で落ちたかは最後に表示する——トルクモードで録ってしまって
 全滅、というのを黙って 0 枚にしない。
 
@@ -61,7 +64,6 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
 
 try:
@@ -71,7 +73,7 @@ except ImportError:
           file=sys.stderr)
     raise
 
-from samples import MANIFEST_COLUMNS, left_path  # noqa: E402
+from ml_cam_e2e.samples import MANIFEST_COLUMNS, left_path, load_calib, save_calib  # noqa: E402
 
 from raspi.core.cam_e2e_preproc import STEREO_PAIR_TOL_NS  # noqa: E402
 from raspi.msgs.types import TOPIC_CMD, TOPIC_VEHICLE_STATE  # noqa: E402
@@ -79,7 +81,7 @@ from raspi.msgs.types import TOPIC_CMD, TOPIC_VEHICLE_STATE  # noqa: E402
 __all__ = ["VIZ_IMAGE_PREFIX", "CMD_MCAP_TOPIC", "STATE_MCAP_TOPIC", "MODE_MANUAL", "MODE_AUTO",
            "REASON_AUTO",
            "load_series", "load_cmd_series", "nearest_cmd", "reject_reason",
-           "iter_valid_pairs", "count_valid_pairs", "extract_one", "check_manifest_header",
+           "iter_valid_pairs", "count_valid_pairs", "extract_one", "check_manifest_header", "record_calib",
            "DEFAULT_LABEL_SHIFT_MS"]
 
 #: `raspi/rec/mcap_log.py` の `VIZ_IMAGE_PREFIX` と同じ値
@@ -277,6 +279,22 @@ def extract_one(mcap_path: Path, out_dir: Path, writer: csv.writer, *,
     return n, acc_by_cam
 
 
+def record_calib(mcap_path: Path, out_dir: Path) -> dict | None:
+    """記録したときの校正値（`ml_common.calib.calib_for_recording`）。画像の幅は書き出した右の画像から。
+    記録に校正値が無い・画像を書かなかったなら `None`。"""
+    from PIL import Image
+
+    from ml_common.calib import calib_for_recording
+
+    first = next((p for p in sorted(out_dir.glob(f"{mcap_path.stem}_*.jpg"))
+                  if not p.stem.endswith("_left") and p.stem.rsplit("_", 2)[0] == mcap_path.stem), None)
+    if first is None:
+        return None
+    with Image.open(first) as img:
+        width = img.size[0]
+    return calib_for_recording(mcap_path, width)
+
+
 def check_manifest_header(manifest_path: Path) -> bool:
     """既存の manifest が今の列構成か。違えば追記すると列がずれるので使わせない。"""
     with open(manifest_path, newline="") as f:
@@ -345,6 +363,7 @@ def main() -> int:
     total_written = 0
     acc_by_cam: dict[str, float] = {}
     rejects: Counter = Counter()
+    calib = load_calib(args.out)
     with open(manifest_path, "a", newline="") as mf:
         w = csv.writer(mf)
         if is_new:
@@ -355,7 +374,11 @@ def main() -> int:
                                         keep_ratio=keep_ratio, acc_by_cam=acc_by_cam,
                                         label_shift_ns=label_shift_ns, rejects=rejects,
                                         include_auto=args.include_auto)
-            print(f"# {p.name}: {n}枚")
+            if n:
+                calib[p.name] = record_calib(p, args.out)
+                save_calib(args.out, calib)
+            print(f"# {p.name}: {n}枚" + ("" if not n or calib.get(p.name) else "（★記録に校正値が無い。学習は "
+                                                                              "--assume-current-calib が要る）"))
             total_written += n
 
     print(f"# 合計 {total_written}枚 → {args.out}/manifest.csv に追記")

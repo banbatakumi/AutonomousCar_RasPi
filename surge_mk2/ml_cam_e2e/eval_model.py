@@ -23,13 +23,13 @@ PyTorch のチェックポイントではなく ONNX を、実車と同じ前処
 手本の線の上の絵だけで測った誤差は、線から外れたときに戻せるかを測れない
 （Codevilla et al. 2018: オフラインの誤差は実走の良さとほとんど対応しない）。
 v4 は val 誤差 0.5° でも実車では数mで線を外れた。そこで、絵を「車が向きを ψ
-変えた絵」に作り替え（`yaw_aug.py` と同じ方法）、舵がどれだけ戻す向きに動くか
+変えた絵」に作り替え（`ml_common/yaw_aug.py` と同じ方法）、舵がどれだけ戻す向きに動くか
 （`yaw_response`）を出す。**負で大きいほど戻す力が強い。** 手本の追従（pure pursuit・
 先読み 0.3〜0.6m）は約 −0.8〜−1.5、v4 は約 −0.12 だった。
 
 ## 外乱で舵がどれだけ変わるか
 
-舵の正解を変えない外乱（ブレ・ノイズ・色味・JPEG・明るさ。`photo_aug.py`）を掛けた絵と
+舵の正解を変えない外乱（ブレ・ノイズ・色味・JPEG・明るさ。`ml_common/augment.py`）を掛けた絵と
 元の絵で舵を比べる（`perturbation_response`）。**変化が小さいほど外乱に強い。** 特に
 横ブレは「旋回の速さの手がかり」になりやすく、ブレで舵が増える・減るモデルは手本と違う
 速度で走ると舵が合わない（2026-10-30、v6 は横ブレ 20px で舵が 1.4 倍）。切っている場面の
@@ -45,13 +45,12 @@ import math
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
 
-import samples as S  # noqa: E402
+from ml_cam_e2e import samples as S  # noqa: E402
 
 __all__ = ["EVAL_COLUMNS", "SPLIT_TRAIN", "SPLIT_VAL", "SPLIT_UNUSED", "SPLIT_NEW",
-           "split_of", "speed_trained", "load_train_config", "read_eval", "summarize",
+           "split_of", "exclusions_changed", "speed_trained", "load_train_config", "read_eval", "summarize",
            "worst_segments", "perturbations", "perturbation_response"]
 
 EVAL_COLUMNS = ["file", "source_mcap", "cam", "t_capture_ns", "split",
@@ -73,11 +72,22 @@ def split_of(sample: S.Sample, exclusions: list[S.Exclusion], train_cfg: dict) -
     sources = train_cfg.get("train_sources")
     if sources is not None and sample.source_mcap not in sources:
         return SPLIT_NEW
+    # 記録単位で分けた run（`samples.split`）は選んだ記録で言い直す。無い（記録が1本・古い run）ならかたまり単位
+    val_sources = train_cfg.get("val_sources")
+    if val_sources is not None:
+        return SPLIT_VAL if sample.source_mcap in val_sources else SPLIT_TRAIN
     is_val = S.is_val(sample.source_mcap, sample.t_ns,
                       block_s=float(train_cfg.get("block_s", 5.0)),
                       val_ratio=float(train_cfg.get("val_ratio", 0.15)),
                       seed=int(train_cfg.get("seed", 0)))
     return SPLIT_VAL if is_val else SPLIT_TRAIN
+
+
+def exclusions_changed(exclusions: list[S.Exclusion], train_cfg: dict) -> bool:
+    """学習した後に除外区間を付け直したか（`train_config.json` の `exclusions_sha` と比べる。無い古い run は False）。
+    変わっていれば `split_of` の train/unused は今の除外で数えたもので、学習に実際に使った組とずれる。"""
+    sha = train_cfg.get("exclusions_sha")
+    return sha is not None and sha != S.exclusions_sha(exclusions)
 
 
 def load_train_config(run_dir: Path) -> dict:
@@ -179,7 +189,7 @@ def yaw_response(model, pairs: list, fx_px, body, deg: float = 3.0) -> list[floa
     学習の拡張と同じ絵になる。同じ ψ を左右両方に掛ける。
     """
     import numpy as np
-    from yaw_aug import yawed_window
+    from ml_common.yaw_aug import yawed_window
 
     fxs = tuple(fx_px) if isinstance(fx_px, (tuple, list)) else (fx_px, fx_px)
     bodies = tuple(body) if isinstance(body, (tuple, list)) else (body, body)
@@ -206,7 +216,7 @@ def yaw_response(model, pairs: list, fx_px, body, deg: float = 3.0) -> list[floa
 def perturbations() -> list[tuple[str, object]]:
     """`perturbation_response` で掛ける外乱（名前, 関数）。強さは `photo_aug` の既定の上限付近。"""
     import numpy as np
-    import photo_aug as pa
+    from ml_common import augment as pa
 
     def blur(px):
         return lambda rgb: pa.horizontal_blur(rgb, round(rgb.shape[1] * px / 640))
@@ -269,6 +279,9 @@ def main() -> int:
               "既定の振り分けで val/train を決めます",
               file=sys.stderr)
     exclusions = S.load_exclusions(args.frames)
+    if exclusions_changed(exclusions, train_cfg):
+        print("# 警告: 学習した後に除外区間が変わっている。train/unused の表示は今の除外で数えたもので、"
+              "学習に実際に使った組とずれる", file=sys.stderr)
     n_all = len(samples)
     samples = [s for s in samples if S.has_left(s)]
     if len(samples) < n_all:
@@ -314,7 +327,7 @@ def main() -> int:
     print(f"# 書き出し完了: {out_path}")
 
     # ── ずれへの応答（モジュールdocstring参照） ──
-    from yaw_aug import BODY_MASK_LEFT_NAME, camera_fx_px, ensure_body_mask
+    from ml_common.yaw_aug import BODY_MASK_LEFT_NAME, camera_fx_px, ensure_body_mask
 
     from raspi.core.vehicle import Vehicle
 

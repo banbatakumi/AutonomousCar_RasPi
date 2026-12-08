@@ -3,7 +3,7 @@
     python3 ml_cam_e2e/train.py --frames ml_cam_e2e/runs/v1/frames --epochs 30 \\
         --out ml_cam_e2e/runs/v1
 
-`samples.py` が決めた「学習に使うペア」を時間のかたまり単位で train/val に分け、
+`samples.py` が決めた「学習に使うペア」を記録単位（1本だけなら時間のかたまり単位）で train/val に分け、
 `DriveRegressionModel` を学習する。毎エポック、検証データでの操舵と速度の
 平均絶対誤差を表示する。
 
@@ -16,7 +16,7 @@
 ## ずれから戻る舵は「向きをずらした絵」で教える
 
 `--yaw-aug-deg`（既定 6°）で絵を ±その角度だけ横にずらし、舵のラベルを
-`δ − k·ψ`（`--yaw-aug-k`）に補正する。詳細と理由は `yaw_aug.py`。0 で無効
+`δ − k·ψ`（`--yaw-aug-k`）に補正する。詳細と理由は `ml_common/yaw_aug.py`。0 で無効
 は使えない（左右2台の前処理の版3は左右の切り落としが要る）。
 
 ## 左右2台
@@ -36,23 +36,23 @@ import time
 from collections import Counter
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
 
 import torch  # noqa: E402
 from torch.utils.data import DataLoader, WeightedRandomSampler  # noqa: E402
 
-import samples as S  # noqa: E402
-from dataset import DriveDataset  # noqa: E402
-from ml_common.train_utils import BestTracker, make_optimizer, pick_device, seed_all, train_epoch  # noqa: E402
-from model import DriveRegressionModel  # noqa: E402
+from ml_cam_e2e import samples as S  # noqa: E402
+from ml_common.calib import CalibError, add_assume_arg, resolve  # noqa: E402
+from ml_cam_e2e.dataset import DriveDataset  # noqa: E402
+from ml_common.train_utils import (BestTracker, ensure_best, make_optimizer, pick_device, reset_best, seed_all,  # noqa: E402
+                                   train_epoch)
+from ml_cam_e2e.model import DriveRegressionModel  # noqa: E402
 from raspi.core.cam_e2e_preproc import (  # noqa: E402
     PREPROC_VERSION_STEREO,
     STEREO_CAMS,
 )
-from raspi.core.vehicle import Vehicle  # noqa: E402
-from samples import load_rgb  # noqa: E402
-from yaw_aug import BODY_MASK_LEFT_NAME, camera_fx_px, ensure_body_mask, front_fx_px, margin_for  # noqa: E402
+from ml_cam_e2e.samples import load_rgb  # noqa: E402
+from ml_common.yaw_aug import BODY_MASK_LEFT_NAME, ensure_body_mask, margin_for  # noqa: E402
 
 __all__ = ["select_samples", "loss_fn", "train_one_epoch", "evaluate", "pick_device"]
 
@@ -122,20 +122,21 @@ def main() -> int:
                     help="損失での速度の重み（操舵=1 に対して）。既定の 0 は舵だけを学習する"
                          "——実車の planner は速度を舵から決め、モデルの速度出力を使わない")
     ap.add_argument("--speed-ref", type=float, default=0.0,
-                    help="速度の正規化基準[m/s]。0 なら学習データの最高速度")
+                    help="速度の正規化基準[m/s]。0 なら学習側のデータの最高速度×1.25（samples.train_speed_ref）")
     ap.add_argument("--no-flip", action="store_true",
                     help="左右反転の拡張を使わない（片側通行など左右対称でないコース向け）")
     ap.add_argument("--yaw-aug-deg", type=float, default=6.0,
-                    help="向きをずらす拡張の最大角[deg]（yaw_aug.py）。0 で無効。"
+                    help="向きをずらす拡張の最大角[deg]（ml_common/yaw_aug.py）。0 で無効。"
                          "左右をこの角度ぶん切り落とした窓で学習・推論する")
     ap.add_argument("--yaw-aug-k", type=float, default=0.8,
                     help="ずらした向き ψ から戻す舵の係数（δ − k·ψ）。"
                          "先読み距離 Ld の pure pursuit なら 2L/Ld（L=0.23m・Ld≈0.6m で約0.8）")
     ap.add_argument("--photo-aug", type=float, default=1.0,
-                    help="ブレ・ノイズ・色味・JPEG の外乱の強さの倍率（photo_aug.py）。0 で無効")
+                    help="ブレ・ノイズ・色味・JPEG の外乱の強さの倍率（ml_common/augment.py）。0 で無効")
     ap.add_argument("--no-pretrained", action="store_true",
                     help="ImageNet 事前学習重みを使わない（オフライン環境・動作確認向け）")
     ap.add_argument("--seed", type=int, default=0)
+    add_assume_arg(ap)
     args = ap.parse_args()
 
     # torch だけでなく np.random・random も固定する。`dataset.py` の水増しは np.random から種を取り、
@@ -155,11 +156,23 @@ def main() -> int:
               f"先に `ml_cam_e2e/extract_pairs.py` でデータを作ってください", file=sys.stderr)
         return 2
 
-    vehicle = Vehicle.load()
-    max_steer = vehicle.max_steer
-    speed_ref = args.speed_ref if args.speed_ref > 0 else S.auto_speed_ref(used)
+    # 校正値は記録したときのもの（今の vehicle.toml は見ない。`ml_common/calib.py`・レビュー B-12）
+    src_w = load_rgb(used[0].path).shape[1]
+    calib = S.load_calib(args.frames)
+    try:
+        cal = resolve({src: calib.get(src) for src in sorted({s.source_mcap for s in used})},
+                      assume_current=args.assume_current_calib, image_w=src_w)
+    except CalibError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    for warn in cal.warnings:
+        print(f"!! {warn}", file=sys.stderr)
+    max_steer = cal.max_steer
+    val_sources = S.val_sources(used, val_ratio=args.val_ratio, seed=args.seed)
     train_s, val_s = S.split(used, block_s=args.block_s, val_ratio=args.val_ratio,
                              seed=args.seed)
+    # 速度の基準は学習側だけから、余裕を足して決める（`samples.train_speed_ref`。レビュー B-14）
+    speed_ref = args.speed_ref if args.speed_ref > 0 else S.train_speed_ref(train_s)
     if not train_s:
         print("学習側に1件も振り分けられませんでした（データが短すぎます）", file=sys.stderr)
         return 2
@@ -167,9 +180,7 @@ def main() -> int:
         print("# 警告: 検証データが0件です（記録が短い）。val_mae は nan になり、"
               "最後のエポックを best.pt にします", file=sys.stderr)
 
-    src_w = load_rgb(used[0].path).shape[1]
-    fx_px = front_fx_px(vehicle, src_w)
-    fx_px_left = camera_fx_px(vehicle, "left", src_w)
+    fx_px, fx_px_left = cal.fx_px, cal.fx_px_left
     crop_x = margin_for(args.yaw_aug_deg, max(fx_px, fx_px_left)) / src_w
     body_mask = ensure_body_mask(args.frames, [s.path for s in used])
     body_mask_left = ensure_body_mask(args.frames, [S.left_path(s.path) for s in used],
@@ -210,7 +221,12 @@ def main() -> int:
         "crop_x": crop_x, "yaw_aug_deg": args.yaw_aug_deg, "yaw_aug_k": args.yaw_aug_k,
         "fx_px": fx_px, "fx_px_left": fx_px_left, "photo_aug": args.photo_aug,
         "max_steer": max_steer, "speed_ref": speed_ref,
-        "steer_link": list(vehicle.steer_link),
+        "steer_link": list(cal.steer_link),
+        "calib_assumed": cal.assumed,                   # 今の vehicle.toml で補った記録（--assume-current-calib）
+        # 検証に回した記録（記録単位の分割。1本だけのときは None でかたまり単位。`eval_model.split_of`）
+        "val_sources": val_sources,
+        # 学習したときの除外区間（`eval_model.split_of` が今の除外と食い違っていないか確かめる）
+        "exclusions_sha": S.exclusions_sha(S.load_exclusions(args.frames)),
         "block_s": args.block_s, "val_ratio": args.val_ratio, "seed": args.seed,
         "balance": args.balance, "speed_weight": args.speed_weight,
         "flip": not args.no_flip, "epochs": args.epochs,
@@ -228,6 +244,7 @@ def main() -> int:
     write_config()
 
     tracker = BestTracker("min")
+    reset_best(args.out)          # 前の run の best.pt を残さない（全エポック NaN のとき取り違える）
     t0 = time.time()
     for epoch in range(1, args.epochs + 1):
         loss = train_one_epoch(model, train_loader, optimizer, device, args.speed_weight)
@@ -245,6 +262,8 @@ def main() -> int:
     if not val_s:
         torch.save(model.state_dict(), args.out / "best.pt")
     torch.save(model.state_dict(), args.out / "last.pt")
+    if ensure_best(args.out):
+        print("!! 検証の値が全エポックで NaN だった。最後のエポックを best.pt にする", file=sys.stderr)
     best = tracker.info or (math.nan, math.nan)
     write_config(best_val_mae=best[0], best_val_speed_mae=best[1])
     print(f"# 完了。最良 val_mae={best[0]:.4f}  val_speed_mae={best[1]:.4f} → {args.out}/best.pt")

@@ -8,15 +8,14 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import cv2  # noqa: E402
 
-from dataset import Box, RunPaths, read_labels, write_classes, write_labels  # noqa: E402
-from extract_frames import extract_one  # noqa: E402
-from prelabel import prelabel  # noqa: E402
+from ml_arrow_yolo.dataset import Box, RunPaths, read_labels, write_classes, write_labels  # noqa: E402
+from ml_arrow_yolo.extract_frames import extract_one  # noqa: E402
+from ml_arrow_yolo.prelabel import prelabel  # noqa: E402
 from raspi.rec.mcap_log import McapLog  # noqa: E402
-from train import TRAIN_AUG, prepare  # noqa: E402
+from ml_arrow_yolo.train import TRAIN_AUG, prepare  # noqa: E402
 
 
 def _jpeg() -> bytes:

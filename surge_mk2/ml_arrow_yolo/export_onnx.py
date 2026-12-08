@@ -19,7 +19,6 @@ from pathlib import Path
 
 ML_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ML_DIR.parent
-sys.path.insert(0, str(ML_DIR))
 sys.path.insert(0, str(REPO_ROOT))
 
 __all__ = ["write_sidecar", "verify", "main"]
@@ -50,13 +49,20 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True, help="models/arrow_yolo/<名前>.onnx")
-    ap.add_argument("--imgsz", type=int, default=320)
+    ap.add_argument("--imgsz", type=int, default=None,
+                    help="入力の大きさ。省略は学習したときの値（<run>/train/args.yaml。無ければ 320）")
     ap.add_argument("--opset", type=int, default=12)
     args = ap.parse_args()
 
-    from dataset import RunPaths
+    from ml_arrow_yolo.dataset import RunPaths, trained_imgsz
 
     paths = RunPaths(args.run)
+    trained = trained_imgsz(paths)
+    if args.imgsz is None:
+        args.imgsz = trained or 320
+    elif trained and args.imgsz != trained:
+        print(f"# 注意: 学習したときの入力の大きさは {trained}。{args.imgsz} で書き出す（検出の精度が変わりうる）",
+              flush=True)
     if not paths.best.is_file():
         print(f"学習済みの重みがありません: {paths.best}（③学習を先に）", flush=True)
         return 1

@@ -7,15 +7,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # ml_cam_e2e/
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root
 
-import samples as S  # noqa: E402
-from eval_model import (  # noqa: E402
+from ml_cam_e2e import samples as S  # noqa: E402
+from ml_cam_e2e.eval_model import (  # noqa: E402
     EVAL_COLUMNS,
     SPLIT_TRAIN,
     SPLIT_NEW,
     SPLIT_UNUSED,
     SPLIT_VAL,
+    exclusions_changed,
     read_eval,
     split_of,
     load_train_config,
@@ -172,6 +173,34 @@ class TestPerturbationResponse(unittest.TestCase):
         for r in rows:
             self.assertEqual(r["n_turn"], 3)
             self.assertTrue(math.isfinite(r["mean_abs_diff_deg"]))
+
+
+class TestRecordSplitAndExclusions(unittest.TestCase):
+    """記録単位で分けた run の言い直し・学習後に除外を付け直したかの検出（レビュー B-14・学習担当の指摘）。"""
+
+    def _s(self, source, t_s=10.0):
+        return S.Sample(path=Path("x.jpg"), source_mcap=source, cam="front", t_ns=int(t_s * 1e9),
+                        target_steer=0.0, target_speed=0.5, speed_actual=0.5, brake=False)
+
+    def test_val_sources_decide_the_split(self):
+        cfg = {"train_sources": ["a.mcap", "b.mcap"], "val_sources": ["b.mcap"]}
+        self.assertEqual(split_of(self._s("b.mcap"), [], cfg), SPLIT_VAL)
+        self.assertEqual(split_of(self._s("a.mcap"), [], cfg), SPLIT_TRAIN)
+        self.assertEqual(split_of(self._s("c.mcap"), [], cfg), SPLIT_NEW)
+
+    def test_matches_the_training_split(self):
+        data = [self._s(f"r{i}.mcap", t / 10) for i in range(5) for t in range(100)]
+        train, val = S.split(data, val_ratio=0.2, seed=0)
+        cfg = {"train_sources": sorted({s.source_mcap for s in data}),
+               "val_sources": S.val_sources(data, val_ratio=0.2, seed=0)}
+        self.assertEqual([s for s in data if split_of(s, [], cfg) == SPLIT_VAL], val)
+
+    def test_exclusions_changed(self):
+        ex = [S.Exclusion("a.mcap", "front", 0, 10)]
+        cfg = {"exclusions_sha": S.exclusions_sha(ex)}
+        self.assertFalse(exclusions_changed(list(reversed(ex)), cfg))
+        self.assertTrue(exclusions_changed([], cfg))
+        self.assertFalse(exclusions_changed([], {}))                 # 記録の無い古い run
 
 
 if __name__ == "__main__":

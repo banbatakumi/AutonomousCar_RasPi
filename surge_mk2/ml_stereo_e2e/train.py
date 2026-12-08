@@ -10,7 +10,9 @@
 縮めた大きさ）は `dataset.json` の `stereo` を契約へ写す（Pi の `stereo/disp` と照合される）。
 
 **校正の値（視差の帯の焦点距離・主点、カメラの fx、`max_steer`・`steer_link`）は `dataset.json` の記録ごとの
-`calib_values`（抽出したときの記録の校正）だけを使い、今の `vehicle.toml` は見ない**（レビュー M10）。
+`calib_values`（抽出したときの記録の校正）だけを使い、今の `vehicle.toml` は見ない**（レビュー M10）。記録に校正値が無く
+今の `vehicle.toml` で照合した記録は `--assume-current-calib` を付けたときだけ使う（`ml_e2e/train.py` と同じ。レビュー B-12）。
+視差の帯の幾何（照合した平行化画像の焦点距離・主点）が記録の間で違えば止める（視差の値の意味が記録で変わるため）。
 
 検証で出す数字は `ml_e2e` と同じ（経路の平均誤差・最初の 2m・速度）に加え、画像・視差・車両状態を伏せたときの経路誤差。
 """
@@ -30,7 +32,8 @@ _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT))
 
 from ml_common.train_utils import pick_device, seed_all  # noqa: E402
-from ml_e2e.train import add_common_args, fit, image_crop, list_frames, make_loaders, read_path_ds  # noqa: E402
+from ml_e2e.train import (add_common_args, fit, image_crop, list_frames, make_loaders, read_path_ds,  # noqa: E402
+                          resolve_calib)
 from ml_stereo_e2e.dataset import (StereoDataset, StereoSpec, load_records, split_records,  # noqa: E402
                                    stereo_sample_weights)
 from ml_stereo_e2e.model import StereoE2EModel  # noqa: E402
@@ -67,21 +70,20 @@ def main() -> int:
               f"{'（' + '・'.join(no_calib) + '）' if no_calib else ''}。"
               "`ml_stereo_e2e.extract` で標本を作り直してください", file=sys.stderr)
         return 2
-    # 舵角の意味（max_steer・steer_link）は全記録で同じでなければ混ぜられない
-    steer = {(round(c["max_steer"], 6), tuple(round(x, 6) for x in c["steer_link"])) for c in calib.values()}
-    if len(steer) != 1:
-        print(f"記録によって max_steer・steer_link が違う（{sorted(steer)}）。同じ校正の記録だけで学習する",
-              file=sys.stderr)
+    # 舵角の意味（max_steer・steer_link）・画像の幅は全記録で同じでなければ混ぜられない（`ml_common.calib.resolve`）
+    cal = resolve_calib(meta, sorted(calib), args)
+    if cal is None:
         return 2
-    (max_steer, steer_link), = steer
-    src_w = {c["image_w"] for c in calib.values()}
-    if len(src_w) != 1:
-        print(f"記録によって画像の幅が違う（{sorted(src_w)}）", file=sys.stderr)
-        return 2
-    src_w = src_w.pop()
-    fx_px = float(np.median([c["fx_px"] for c in calib.values()]))
-    fx_px_left = float(np.median([c["fx_px_left"] for c in calib.values()]))
+    max_steer, steer_link, src_w = cal.max_steer, cal.steer_link, cal.image_w
+    fx_px, fx_px_left = cal.fx_px, cal.fx_px_left
     band_geom = {name: (float(c["band_f"]), float(c["band_cx"])) for name, c in calib.items()}
+    # 視差の帯の幾何が記録で違えば止める（同じ視差の値が記録によって違う奥行きを表す。ずらす拡張は記録ごとの
+    # 幾何で掛けるが、契約に書けるのは1組だけで、推論は契約の値で読む）
+    geoms = {(round(f, 3), round(cx, 3)) for f, cx in band_geom.values()}
+    if len(geoms) != 1:
+        print(f"記録によって視差の帯の幾何（焦点距離・主点）が違う（{sorted(geoms)}）。ステレオの校正が同じ記録だけで"
+              "学習する", file=sys.stderr)
+        return 2
     disp_hw_full = (int(stereo["disp_hw"][0]), int(stereo["disp_hw"][1]))
     # 視差の帯の窓: どの記録の帯でも、±yaw_aug_deg のずらしで空いた列が入らない幅
     crop_cols = max(disp_margin_cols(math.radians(args.yaw_aug_deg), f, cx, disp_hw_full[1])
@@ -138,6 +140,7 @@ def main() -> int:
         "k": spec.k, "ds": ds, "xy_scale": xy_scale,
         "max_steer": spec.max_steer, "speed_ref": spec.speed_ref, "yaw_rate_ref": spec.yaw_rate_ref,
         "steer_link": list(steer_link),
+        "calib_assumed": cal.assumed,                   # 今の vehicle.toml で照合した記録（--assume-current-calib）
         "yaw_aug_deg": args.yaw_aug_deg, "photo_aug": args.photo_aug,
         "drop": [args.drop_image, args.drop_disp, args.drop_state],
         "epochs": args.epochs, "seed": args.seed, "stride": args.stride,

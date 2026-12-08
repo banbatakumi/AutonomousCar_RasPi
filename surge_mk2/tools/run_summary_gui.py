@@ -18,15 +18,14 @@
 
 from __future__ import annotations
 
-import queue
 import subprocess
-import threading
 import tkinter as tk
 import traceback
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from raspi.tools import run_summary as rs
+from tools.worker_gui import DRAIN_MS, WorkerApp
 
 DEFAULT_DIR = Path.home() / "Downloads"
 
@@ -40,7 +39,7 @@ def latest_record(directory: Path = DEFAULT_DIR) -> Path | None:
     return max(files, key=lambda p: p.stat().st_mtime, default=None)
 
 
-class RunSummaryApp(tk.Tk):
+class RunSummaryApp(WorkerApp):
     def __init__(self) -> None:
         super().__init__()
         self.title("走行サマリ — 実機の記録を 1 枚にまとめる")
@@ -51,8 +50,6 @@ class RunSummaryApp(tk.Tk):
         self.out_dir = tk.StringVar(value="")             # 空なら記録と同じフォルダ
         self.prev_mode = tk.StringVar(value="auto")       # auto / file / none
         self.prev_file = tk.StringVar(value="")
-        self._q: queue.Queue = queue.Queue()
-        self._worker: threading.Thread | None = None
         self._md = ""
         self._saved: list[Path] = []
 
@@ -61,7 +58,7 @@ class RunSummaryApp(tk.Tk):
         if latest is not None:
             self.src.set(str(latest))
             self.status.configure(text="最新の記録を選んであります。「作成」を押してください")
-        self.after(100, self._drain)
+        self.after(DRAIN_MS, self._drain)
 
     # ── 画面 ──
 
@@ -173,7 +170,7 @@ class RunSummaryApp(tk.Tk):
     # ── 実行 ──
 
     def _run(self) -> None:
-        if self._worker is not None and self._worker.is_alive():
+        if self._busy():
             return
         src = Path(self.src.get()).expanduser()
         if not src.is_file():
@@ -202,9 +199,7 @@ class RunSummaryApp(tk.Tk):
         self.run_btn.configure(state="disabled")
         self.copy_btn.configure(state="disabled")
         self.reveal_btn.configure(state="disabled")
-        self._worker = threading.Thread(
-            target=self._work, args=(src, out_dir, search_dir, prev, mode == "none"), daemon=True)
-        self._worker.start()
+        self._start_worker(self._work, src, out_dir, search_dir, prev, mode == "none")
 
     def _work(self, src: Path, out_dir: Path | None, search_dir: Path | None, prev: Path | None,
               no_compare: bool) -> None:
@@ -225,13 +220,6 @@ class RunSummaryApp(tk.Tk):
         except Exception as e:  # noqa: BLE001 — 失敗は画面に出して続ける
             self._q.put(("error", f"{type(e).__name__}: {e}", traceback.format_exc()))
 
-    def _drain(self) -> None:
-        try:
-            while True:
-                self._handle(self._q.get_nowait())
-        except queue.Empty:
-            pass
-        self.after(100, self._drain)
 
     def _set_text(self, s: str) -> None:
         self.text.configure(state="normal")

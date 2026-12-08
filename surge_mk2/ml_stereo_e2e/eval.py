@@ -33,9 +33,8 @@ from PIL import Image
 
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT))
-sys.path.insert(0, str(_ROOT / "ml_cam_e2e"))
 
-from yaw_aug import yawed_window  # noqa: E402
+from ml_common.yaw_aug import yawed_window  # noqa: E402
 
 from ml_e2e import labels as L  # noqa: E402
 from ml_e2e import records as R  # noqa: E402

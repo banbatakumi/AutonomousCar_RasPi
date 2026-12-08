@@ -7,9 +7,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # ml_cam_e2e/
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root
 
-import samples as S  # noqa: E402
+from ml_cam_e2e import samples as S  # noqa: E402
 
 NS = 1_000_000_000
 
@@ -108,13 +108,27 @@ class TestSplit(unittest.TestCase):
         self.assertEqual(len(train) + len(val), len(samples))
         self.assertTrue(0.05 < len(val) / len(samples) < 0.4)
 
-    def test_assignment_is_stable_when_data_is_added(self):
-        """データを足しても既存フレームの振り分けが動かない（評価が再現できる）。"""
+    def test_single_record_assignment_is_by_block(self):
+        """記録が1本だけなら、以前と同じかたまり単位（`is_val` で1枚ずつ言い直せる）。"""
         a = [_s(t / 10) for t in range(1000)]
-        b = [_s(t / 10, source="b.mcap") for t in range(1000)]
-        before = {s.t_ns for s in S.split(a)[1]}
-        after = {s.t_ns for s in S.split(a + b)[1] if s.source_mcap == "a.mcap"}
-        self.assertEqual(before, after)
+        self.assertIsNone(S.val_sources(a))
+        val = {s.t_ns for s in S.split(a)[1]}
+        self.assertEqual(val, {s.t_ns for s in a if S.is_val(s.source_mcap, s.t_ns)})
+
+    def test_two_or_more_records_split_by_whole_record(self):
+        """記録が2本以上なら記録単位（同じ記録の別の周が train と val に分かれない。レビュー B-14）。"""
+        data = [_s(t / 10, source=f"r{i}.mcap") for i in range(6) for t in range(100 + 50 * i)]
+        train, val = S.split(data, val_ratio=0.15, seed=0)
+        self.assertTrue(train and val)
+        self.assertFalse({s.source_mcap for s in train} & {s.source_mcap for s in val})
+        self.assertEqual(sorted({s.source_mcap for s in val}), S.val_sources(data, val_ratio=0.15, seed=0))
+        self.assertLess(abs(len(val) / len(data) - 0.15), 0.1)
+
+    def test_train_speed_ref_uses_train_only_with_margin(self):
+        """速度の基準は学習側の最高速度×余裕（最高速の手本が sigmoid の上限に張り付かない）。"""
+        ref = S.train_speed_ref([_s(speed=0.4), _s(speed=1.2)])
+        self.assertAlmostEqual(ref, 1.2 * S.SPEED_REF_MARGIN)
+        self.assertLess(S.speed_norm(_s(speed=1.2), ref), 0.85)
 
     def test_seed_and_record_name_change_the_assignment(self):
         flags = [S.is_val("a.mcap", b * 5 * NS, seed=0) for b in range(200)]

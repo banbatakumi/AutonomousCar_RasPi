@@ -37,7 +37,7 @@ def car_from_toml(path: str | Path = DEFAULT_TOML) -> Car:
     dyn = section(d, "dynamics")
     plant = section(d, "control", "plant")
     car = Car()
-    r = 0.030
+    r = float(d.get("wheel_radius", 0.03))      # 後輪の半径（`[control.plant]` と同じ toml から。レビュー B-13）
     J = float(plant.get("wheel_inertia_kgm2", car.wheel_inertia_kgm2))
     G = float(dyn.get("speed_plant_gain", 0.0)) or 1.0 / (r * float(d.get("mass", 2.0)))
     over = dict(mass_kg=max(0.5, 1.0 / (r * G) - 2 * J / r ** 2), wheel_inertia_kgm2=J, wheel_friction_nm=0.0,

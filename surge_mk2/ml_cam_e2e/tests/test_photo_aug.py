@@ -1,13 +1,13 @@
-"""`ml_cam_e2e/photo_aug.py` のテスト。合成した絵で、各外乱が意図どおりに効くことを見る。"""
+"""`ml_common/augment.py` のテスト。合成した絵で、各外乱が意図どおりに効くことを見る。"""
 
 import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # ml_cam_e2e/
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root
 
 import numpy as np  # noqa: E402
-import photo_aug as pa  # noqa: E402
+from ml_common import augment as pa  # noqa: E402
 
 
 def _stripes(h=20, w=64):

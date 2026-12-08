@@ -16,13 +16,24 @@
    速度0」を大量に教えると発進できないモデルになる。
    走行中にスロットルを抜いた瞬間は残す（「ここで減速」の手本）。
 
-## 検証データは時間のかたまりで分ける
+## 検証データは記録単位で分ける
 
 隣り合うフレームはほぼ同じ絵なので、1枚ずつ無作為に分けると検証データに
-学習データの「隣の1枚」が入り、誤差が実力より小さく出る。記録ごとに
-`block_s` 秒のかたまりを作り、かたまり単位で振り分ける。振り分けは
-（記録名・かたまり番号・seed）のハッシュで決めるので、データを足しても
-既存のかたまりの割り当ては動かない。
+学習データの「隣の1枚」が入り、誤差が実力より小さく出る。さらに周回コースでは、
+同じ記録の別の時間（別の周）にも同じ地点の絵がある。以前の「同じ記録の `block_s` 秒の
+かたまり」単位では同じ地点が train と val の両方に入り、val が楽観的に出ていた
+（2026-12-08 のレビュー B-14。他の系統は記録単位）。
+
+そこで**記録が2本以上なら記録単位**で分ける（枚数の割合が `val_ratio` に近い記録の組。
+`ml_common.train_utils.pick_val_groups`）。選んだ記録は `train_config.json` の `val_sources` に残し、
+学習後の評価（`eval_model.split_of`）はそれで train/val を言い直す。記録が1本だけのときは分けようが
+無いので、以前と同じ `block_s` 秒のかたまり単位（記録名・かたまり番号・seed のハッシュ）にする。
+
+## 記録したときの校正値（`calib.json`）
+
+manifest の列は変えずに、記録（`source_mcap`）ごとの校正値（`max_steer`・`steer_link`・fx。記録のメタデータ
+`provenance` から。無い古い記録は `null`）を隣の `calib.json` に置く（`extract_pairs.py` が書く）。学習はこれだけを使い、
+今の `vehicle.toml` を見ない（`ml_common/calib.py`。レビュー B-12）。
 
 ## 左右2台の組
 
@@ -42,15 +53,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
 
-from ml_common.train_utils import group_split, is_val_group, time_block  # noqa: E402
+from ml_common.train_utils import group_split, is_val_group, pick_val_groups, time_block  # noqa: E402
 
 __all__ = [
-    "MANIFEST_COLUMNS", "EXCLUSIONS_FILE", "STOP_CMD_SPEED", "STOP_ACTUAL_SPEED",
+    "MANIFEST_COLUMNS", "EXCLUSIONS_FILE", "CALIB_FILE", "load_calib", "save_calib", "STOP_CMD_SPEED", "STOP_ACTUAL_SPEED",
     "STRAIGHT_NORM",
     "Sample", "Exclusion",
     "LEFT_SUFFIX", "left_path", "has_left",
-    "load_rgb", "load_manifest", "load_exclusions", "save_exclusions", "is_excluded",
-    "drop_reason", "usable", "is_val", "split",
+    "load_rgb", "load_manifest", "load_exclusions", "save_exclusions", "is_excluded", "exclusions_sha",
+    "drop_reason", "usable", "is_val", "split", "val_sources", "SPEED_REF_MARGIN", "train_speed_ref",
     "speed_label", "steer_norm", "speed_norm", "auto_speed_ref",
     "histogram", "balance_weights", "balanced_histogram", "per_record_stats",
 ]
@@ -58,6 +69,8 @@ __all__ = [
 MANIFEST_COLUMNS = ["file", "source_mcap", "cam", "t_capture_ns",
                     "target_steer", "target_speed", "speed_actual", "brake"]
 EXCLUSIONS_FILE = "exclusions.json"
+#: 記録ごとの校正値（モジュール docstring「記録したときの校正値」）
+CALIB_FILE = "calib.json"
 #: 左右の組の左の画像のファイル名に付ける印（`left_path()`）
 LEFT_SUFFIX = "_left"
 
@@ -146,6 +159,21 @@ def load_manifest(frames_dir: Path, *, require_file: bool = True) -> list[Sample
     return sorted(by_file.values(), key=lambda s: (s.source_mcap, s.cam, s.t_ns))
 
 
+# ── 記録したときの校正値 ──
+
+def load_calib(frames_dir: Path) -> dict[str, dict | None]:
+    """`calib.json`（記録の名前 `source_mcap` → `calib_values` または `None`）。無ければ空。"""
+    path = frames_dir / CALIB_FILE
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_calib(frames_dir: Path, calib: dict[str, dict | None]) -> None:
+    (frames_dir / CALIB_FILE).write_text(json.dumps(calib, ensure_ascii=False, indent=1, sort_keys=True),
+                                         encoding="utf-8")
+
+
 # ── 人が付けた除外区間 ──
 
 def load_exclusions(frames_dir: Path) -> list[Exclusion]:
@@ -160,6 +188,15 @@ def save_exclusions(frames_dir: Path, exclusions: list[Exclusion]) -> None:
     (frames_dir / EXCLUSIONS_FILE).write_text(
         json.dumps([asdict(e) for e in ordered], ensure_ascii=False, indent=2),
         encoding="utf-8")
+
+
+def exclusions_sha(exclusions: list[Exclusion]) -> str:
+    """除外区間の一覧の短いハッシュ（並びに依らない）。学習したときの除外を `train_config.json` に残し、学習後に
+    除外を付け直したか（`eval_model.split_of` の train/unused の言い直しがずれるか）を確かめるのに使う。"""
+    import hashlib
+
+    rows = sorted(json.dumps(asdict(e), ensure_ascii=False, sort_keys=True) for e in exclusions)
+    return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:12]
 
 
 def is_excluded(sample: Sample, exclusions: list[Exclusion]) -> bool:
@@ -197,10 +234,25 @@ def _block_key(source_mcap: str, t_ns: int, block_s: float) -> str:
     return f"{source_mcap}:{time_block(t_ns, block_s)}"
 
 
+def val_sources(samples: list[Sample], *, val_ratio: float = 0.15, seed: int = 0) -> list[str] | None:
+    """検証に回す記録（`source_mcap`）。記録が1本だけなら `None`（かたまり単位で分ける。モジュール docstring）。"""
+    sizes: dict[str, int] = {}
+    for s in samples:
+        sizes[s.source_mcap] = sizes.get(s.source_mcap, 0) + 1
+    if len(sizes) < 2:
+        return None
+    return sorted(pick_val_groups(sizes, val_ratio=val_ratio, seed=seed))
+
+
 def split(samples: list[Sample], *, block_s: float = 5.0, val_ratio: float = 0.15,
           seed: int = 0) -> tuple[list[Sample], list[Sample]]:
-    return group_split(samples, lambda s: _block_key(s.source_mcap, s.t_ns, block_s),
-                       val_ratio=val_ratio, seed=seed)
+    """学習と検証に分ける（モジュール docstring「検証データは記録単位で分ける」）。並びは元のまま。"""
+    vs = val_sources(samples, val_ratio=val_ratio, seed=seed)
+    if vs is None:
+        return group_split(samples, lambda s: _block_key(s.source_mcap, s.t_ns, block_s),
+                           val_ratio=val_ratio, seed=seed)
+    chosen = set(vs)
+    return ([s for s in samples if s.source_mcap not in chosen], [s for s in samples if s.source_mcap in chosen])
 
 
 # ── ラベル ──
@@ -230,6 +282,19 @@ def auto_speed_ref(samples: list[Sample], floor: float = 0.1) -> float:
     使い切れる。手本より速く走らせたいときは planner の `speed_scale` を使う。
     """
     return max([floor] + [speed_label(s) for s in samples])
+
+
+#: 速度の正規化基準を学習データの最高速度の何倍にするか（`train_speed_ref`）
+SPEED_REF_MARGIN = 1.25
+
+
+def train_speed_ref(train_samples: list[Sample], floor: float = 0.1) -> float:
+    """[m/s] 学習の `speed_ref`（`speed_norm=1` が表す速度。契約に書き、推論は `speed_norm × speed_ref` で速度に戻す）。
+
+    **学習側の標本だけ**の最高速度に `SPEED_REF_MARGIN` を掛ける。最高速度そのもの（`auto_speed_ref`）にすると、
+    最高速の手本が 1.0 になり、`sigmoid` の出力は 1 に届かないので最高速付近を常に低く出す（2026-12-08 のレビュー
+    B-14）。検証側の速度で決めると検証データが学習に漏れる。"""
+    return auto_speed_ref(train_samples, floor) * SPEED_REF_MARGIN
 
 
 # ── 偏りの集計 ──

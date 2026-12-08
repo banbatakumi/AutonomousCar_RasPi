@@ -22,14 +22,13 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ML_DIR = REPO_ROOT / "ml_cam_e2e"
 sys.path.insert(0, str(REPO_ROOT))
-sys.path.insert(0, str(ML_DIR))
 
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
 
-import samples as S  # noqa: E402
-from eval_model import EVAL_COLUMNS, SPLIT_UNUSED, read_eval, summarize  # noqa: E402
-from extract_pairs import CMD_MCAP_TOPIC, STATE_MCAP_TOPIC  # noqa: E402
+from ml_cam_e2e import samples as S  # noqa: E402
+from ml_cam_e2e.eval_model import EVAL_COLUMNS, SPLIT_UNUSED, read_eval, summarize  # noqa: E402
+from ml_cam_e2e.extract_pairs import CMD_MCAP_TOPIC, STATE_MCAP_TOPIC  # noqa: E402
 from raspi.msgs.types import DriveCmd, VehicleState  # noqa: E402
 from raspi.nodes.cam_e2e_node import load_model  # noqa: E402
 from raspi.rec.mcap_log import McapLog  # noqa: E402
@@ -62,6 +61,8 @@ def _write_record(path: Path) -> dict:
     jpg = {True: _jpeg(True), False: _jpeg(False)}
     n = {"drive": 0, "torque": 0, "wait": 0, "reverse": 0}
     with McapLog(path, t0_mono_ns=0, t0_unix_ns=0) as log:
+        # 記録したときの校正値（実機の logger_node と同じく vehicle.toml の全文。学習はこれだけを使う。レビュー B-12）
+        log.add_metadata("provenance", {"vehicle_toml": (REPO_ROOT / "config" / "vehicle.toml").read_text(encoding="utf-8")})
         for i in range(30 * 50):
             t = i * 20 * MS
             sec = t / NS
@@ -134,7 +135,9 @@ class TestPipeline(unittest.TestCase):
             self.assertEqual(cfg["input_size"], [64, 32])
             self.assertEqual(cfg["n_train"] + cfg["n_val"], n_used)
             self.assertGreater(cfg["n_val"], 0)
-            self.assertAlmostEqual(cfg["speed_ref"], 0.8)     # 手本の最高速度
+            self.assertAlmostEqual(cfg["speed_ref"], 0.8 * S.SPEED_REF_MARGIN)  # 学習側の手本の最高速度×余裕
+            self.assertEqual(cfg["calib_assumed"], [])                          # 記録の校正値で学習した
+            self.assertEqual(cfg["steer_link"], json.loads((frames / "calib.json").read_text())["run.mcap"]["steer_link"])
             self.assertTrue((run_dir / "best.pt").exists())
 
             # ── エクスポート（解像度も基準も train_config.json から） ──
@@ -142,7 +145,7 @@ class TestPipeline(unittest.TestCase):
                  "--out", str(onnx_path))
             contract = json.loads(onnx_path.with_suffix(".json").read_text())
             self.assertEqual(contract["input_size"], [64, 32])
-            self.assertAlmostEqual(contract["speed_ref"], 0.8)
+            self.assertAlmostEqual(contract["speed_ref"], 0.8 * S.SPEED_REF_MARGIN)
             self.assertAlmostEqual(contract["max_steer"], cfg["max_steer"])
 
             # ── 実車側の読み込み（`cam_e2e_node` が使う関数そのもの） ──

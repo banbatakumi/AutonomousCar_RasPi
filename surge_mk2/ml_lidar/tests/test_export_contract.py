@@ -37,6 +37,31 @@ class TestExportContract(unittest.TestCase):
             self.assertEqual(data["steer_tau"], 0.12)
             self.assertEqual(data["max_steer"], 0.4)
             self.assertEqual(sorted(p.name for p in out.iterdir()), ["t.json", "t.onnx"])
+            import onnx
+            self.assertEqual(onnx.load(str(out / "t.onnx")).opset_import[0].version, 18)   # 共通の opset
+
+
+class TestSteerContract(unittest.TestCase):
+    """契約の max_steer・steer_link は env_config の学習時の値（レビュー B-12）。CLI で上書きしたときだけ警告。"""
+
+    def _run(self, data, ms=None, link=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "env_config.json"
+            p.write_text(json.dumps(data))
+            return export_onnx_rl.steer_contract(p, ms, link)
+
+    def test_recorded_values_are_used_silently(self):
+        self.assertEqual(self._run({"max_steer": 0.33, "steer_link": [0.5, 0.2]}), (0.33, [0.5, 0.2], []))
+
+    def test_cli_override_warns(self):
+        ms, link, w = self._run({"max_steer": 0.33, "steer_link": [0.5, 0.2]}, 0.4, [1.0, 0.0])
+        self.assertEqual((ms, link), (0.4, [1.0, 0.0]))
+        self.assertEqual(len(w), 2)
+
+    def test_old_run_falls_back_with_warning(self):
+        ms, link, w = self._run({})
+        self.assertEqual(len(w), 2)
+        self.assertGreater(ms, 0)
 
 
 class TestSteerContractWarnings(unittest.TestCase):

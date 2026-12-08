@@ -33,22 +33,22 @@ from tkinter import filedialog, messagebox, ttk
 
 ML_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ML_DIR.parent
-sys.path.insert(0, str(ML_DIR))
 sys.path.insert(0, str(REPO_ROOT))
 
 from ml_common.job_panel import JobPanelBase  # noqa: E402
 from ml_common.naming import list_versioned_names, next_versioned_name  # noqa: E402
 from ml_common.paths import make_rel  # noqa: E402
 
-from dataset import (  # noqa: E402
+from ml_arrow_yolo.dataset import (  # noqa: E402
     DEFAULT_CLASSES,
     RunPaths,
     label_stats,
     list_images,
     read_classes,
+    trained_imgsz,
     write_classes,
 )
-from label_tab import LabelTab  # noqa: E402
+from ml_arrow_yolo.label_tab import LabelTab  # noqa: E402
 
 __all__ = [
     "ML_DIR", "REPO_ROOT", "RUNS_DIR", "MODELS_DIR",
@@ -463,6 +463,12 @@ class App(JobPanelBase):
         except (tk.TclError, ValueError):
             messagebox.showerror("入力エラー", "入力の大きさを確かめてください")
             return
+        trained = trained_imgsz(RunPaths(d))
+        if trained and trained != imgsz and messagebox.askyesno(
+                "入力の大きさ", f"学習したときの入力の大きさは {trained} です（選んでいるのは {imgsz}）。\n"
+                               f"{trained} で書き出しますか？（いいえ＝{imgsz} のまま）"):
+            imgsz = trained
+            self.imgsz_var.set(trained)
         self._save_note_quietly(d)
         self._run("export", build_export_cmd(self.python, str(d), str(out), imgsz=imgsz), "エクスポート")
 

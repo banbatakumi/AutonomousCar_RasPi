@@ -8,16 +8,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # ml_cam_e2e/
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root
+
 
 import numpy as np  # noqa: E402
 import onnxruntime as ort  # noqa: E402
 import torch  # noqa: E402
 
-from export_onnx import MEAN, STD, export, verify_parity  # noqa: E402
-from model import DriveRegressionModel  # noqa: E402
+from ml_cam_e2e.export_onnx import MEAN, STD, export, verify_parity  # noqa: E402
+from ml_cam_e2e.model import DriveRegressionModel  # noqa: E402
 from raspi.core.cam_e2e_preproc import PREPROC_VERSION_CROP, PREPROC_VERSION_STEREO, STEREO_CAMS  # noqa: E402
 from raspi.nodes.cam_e2e_node import MODEL_OUTPUTS, load_model  # noqa: E402
 

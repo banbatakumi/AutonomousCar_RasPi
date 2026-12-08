@@ -10,13 +10,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import math
 import random
 import zlib
 from typing import Callable, Hashable, Iterable, TypeVar
 
 __all__ = ["pick_device", "seed_all", "make_optimizer", "train_epoch", "BestTracker", "time_block",
-           "is_val_group", "group_split"]
+           "is_val_group", "group_split", "pick_val_groups",
+           "reset_best", "ensure_best"]
 
 T = TypeVar("T")
 
@@ -159,3 +162,50 @@ def group_split(items: Iterable[T], key: Callable[[T], Hashable], *, val_ratio: 
     train = [item for k, item in keyed if k not in val_keys]
     val = [item for k, item in keyed if k in val_keys]
     return train, val
+
+
+def pick_val_groups(sizes: dict[str, int], *, val_ratio: float, seed: int = 0) -> set[str]:
+    """かたまり（記録など。名前 → 枚数）のうち検証に回す組。検証の枚数の割合が `val_ratio` に近くなるように選ぶ。
+
+    `is_val_group` は1つずつ独立に決めるので、記録のような大きなかたまりが数本しか無いと、検証が 0 本や
+    `val_ratio` を大きく超える割合になる（2026-12-08 のレビュー: ml_arrow_yolo の val が 50% を超えていた）。
+    ここでは `_hash_bin` の順（名前と seed だけで決まる）に見て、足すと目標の枚数に近づくものだけを足す。
+    - かたまりが2つ以上あれば、検証に少なくとも1つ・学習に少なくとも1つ残す（`val_ratio > 0` のとき）
+    - 同じ `sizes`・`val_ratio`・`seed` なら同じ組（学習後に train/val を言い直すには、選んだ組を残しておく）
+    """
+    if val_ratio <= 0 or len(sizes) < 2:
+        return set()
+    total = sum(sizes.values())
+    target = val_ratio * total
+    order = sorted(sizes, key=lambda k: (_hash_bin(k, seed), k))
+    val: list[str] = []
+    cur = 0
+    for k in order:
+        n = sizes[k]
+        if abs(cur + n - target) < abs(cur - target):
+            val.append(k)
+            cur += n
+    if len(val) == len(sizes):                   # 全部を検証にしない（学習に1つは残す）
+        val.pop()
+    if not val:                                  # どれを足しても遠ざかる（1つが大きすぎる）ときは一番近い1つ
+        val = [min(order, key=lambda k: (abs(sizes[k] - target), order.index(k)))]
+    return set(val)
+
+
+def reset_best(out_dir: Path, name: str = "best.pt") -> None:
+    """学習を始める前に前の run の `best.pt` を消す。
+
+    残しておくと、検証の値が全エポックで NaN（検証データが壊れている等）のとき今回の best が1度も書かれず、最後に
+    「best を読み直す」所で**前の run の重み**を読み、それを評価・書き出ししてしまう（2026-12-08 のレビュー B-14）。"""
+    (Path(out_dir) / name).unlink(missing_ok=True)
+
+
+def ensure_best(out_dir: Path, *, last: str = "last.pt", best: str = "best.pt") -> bool:
+    """`best.pt` が無ければ `last.pt` を写して `True`（呼び出し側が警告を出す）。あれば何もせず `False`。"""
+    import shutil
+
+    b, lp = Path(out_dir) / best, Path(out_dir) / last
+    if b.exists():
+        return False
+    shutil.copyfile(lp, b)
+    return True

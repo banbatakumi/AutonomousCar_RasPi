@@ -101,7 +101,7 @@ def build_check_cmd(python: str, data_dir: str, draw: int) -> list[str]:
 
 def build_train_cmd(python: str, data_dir: str, out_dir: str, *, epochs: int, batch_size: int,
                     val: list[str] | None = None, init: str = "", no_flip: bool = False,
-                    no_pretrained: bool = False, pkg: str = "ml_e2e") -> list[str]:
+                    no_pretrained: bool = False, pkg: str = "ml_e2e", assume_current_calib: bool = False) -> list[str]:
     cmd = [python, "-m", f"{pkg}.train", "--data", data_dir, "--out", out_dir,
            "--epochs", str(epochs), "--batch-size", str(batch_size)]
     if val:
@@ -112,6 +112,8 @@ def build_train_cmd(python: str, data_dir: str, out_dir: str, *, epochs: int, ba
         cmd.append("--no-flip")
     if no_pretrained:
         cmd.append("--no-pretrained")
+    if assume_current_calib:
+        cmd.append("--assume-current-calib")
     return cmd
 
 
@@ -492,6 +494,10 @@ class App(JobPanelBase):
         no_pretrained_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(left, text="事前学習重みを使わない（オフライン）", variable=no_pretrained_var).grid(
             row=6, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        # 既定は切る: 記録したときの校正値（dataset.json の calib_values）が無ければ学習は止まる（ml_common/calib.py）
+        assume_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(left, text="記録に校正値が無い古いデータを今の vehicle.toml で学習する\n（記録の後で校正を直していないときだけ）", variable=assume_var).grid(
+            row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         right = ttk.LabelFrame(frame, text="検証に回す記録（学習に使わない。選ばなければ全部で学習）")
         right.grid(row=0, column=1, sticky="nsew", padx=(16, 0))
@@ -529,7 +535,8 @@ class App(JobPanelBase):
             self.train_graph.reset()
             cmd = build_train_cmd(self.python, str(d / "data"), str(d), epochs=epochs, batch_size=batch,
                                   val=val, init=init, no_flip=self.flavor.can_flip and no_flip_var.get(),
-                                  no_pretrained=no_pretrained_var.get(), pkg=self.flavor.pkg)
+                                  no_pretrained=no_pretrained_var.get(), pkg=self.flavor.pkg,
+                                  assume_current_calib=assume_var.get())
             self._run("train", cmd, "学習", on_line=on_line)
 
         ttk.Button(frame, text="学習開始", command=run).grid(row=1, column=0, sticky="w", pady=10)

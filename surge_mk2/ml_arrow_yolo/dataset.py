@@ -23,7 +23,7 @@ __all__ = [
     "DEFAULT_CLASSES", "Box", "RunPaths",
     "read_classes", "write_classes", "read_labels", "write_labels", "parse_label_text",
     "format_label_text", "source_of", "list_images", "label_stats", "split_by_source",
-    "write_dataset_yaml",
+    "class_counts", "trained_imgsz", "write_dataset_yaml",
 ]
 
 #: 既定のクラス。`raspi/core/arrow_yolo.py` が方向として読む名前（`left`/`right`/`straight`）。
@@ -166,6 +166,10 @@ def label_stats(paths: RunPaths, n_classes: int) -> dict:
 def split_by_source(images: list[Path], val_frac: float) -> tuple[list[Path], list[Path]]:
     """確定済みの画像 → `(学習, 検証)`。記録が2つ以上なら**記録ごと**に検証へ回す。
 
+    記録の組は、検証の枚数の割合が `val_frac` に近くなるように選ぶ（`ml_common.train_utils.pick_val_groups`）。
+    以前は新しい記録から `val_frac` に届くまで足していて、大きな記録が1本入ると検証が半分を超えていた
+    （2026-12-08 のレビュー）。
+
     記録が1つだけなら、時刻の後ろ `val_frac` を検証にする（隣り合うコマが両方に入るのを
     境目の1か所だけにする）。`val_frac` が 0 なら全部学習で、検証は学習と同じもの（ultralytics は検証が要る）。
     """
@@ -179,16 +183,33 @@ def split_by_source(images: list[Path], val_frac: float) -> tuple[list[Path], li
         groups.setdefault(source_of(p), []).append(p)
     target = max(1, round(len(images) * val_frac))
     if len(groups) >= 2:
-        val: list[Path] = []
-        # 名前の後ろ（新しい記録）から検証に回す。全部を検証にはしない
-        for name in sorted(groups, reverse=True)[:-1]:
-            if len(val) >= target:
-                break
-            val += groups[name]
-        val_set = set(val)
-        return [p for p in images if p not in val_set], sorted(val)
+        from ml_common.train_utils import pick_val_groups
+
+        chosen = pick_val_groups({k: len(v) for k, v in groups.items()}, val_ratio=val_frac)
+        return [p for p in images if source_of(p) not in chosen], [p for p in images if source_of(p) in chosen]
     n_train = max(1, len(images) - target)
     return images[:n_train], images[n_train:] or images[-1:]
+
+
+def class_counts(paths: RunPaths, images: list[Path], n_classes: int) -> list[int]:
+    """`images` の確定ラベルの、クラスごとの箱の数（学習・検証の内訳の表示用）。"""
+    counts = [0] * n_classes
+    for img in images:
+        for b in read_labels(paths.label_path(img)) or []:
+            if 0 <= b.cls < n_classes:
+                counts[b.cls] += 1
+    return counts
+
+
+def trained_imgsz(paths: RunPaths) -> int | None:
+    """学習したときの入力の大きさ（ultralytics が `<run>/train/args.yaml` に書く `imgsz`）。無ければ `None`。"""
+    import re
+
+    p = paths.run_dir / "train" / "args.yaml"
+    if not p.is_file():
+        return None
+    m = re.search(r"^imgsz:\s*(\d+)\s*$", p.read_text(encoding="utf-8"), re.M)
+    return int(m.group(1)) if m else None
 
 
 def write_dataset_yaml(paths: RunPaths, train: list[Path], val: list[Path], names: list[str]) -> Path:

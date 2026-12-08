@@ -5,9 +5,13 @@
 `models/e2e_lidar/<name>.onnx` ＋ 同名`.json`（`fov_deg`/`max_range`/`max_steer`/
 `max_speed`/`steer_rate_max_rad_s`。`raspi/auto/e2e_lidar.py`が読む契約）を書き出す。`in_dim`はJSONに
 書かない——`e2e_lidar.py`はONNXグラフ自身のshapeから読む契約になっている
-（同ファイルの`_load_from_path()`コメント参照）。`max_steer`は`config/vehicle.toml`
-（`VehicleSpec.max_steer`）からそのまま取る——学習側が別の値を持たない設計
-（`ml_lidar/env.py`のEnvConfig docstring参照）なので、ここでも同じ値を使う。
+（同ファイルの`_load_from_path()`コメント参照）。
+
+`max_steer`・`steer_link`（舵角の数値の意味）は、**run の `env_config.json` に `train_rl.py` が記録した学習時の値**を
+そのまま使う（今の `config/vehicle.toml` は見ない。2026-12-08 のレビュー B-12）。`--max-steer`・`--steer-link` で
+上書きしたとき・記録の無い古い run で今の `vehicle.toml` を使うときだけ警告する。
+
+書き出しは `ml_common.onnx_export.export`（opset 18・`external_data=False`。他の系統と同じ設定）。
 
 ## 入出力パリティ検証（保存前に必ず通す）
 
@@ -34,14 +38,14 @@ import torch as th  # noqa: E402
 from stable_baselines3 import PPO  # noqa: E402
 from torch import nn  # noqa: E402
 
+from ml_common import onnx_export  # noqa: E402
 from raspi.core.vehicle import Vehicle  # noqa: E402
 from sim.vehicle import VehicleSpec  # noqa: E402
 
 from ml_lidar.env import EnvConfig  # noqa: E402
-from ml_lidar.eval_stats import (  # noqa: E402
-    find_env_config, find_env_config_path, steer_contract_warnings)  # noqa: E402
+from ml_lidar.eval_stats import find_env_config, find_env_config_path  # noqa: E402
 
-__all__ = ["PolicyONNXWrapper", "export_model", "check_parity", "parse_args", "main"]
+__all__ = ["PolicyONNXWrapper", "export_model", "check_parity", "steer_contract", "parse_args", "main"]
 
 DEFAULT_MODELS_DIR = REPO_ROOT / "models" / "e2e_lidar"
 _PARITY_TOL = 1e-4
@@ -79,11 +83,10 @@ def export_model(model: PPO, out_path: Path) -> None:
     wrapper = PolicyONNXWrapper(policy).eval()
 
     obs_dim = int(model.observation_space.shape[0])
-    dummy = th.zeros(1, obs_dim, dtype=th.float32)
-    # external_data=False が必須（`ml_cam_e2e/export_onnx.py`と同じ）。既定だと重みが
-    # `.<name>.tmp.onnx.data` という別ファイルに出て、rename した<name>.onnxがそれに依存して壊れる
-    th.onnx.export(wrapper, (dummy,), str(out_path), input_names=["obs"], output_names=["action"],
-                   external_data=False)
+    dummy = np.zeros((1, obs_dim), dtype=np.float32)
+    # opset・external_data=False（既定だと重みが `.<name>.tmp.onnx.data` という別ファイルに出て、rename した
+    # <name>.onnx がそれに依存して壊れる）は共通部品にまとめてある
+    onnx_export.export(wrapper, dummy, out_path, input_names=("obs",), output_names=("action",))
 
 
 def check_parity(model: PPO, onnx_path: Path, *, n_samples: int = _PARITY_SAMPLES,
@@ -122,13 +125,48 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="[rad/s] train_rl.pyの--steer-rate-max-rad-sと同じ(v13、"
                         "env_config.jsonが見つからない場合のフォールバック)")
     p.add_argument("--max-steer", type=float, default=None,
-                   help="学習したときの最大舵角[rad]（契約 JSON の max_steer）。省略は今の "
-                        "config/vehicle.toml の値。vehicle.toml が学習後に変わった run を書き出すとき用")
+                   help="契約 JSON の max_steer [rad] を上書きする（警告を出す）。省略は run の env_config.json に "
+                        "記録した学習時の値（記録の無い古い run だけ今の config/vehicle.toml）")
     p.add_argument("--steer-link", type=float, nargs=2, default=None, metavar=("GAIN", "CUBIC"),
-                   help="学習したときの STM32 のステアのリンクの換算（契約 JSON の steer_link）。省略は今の "
-                        "config/vehicle.toml の [control]。★2026-10-08 より前の vehicle.toml（max_steer "
-                        "0.524）で学習したモデルを今から書き出すなら `--steer-link 1 0` を付けること★")
+                   help="契約 JSON の steer_link（STM32 のステアのリンクの換算）を上書きする（警告を出す）。省略は "
+                        "run の env_config.json に記録した学習時の値（記録の無い古い run だけ今の config/vehicle.toml）。"
+                        "★2026-10-08 より前の vehicle.toml（max_steer 0.524）で学習した記録の無い run は "
+                        "`--steer-link 1 0` を付けること★")
     return p.parse_args(argv)
+
+
+def steer_contract(env_config_json: Path | None, max_steer_cli: float | None,
+                   steer_link_cli: list[float] | None) -> tuple[float, list[float], list[str]]:
+    """契約に書く `(max_steer, steer_link, 警告)`。run の `env_config.json` の学習時の値が正で、CLI で上書きしたとき・
+    記録の無い古い run で今の `vehicle.toml` を使うときだけ警告する（モジュール docstring）。"""
+    data: dict = {}
+    if env_config_json is not None and env_config_json.exists():
+        try:
+            data = json.loads(env_config_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+    warns: list[str] = []
+    if max_steer_cli:
+        max_steer = float(max_steer_cli)
+        rec = data.get("max_steer")
+        warns.append(f"max_steer を --max-steer {max_steer:g} で上書きする（学習時の記録: "
+                     f"{'無し' if rec is None else f'{float(rec):g}'}）。学習時と違えば舵角の意味がずれる")
+    elif "max_steer" in data:
+        max_steer = float(data["max_steer"])
+    else:
+        max_steer = float(VehicleSpec.load().max_steer)
+        warns.append(f"この run は max_steer を記録していない。今の vehicle.toml の {max_steer:g} を契約に書く")
+    if steer_link_cli:
+        steer_link = [float(v) for v in steer_link_cli]
+        rec = data.get("steer_link")
+        warns.append(f"steer_link を --steer-link {steer_link} で上書きする（学習時の記録: {rec if rec else '無し'}）。"
+                     "学習時と違えば舵角の意味がずれる")
+    elif data.get("steer_link") is not None and len(data["steer_link"]) == 2:
+        steer_link = [float(v) for v in data["steer_link"]]
+    else:
+        steer_link = [float(v) for v in Vehicle.load().steer_link]
+        warns.append(f"この run は steer_link を記録していない。今の vehicle.toml の {steer_link} を契約に書く")
+    return max_steer, steer_link, warns
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -140,13 +178,10 @@ def main(argv: list[str] | None = None) -> None:
         cfg = EnvConfig(fov_deg=args.fov_deg, max_range=args.max_range,
                         max_speed=args.max_speed,
                         steer_rate_max_rad_s=args.steer_rate_max_rad_s)
-    # 最大舵角はEnvConfigに持たせていない（`config/vehicle.toml`固定）ので、
-    # モデル契約JSONへはここで直接読んで書く
-    max_steer = args.max_steer if args.max_steer else VehicleSpec.load().max_steer
-    # 舵角の数値の意味（`raspi/auto/e2e_lidar.py` が今の車の路面舵角へ直すのに使う）
-    steer_link = list(args.steer_link) if args.steer_link else list(Vehicle.load().steer_link)
-    # run が記録した学習時の値と、今書こうとしている値が違えば警告する（無い古い run もその旨）
-    for w in steer_contract_warnings(find_env_config_path(args.model), max_steer, steer_link):
+    # 最大舵角・舵角の数値の意味（`raspi/auto/e2e_lidar.py` が今の車の路面舵角へ直すのに使う）は
+    # EnvConfig の外で、train_rl.py が env_config.json に学習時の値を記録している。それをそのまま契約に書く
+    max_steer, steer_link, warns = steer_contract(find_env_config_path(args.model), args.max_steer, args.steer_link)
+    for w in warns:
         print(f"!! {w}", file=sys.stderr)
 
     model = PPO.load(str(args.model), device="cpu")

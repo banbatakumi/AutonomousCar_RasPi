@@ -18,8 +18,8 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Callable
 
-import samples as S
-from charts import HistogramCanvas
+from ml_cam_e2e import samples as S
+from ml_cam_e2e.charts import HistogramCanvas
 
 __all__ = ["N_STEER_BINS", "N_SPEED_BINS", "BalanceTab"]
 
@@ -114,7 +114,7 @@ class BalanceTab:
         self.summary_var.set(
             f"抽出 {len(samples)}枚 → 学習に使う {len(used)}枚　"
             f"直進 {ratio:.0f}%・左 {left}・右 {right}　"
-            f"速度の基準（最高速度）{speed_ref:.2f} m/s")
+            f"手本の最高速度 {speed_ref:.2f} m/s（学習の速度の基準は学習側の最高速度×{S.SPEED_REF_MARGIN:g}）")
 
     def _draw_steer(self) -> None:
         try:

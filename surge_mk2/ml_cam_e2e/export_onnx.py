@@ -20,7 +20,6 @@ import argparse
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
 
 import numpy as np  # noqa: E402
@@ -28,7 +27,7 @@ import torch  # noqa: E402
 
 from ml_common import onnx_export  # noqa: E402
 from ml_common.onnx_export import read_train_config  # noqa: E402
-from model import DriveRegressionModel  # noqa: E402
+from ml_cam_e2e.model import DriveRegressionModel  # noqa: E402
 from raspi.core.cam_e2e_preproc import (  # noqa: E402
     PREPROC_VERSION_STEREO,
     STEREO_CAMS,

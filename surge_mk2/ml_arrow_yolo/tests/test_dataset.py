@@ -5,9 +5,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from dataset import (  # noqa: E402
+from ml_arrow_yolo.dataset import (  # noqa: E402
     DEFAULT_CLASSES,
     Box,
     RunPaths,
@@ -19,6 +19,8 @@ from dataset import (  # noqa: E402
     read_labels,
     source_of,
     split_by_source,
+    trained_imgsz,
+    class_counts,
     write_classes,
     write_dataset_yaml,
     write_labels,
@@ -94,6 +96,25 @@ class TestSplit(unittest.TestCase):
         self.assertEqual(len(train) + len(val), 30)
         self.assertFalse({source_of(p) for p in train} & {source_of(p) for p in val})
         self.assertTrue(train)
+
+    def test_val_fraction_stays_near_val_frac(self):
+        """大きな記録を丸ごと検証にして val_frac を大きく超えない（レビュー）。"""
+        imgs = [Path(f"/x/images/{s}__{t:03d}.jpg") for s, n in (("a", 10), ("b", 12), ("z", 80)) for t in range(n)]
+        train, val = split_by_source(imgs, 0.2)
+        self.assertLess(abs(len(val) / len(imgs) - 0.2), 0.1)
+        self.assertTrue(train)
+
+    def test_trained_imgsz_and_class_counts(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = RunPaths(Path(d))
+            self.assertIsNone(trained_imgsz(paths))
+            (paths.run_dir / "train").mkdir(parents=True)
+            (paths.run_dir / "train" / "args.yaml").write_text("task: detect\nimgsz: 256\nbatch: 16\n")
+            self.assertEqual(trained_imgsz(paths), 256)
+            imgs = _touch_images(paths, ["a__1", "a__2"])
+            write_labels(paths.label_path(imgs[0]), [Box(1, 0.1, 0.1, 0.2, 0.2), Box(1, 0.3, 0.3, 0.4, 0.4)])
+            write_labels(paths.label_path(imgs[1]), [Box(0, 0.1, 0.1, 0.2, 0.2)])
+            self.assertEqual(class_counts(paths, imgs, 2), [1, 2])
 
     def test_single_recording_splits_by_time(self):
         imgs = [Path(f"/x/images/rec__{t:03d}.jpg") for t in range(10)]

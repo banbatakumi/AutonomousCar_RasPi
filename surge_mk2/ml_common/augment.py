@@ -1,8 +1,8 @@
-"""ml_cam_e2e/photo_aug.py — 舵の正解を変えない外乱（ブレ・ノイズ・色味・JPEG）を絵に足す拡張。
+"""ml_common/augment.py — 画像の拡張のうち、舵の正解を変えないもの（cam_e2e・e2e 融合・ステレオ E2E で共通）。
 
-明るさ・コントラストの揺らぎ（`dataset.py`）に加えて、実車で起きているのに学習の絵に
+明るさ・コントラストの揺らぎ（`brightness_jitter`）に加えて、実車で起きているのに学習の絵に
 無かった変化を混ぜ、モデルがそれを舵の手がかりにしないようにする。どれも**舵の正解を
-変えない**（向きのずれのように正解が変わる変形は `yaw_aug.py` でラベルを補正する）。
+変えない**（向きのずれのように正解が変わる変形は `ml_common/yaw_aug.py` でラベルを補正する）。
 
 | 外乱 | 実車で起きていること |
 |---|---|
@@ -15,6 +15,16 @@
 足すとノイズが強すぎ、ブレが細かくなりすぎる。強さは各外乱 50% の確率で一様に選ぶ。
 `strength` で全体を倍率で変える（0 で無効）。強くしすぎると舵の予測自体が崩れるので、
 既定は実測の範囲に留める。
+
+## 左右2台の組に掛ける手順（`photo_pair`・`flip_pair`・`brightness_jitter`）
+
+以前は `ml_cam_e2e/dataset.py` と `ml_e2e/dataset.py` が同じ手順を書き写し、`ml_e2e`・`ml_stereo_e2e` は
+`sys.path.insert` で `ml_cam_e2e` のスクリプト形式のモジュールを覗いていた（2026-12-08 のレビュー VC-4・A-6）。
+ここに1つだけ置く。**乱数の引き方（順番・回数）は移す前と同じ**にしてあり、同じ seed なら学習の拡張は変わらない。
+
+- 外乱は左右に**同じもの**を掛ける（露光は左が右に追従するので、実機でも2枚の写り方は揃っている）
+- 反転は**左右を入れ替えてからそれぞれ鏡像**（取付が左右対称なので、鏡像の左の絵は「鏡に映した世界での
+  右カメラの絵」になる。`docs/archive/stereo_plan.md` 段階5）
 """
 
 from __future__ import annotations
@@ -24,7 +34,8 @@ import io
 import numpy as np
 from PIL import Image
 
-__all__ = ["apply", "color_shift", "horizontal_blur", "jpeg_roundtrip", "sensor_noise"]
+__all__ = ["apply", "color_shift", "horizontal_blur", "jpeg_roundtrip", "sensor_noise",
+           "BRIGHTNESS", "CONTRAST", "photo_pair", "flip_pair", "brightness_jitter"]
 
 #: 各外乱を掛ける確率
 _P = 0.5
@@ -95,3 +106,31 @@ def apply(rgb: np.ndarray, rng: np.random.Generator, strength: float = 1.0) -> n
         lo = max(1, round(hi - (hi - lo) * min(strength, 2.0)))
         rgb = jpeg_roundtrip(rgb, int(rng.integers(lo, hi + 1)))
     return rgb
+
+
+# ── 左右2台の組に掛ける手順（モジュール docstring の最後の節） ──
+
+#: 明るさ（加算）とコントラスト（乗算）の揺らぎ幅。照明や露出の違いに引きずられないようにする程度の弱い値
+BRIGHTNESS = 25.0
+CONTRAST = 0.2
+
+
+def photo_pair(rgbs: list[np.ndarray], strength: float) -> list[np.ndarray]:
+    """左右（など複数）の絵に**同じ**外乱（`apply`）を掛ける。種は `np.random` から1つ取る（学習の seed で再現できる）。
+    `strength <= 0` でも種は取らずにそのまま返す（呼ぶ側が `strength > 0` のときだけ呼ぶ以前の手順と同じ）。"""
+    if strength <= 0:
+        return list(rgbs)
+    seed = np.random.randint(0, 2**31)
+    return [apply(r, np.random.default_rng(seed), strength) for r in rgbs]
+
+
+def flip_pair(smalls: list[np.ndarray]) -> list[np.ndarray]:
+    """`[右, 左]` の絵を左右反転する: 入れ替えてからそれぞれ鏡像（モジュール docstring）。乱数は使わない。"""
+    return [x[:, ::-1, :] for x in smalls[::-1]]
+
+
+def brightness_jitter(smalls: list[np.ndarray]) -> list[np.ndarray]:
+    """全部の絵に同じ明るさ・コントラストの揺らぎを掛けた float32（0〜255）。`np.random` から gain・bias の順に引く。"""
+    gain = 1.0 + np.random.uniform(-CONTRAST, CONTRAST)
+    bias = np.random.uniform(-BRIGHTNESS, BRIGHTNESS)
+    return [np.clip(x.astype(np.float32) * gain + bias, 0.0, 255.0) for x in smalls]

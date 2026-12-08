@@ -18,9 +18,7 @@ slam2d は1本あたり数秒〜数十秒かかる。Tk の主スレッドで回
 
 from __future__ import annotations
 
-import queue
 import subprocess
-import threading
 import time
 import tkinter as tk
 import traceback
@@ -28,6 +26,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from raspi.tools.slam_replay import default_out_path, format_summary, replay
+from tools.worker_gui import DRAIN_MS, WorkerApp
 
 DEFAULT_DIR = Path.home() / "Downloads"
 
@@ -39,7 +38,7 @@ def _open_in_foxglove(path: Path) -> None:
         subprocess.run(["open", str(path)])
 
 
-class SlamReplayApp(tk.Tk):
+class SlamReplayApp(WorkerApp):
     def __init__(self) -> None:
         super().__init__()
         self.title("SLAM 再処理 — 記録に自己位置を足す")
@@ -50,11 +49,9 @@ class SlamReplayApp(tk.Tk):
         self.loop_closure = tk.BooleanVar(value=True)
         self.open_after = tk.BooleanVar(value=True)
         self.out_dir = tk.StringVar(value="")         # 空なら入力と同じフォルダ
-        self._q: queue.Queue = queue.Queue()
-        self._worker: threading.Thread | None = None
 
         self._build()
-        self.after(100, self._drain)
+        self.after(DRAIN_MS, self._drain)
 
     # ── 画面 ──
 
@@ -112,11 +109,6 @@ class SlamReplayApp(tk.Tk):
                   text="Foxglove: 3D パネルで Display frame を odom にし、/viz/* の目を点ける"
                   ).pack(side="left", padx=8)
 
-    def _log(self, s: str) -> None:
-        self.text.configure(state="normal")
-        self.text.insert("end", s + "\n")
-        self.text.see("end")
-        self.text.configure(state="disabled")
 
     # ── 入力の管理 ──
 
@@ -162,7 +154,7 @@ class SlamReplayApp(tk.Tk):
     # ── 実行 ──
 
     def _run(self) -> None:
-        if self._worker is not None and self._worker.is_alive():
+        if self._busy():
             return
         if not self.files:
             messagebox.showinfo("入力がありません", "「ファイルを追加…」で記録を選んでください")
@@ -177,9 +169,7 @@ class SlamReplayApp(tk.Tk):
             return
         self.run_btn.configure(state="disabled")
         self.outputs.clear()
-        self._worker = threading.Thread(target=self._work, args=(jobs, self.loop_closure.get()),
-                                        daemon=True)
-        self._worker.start()
+        self._start_worker(self._work, jobs, self.loop_closure.get())
 
     def _work(self, jobs: list[tuple[Path, Path]], loop_closure: bool) -> None:
         """作業スレッド。**Tk には触らず `_q` に積むだけ**（モジュール docstring）。"""
@@ -197,13 +187,6 @@ class SlamReplayApp(tk.Tk):
                              traceback.format_exc()))
         self._q.put(("finished",))
 
-    def _drain(self) -> None:
-        try:
-            while True:
-                self._handle(self._q.get_nowait())
-        except queue.Empty:
-            pass
-        self.after(100, self._drain)
 
     def _handle(self, ev: tuple) -> None:
         kind = ev[0]

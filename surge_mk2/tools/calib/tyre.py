@@ -73,10 +73,11 @@ from .result import Result
 from .torque_scale import K_RANGE, torque_scale
 from .slip_gains import SLIP_TARGET
 from .speed import body_distance
+from .vehicle_consts import WHEEL_RADIUS_M
 
 __all__ = ["CurvePoint", "Curve", "Empirical", "curve_points", "fit_curve", "estimate_lag", "empirical_peak", "pick_target", "analyze", "Consts"]
 
-R = 0.030
+R = WHEEL_RADIUS_M
 GRAVITY = 9.80665
 #: 目標スリップ率の読みの遅れを戻すときの車速 [m/s]（発進から加速していく途中の代表）
 V_TARGET = 1.0

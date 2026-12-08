@@ -20,9 +20,10 @@ import shutil
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
 
-from dataset import RunPaths, list_images, read_classes, split_by_source, write_dataset_yaml  # noqa: E402
+from ml_arrow_yolo.dataset import (RunPaths, class_counts, list_images, read_classes, split_by_source,  # noqa: E402
+                                   write_dataset_yaml)
 
 __all__ = ["TRAIN_AUG", "prepare", "main"]
 
@@ -37,7 +38,11 @@ def prepare(run_dir: Path, val_frac: float) -> tuple[Path, int, int]:
     if not labeled:
         raise SystemExit("確定したラベルが1枚もありません（②ラベル付けで確定してください）")
     train, val = split_by_source(labeled, val_frac)
-    return write_dataset_yaml(paths, train, val, read_classes(paths)), len(train), len(val)
+    names = read_classes(paths)
+    # クラスごとの内訳（記録単位で分けるので、検証に片方のクラスしか無いことがある）
+    ct, cv = class_counts(paths, train, len(names)), class_counts(paths, val, len(names))
+    print("# クラス別の箱の数（学習/検証）: " + "・".join(f"{n} {a}/{b}" for n, a, b in zip(names, ct, cv)), flush=True)
+    return write_dataset_yaml(paths, train, val, names), len(train), len(val)
 
 
 def main() -> int:

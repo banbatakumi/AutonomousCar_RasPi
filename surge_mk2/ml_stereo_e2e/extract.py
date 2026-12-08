@@ -8,10 +8,11 @@
    を通した視差の帯を npz の `disp`（`(N, 2, Hd, Wd)` float16）に足す。照合できなかった標本は `disp_ok=False`
    （学習で使わない）
 
-校正値は**記録したときの** `vehicle.toml`（記録のメタデータ `provenance`）。無い古い記録は今の `vehicle.toml`。
+校正値は**記録したときの** `vehicle.toml`（記録のメタデータ `provenance`）。無い古い記録は今の `vehicle.toml` で照合する。
 学習が使う校正の値（視差の帯の焦点距離・主点、左右のカメラの fx、`max_steer`・`steer_link`）も、その校正から
-求めて `dataset.json` の記録ごとの `calib_values` に残す。**学習は今の `vehicle.toml` を見ない**（記録の後で
-校正を直しても、視差と画像の拡張・正規化が食い違わない。レビュー M10）。
+求めて `dataset.json` の記録ごとの `calib_values` に残す（`source` にどちらの校正かを書く）。**学習は今の `vehicle.toml` を
+見ない**（記録の後で校正を直しても、視差と画像の拡張・正規化が食い違わない。レビュー M10）。今の `vehicle.toml` で
+照合した記録は、学習で `--assume-current-calib` を付けたときだけ使う（`ml_common/calib.py`。レビュー B-12）。
 照合の設定は既定で Pi の `stereo_node` と同じ（`MatchParams()`・行の帯 `DEFAULT_ROWS`）。設定は `dataset.json` の
 `stereo` に書き、`train.py` がモデルの契約へ写す。Pi の `stereo/disp` がこれと違う設定なら推論しない。
 
@@ -83,21 +84,21 @@ def disparity_for(proc, jpg_right: bytes, jpg_left: bytes, disp_hw) -> tuple[np.
     return arr.astype(np.float16).astype(np.float32), float(proc.last_valid_frac)
 
 
-def calib_values(proc, vehicle, settings: dict, image_w: int) -> dict:
+def calib_values(proc, vehicle, settings: dict, image_w: int, source: str = "記録") -> dict:
     """学習が使う校正の値（記録の校正から。`train.py` は今の `vehicle.toml` を見ずにこれを使う）。
 
     - `band_f`・`band_cx`: 視差の帯の列で測った焦点距離・主点（`stereo_e2e_preproc.band_geometry`。向きの拡張）
     - `fx_px`・`fx_px_left`: 保存した画像（幅 `image_w`）の左右のカメラの水平焦点距離（画像の向きの拡張）
     - `max_steer`・`steer_link`: 車両状態の正規化と、その舵角の意味（ステアのリンクの換算）
+    - `source`: どの校正か（`記録` か `今の vehicle.toml`。`ml_common.calib`）
+
+    画像と舵の値は `ml_e2e` と同じ `ml_common.calib.calib_values`、視差の帯の値だけをここで足す。
     """
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ml_cam_e2e"))
-    from yaw_aug import camera_fx_px  # noqa: PLC0415
+    from ml_common import calib as C  # noqa: PLC0415
 
     f_b, cx_b = band_geometry(proc.rect.f, proc.rect.cx, float(settings["scale"]), int(settings["num_disp"]),
                               int(settings["disp_hw"][1]))
-    return {"band_f": f_b, "band_cx": cx_b, "image_w": int(image_w),
-            "fx_px": camera_fx_px(vehicle, "front", image_w), "fx_px_left": camera_fx_px(vehicle, "left", image_w),
-            "max_steer": float(vehicle.max_steer), "steer_link": [float(x) for x in vehicle.steer_link]}
+    return {**C.calib_values(vehicle, image_w, source=source), "band_f": f_b, "band_cx": cx_b}
 
 
 def extract_recording(path: Path, out_dir: Path, cfg: E.ExtractConfig, settings: dict, *,
@@ -144,7 +145,7 @@ def extract_recording(path: Path, out_dir: Path, cfg: E.ExtractConfig, settings:
     info["disp_ok"] = int(ok.sum())
     info["valid_frac"] = round(float(np.mean(valid)), 3) if valid else None
     if image_w:
-        info["calib_values"] = calib_values(proc, vehicle, settings, image_w)
+        info["calib_values"] = calib_values(proc, vehicle, settings, image_w, source=src)
     return info
 
 

@@ -42,6 +42,7 @@ from raspi.nav.se2 import wrap_angle
 
 from .log import Log
 from .result import Result
+from .vehicle_consts import WHEEL_RADIUS_M
 
 __all__ = ["analyze", "fit_wheel", "cal_angle", "WheelFit", "SIDES", "DIRS"]
 
@@ -49,7 +50,6 @@ TWO_PI = 2.0 * math.pi
 #: 左右の並び（`front_angle`・`odom_dist` の添字）と、取付向きの符号（ファーム `DRIVE_FRONT_*_DIR`）
 SIDES = ("left", "right")
 DIRS = (-1.0, +1.0)
-WHEEL_RADIUS_M = 0.030
 #: 惰行の区間の頭で捨てる時間 [s]（指令が届いて MD のトルクが抜けるまで）と、末尾で捨てる時間
 _TRIM_HEAD_S = 0.08
 _TRIM_TAIL_S = 0.03

@@ -18,10 +18,9 @@ from pathlib import Path
 
 ML_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ML_DIR.parent
-sys.path.insert(0, str(ML_DIR))
 sys.path.insert(0, str(REPO_ROOT))
 
-from dataset import Box, RunPaths, list_images, read_classes, write_labels  # noqa: E402
+from ml_arrow_yolo.dataset import Box, RunPaths, list_images, read_classes, write_labels  # noqa: E402
 
 __all__ = ["prelabel", "main"]
 

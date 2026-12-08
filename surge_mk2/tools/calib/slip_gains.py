@@ -20,11 +20,12 @@
 
 from __future__ import annotations
 
+from .vehicle_consts import WHEEL_RADIUS_M
+
 __all__ = ["SLIP_TARGET", "WHEEL_RADIUS_M", "WC_RAD_S", "ZERO_RATIO", "KEYS", "base_gains", "gains_for_inertia"]
 
 #: TC・ABS の目標スリップ率（STM32 の測るスリップ率のまま）
 SLIP_TARGET = 0.15
-WHEEL_RADIUS_M = 0.030
 #: 交差周波数 [rad/s]（旧校正 8 の実機の結果）
 WC_RAD_S = {"tc": 120.0, "abs": 60.0}
 #: PI の零点 = ωc / ratio（同）

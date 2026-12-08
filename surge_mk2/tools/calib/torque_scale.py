@@ -21,10 +21,10 @@ from __future__ import annotations
 import math
 
 from . import toml_io
+from .vehicle_consts import WHEEL_RADIUS_M
 
 __all__ = ["WHEEL_RADIUS_M", "K_RANGE", "torque_scale", "torque_scale_from_toml"]
 
-WHEEL_RADIUS_M = 0.030
 #: ありそうな範囲。外れたら G・J・質量のどれかを疑う
 K_RANGE = (0.6, 1.15)
 
@@ -44,4 +44,4 @@ def torque_scale_from_toml(path=toml_io.DEFAULT_TOML, *, G: float | None = None,
     f = toml_io.read_flat(path)
     G = f.get("dynamics.speed_plant_gain", float("nan")) if G is None else G
     J = f.get("control.plant.wheel_inertia_kgm2", float("nan")) if wheel_inertia_kgm2 is None else wheel_inertia_kgm2
-    return torque_scale(G, J, f.get("mass", float("nan")))
+    return torque_scale(G, J, f.get("mass", float("nan")), f.get("wheel_radius", WHEEL_RADIUS_M))

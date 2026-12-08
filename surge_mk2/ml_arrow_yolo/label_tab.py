@@ -22,7 +22,7 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Callable
 
-from dataset import Box, RunPaths, label_stats, list_images, read_classes, read_labels, write_labels
+from ml_arrow_yolo.dataset import Box, RunPaths, label_stats, list_images, read_classes, read_labels, write_labels
 
 __all__ = ["LabelTab", "CLASS_COLORS", "box_at"]
 

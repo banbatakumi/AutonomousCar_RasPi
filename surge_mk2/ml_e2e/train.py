@@ -20,6 +20,12 @@
 `ml_e2e.extract` が左右の組で取り出した標本で学習する。画像の前処理は版3（`cam_e2e_preproc.PREPROC_VERSION_STEREO`。
 左右の切り落としが要るので `--yaw-aug-deg` は正の値）。車体マスクと fx はカメラごとに持つ（左は `body_mask_left.png`）。
 
+## 校正値
+
+`max_steer`・`steer_link`・カメラの fx は `dataset.json` の記録ごとの `calib_values`（記録したときの校正）だけを使い、
+今の `vehicle.toml` は見ない。記録の間で食い違えば・無ければ止める（`--assume-current-calib` で今の toml で補う。
+`ml_common/calib.py`。レビュー B-12）。
+
 ## 検証
 
 記録単位で分ける（`dataset.split_records`）。出す数字は、経路点の平均誤差 [m]（全点・最初の 2m）、
@@ -42,19 +48,17 @@ from torch.utils.data import DataLoader, WeightedRandomSampler
 
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT))
-sys.path.insert(0, str(_ROOT / "ml_cam_e2e"))
 
-from yaw_aug import BODY_MASK_LEFT_NAME, camera_fx_px, ensure_body_mask, front_fx_px, margin_for  # noqa: E402
-
-from ml_common.train_utils import BestTracker, make_optimizer, pick_device, seed_all  # noqa: E402
+from ml_common.calib import CalibError, add_assume_arg, resolve  # noqa: E402
+from ml_common.train_utils import BestTracker, ensure_best, make_optimizer, pick_device, reset_best, seed_all  # noqa: E402
+from ml_common.yaw_aug import BODY_MASK_LEFT_NAME, ensure_body_mask, margin_for  # noqa: E402
 from ml_e2e.dataset import FusionDataset, InputSpec, load_records, sample_weights, split_records  # noqa: E402
 from ml_e2e.model import FusionModel, load_weights  # noqa: E402
 from raspi.core.cam_e2e_preproc import PREPROC_VERSION_STEREO, STEREO_CAMS  # noqa: E402
 from raspi.core.e2e_fusion_preproc import PREPROC_VERSION  # noqa: E402
-from raspi.core.vehicle import Vehicle  # noqa: E402
 
 __all__ = ["pick_device", "split_output", "losses", "evaluate", "add_common_args", "read_path_ds", "list_frames",
-           "image_crop", "make_loaders", "fit", "main"]
+           "image_crop", "make_loaders", "fit", "resolve_calib", "main"]
 
 #: 素の L1 を足す重み（経路点の NLL に対して）
 _L1_WEIGHT = 0.5
@@ -155,6 +159,27 @@ def add_common_args(ap: argparse.ArgumentParser, *, second: str, no_flip_help: s
     ap.add_argument("--no-pretrained", action="store_true")
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--seed", type=int, default=0)
+    add_assume_arg(ap)
+
+
+def resolve_calib(meta: dict, names: list[str], args, *, image_w: int | None = None):
+    """`dataset.json` の記録 `names` の `calib_values` → `ml_common.calib.ResolvedCalib`。揃わなければ理由を表示して
+    `None`。今の toml で補った記録があれば警告を表示する。"""
+    per = {}
+    for name in names:
+        info = meta["records"].get(name, {})
+        c = info.get("calib_values")
+        if c and "source" not in c and info.get("calib"):
+            c = {**c, "source": info["calib"]}         # source を持つ前に抽出した ml_stereo_e2e の標本
+        per[name] = c
+    try:
+        cal = resolve(per, assume_current=args.assume_current_calib, image_w=image_w)
+    except CalibError as e:
+        print(str(e), file=sys.stderr)
+        return None
+    for w in cal.warnings:
+        print(f"!! {w}", file=sys.stderr)
+    return cal
 
 
 def read_path_ds(meta: dict, args) -> float | None:
@@ -199,6 +224,8 @@ def fit(model, train_loader, val_loader, device, spec, xy_scale: float, ds: floa
 
     `second` はモデルの2番目の入力（batch のキー。`lidar` か `disp`）、`second_label` は表示の名前。
     best は検証の経路誤差（`path_m`）が最小のエポック。検証が無ければ最後のエポックを best.pt にする。
+    検証の値が全エポックで NaN なら best は決まらないので、最後のエポックを best.pt にして警告する
+    （始める前に前の run の best.pt を消すので、それを読み直すことはない。レビュー B-14）。
     """
     opt = make_optimizer(model.parameters(), lr=args.lr, weight_decay=1e-4)
     steps = args.epochs * len(train_loader)
@@ -208,6 +235,7 @@ def fit(model, train_loader, val_loader, device, spec, xy_scale: float, ds: floa
         return evaluate(model, val_loader, device, spec, xy_scale, ds, avail=avail, second=second)
 
     best = BestTracker("min")
+    reset_best(args.out)
     t0 = time.time()
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -240,10 +268,13 @@ def fit(model, train_loader, val_loader, device, spec, xy_scale: float, ds: floa
     if val_loader is None:
         torch.save(model.state_dict(), args.out / "best.pt")
     torch.save(model.state_dict(), args.out / "last.pt")
+    if ensure_best(args.out):
+        print("!! 検証の値が全エポックで NaN だった（検証データを確かめる）。最後のエポックを best.pt にする",
+              file=sys.stderr, flush=True)
 
     best_metrics = best.info or {}
     extra: dict = {"best": best_metrics}
-    if val_loader is not None:
+    if val_loader is not None and best.found:
         model.load_state_dict(torch.load(args.out / "best.pt", map_location=device))
         no_img, no_2nd, no_st = ev((0.0, 1.0, 1.0)), ev((1.0, 0.0, 1.0)), ev((1.0, 1.0, 0.0))
         extra.update({"no_image": no_img, f"no_{second}": no_2nd, "no_state": no_st})
@@ -264,7 +295,6 @@ def main() -> int:
     args = ap.parse_args()
 
     seed_all(args.seed)
-    vehicle = Vehicle.load()
     w, h = (int(x) for x in args.size.lower().split("x"))
     meta = json.loads((args.data / "dataset.json").read_text())
     ds = read_path_ds(meta, args)
@@ -284,8 +314,12 @@ def main() -> int:
         return 2
     from PIL import Image
     src_w = Image.open(frames[0]).size[0]
-    fx_px = front_fx_px(vehicle, src_w)
-    fx_px_left = camera_fx_px(vehicle, "left", src_w)
+    # 校正値は記録したときのもの（今の vehicle.toml は見ない。モジュール docstring「校正値」）
+    names = sorted(p.stem for p in args.data.glob("*.npz") if meta["records"].get(p.stem, {}).get("samples"))
+    cal = resolve_calib(meta, names, args, image_w=src_w)
+    if cal is None:
+        return 2
+    fx_px, fx_px_left = cal.fx_px, cal.fx_px_left
     crop_x, body_mask, body_mask_left = image_crop(args.data, frames, frames_left, yaw_aug_deg=args.yaw_aug_deg,
                                                    fx_px=fx_px, fx_px_left=fx_px_left, src_w=src_w)
     note = (f"車体マスク 右 {body_mask.mean() * 100:.1f}%・左 {body_mask_left.mean() * 100:.1f}%"
@@ -294,7 +328,7 @@ def main() -> int:
           f"{note}")
 
     spec = InputSpec(size=(w, h), crop_x=crop_x, fov_deg=args.fov_deg, max_range=args.max_range,
-                     k=args.k, stride=args.stride, max_steer=vehicle.max_steer)
+                     k=args.k, stride=args.stride, max_steer=cal.max_steer)
     records, _ = load_records(args.data, spec, margin_deg=margin_deg)
     train_r, val_r = split_records(records, args.val)
     if not train_r:
@@ -330,7 +364,8 @@ def main() -> int:
         "input_size": [w, h], "crop_x": crop_x, "fov_deg": spec.fov_deg, "max_range": spec.max_range,
         "history": spec.history, "k": spec.k, "ds": ds, "xy_scale": xy_scale,
         "max_steer": spec.max_steer, "speed_ref": spec.speed_ref, "yaw_rate_ref": spec.yaw_rate_ref,
-        "steer_link": list(vehicle.steer_link),
+        "steer_link": list(cal.steer_link),
+        "calib_assumed": cal.assumed,                   # 今の vehicle.toml で補った記録（--assume-current-calib）
         "yaw_aug_deg": args.yaw_aug_deg, "photo_aug": args.photo_aug,
         "drop": [args.drop_image, args.drop_lidar, args.drop_state], "flip": not args.no_flip,
         "epochs": args.epochs, "seed": args.seed, "stride": args.stride,

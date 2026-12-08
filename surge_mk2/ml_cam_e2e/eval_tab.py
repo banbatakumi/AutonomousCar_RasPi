@@ -21,8 +21,8 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Callable
 
-import samples as S
-from charts import (
+from ml_cam_e2e import samples as S
+from ml_cam_e2e.charts import (
     COLOR_DROPPED,
     COLOR_PRED,
     COLOR_TRUE,
@@ -32,7 +32,7 @@ from charts import (
     nearest_index,
     runs,
 )
-from eval_model import (
+from ml_cam_e2e.eval_model import (
     SPLIT_NEW,
     SPLIT_TRAIN,
     SPLIT_UNUSED,

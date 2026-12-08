@@ -6,16 +6,15 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 try:
     import tkinter  # noqa: F401
 except ModuleNotFoundError:
     raise unittest.SkipTest("tkinter が無い")
 
-import app  # noqa: E402
-from dataset import Box, RunPaths, write_classes, write_labels  # noqa: E402
-from label_tab import box_at  # noqa: E402
+from ml_arrow_yolo import app  # noqa: E402
+from ml_arrow_yolo.dataset import Box, RunPaths, write_classes, write_labels  # noqa: E402
+from ml_arrow_yolo.label_tab import box_at  # noqa: E402
 
 
 class TestCommands(unittest.TestCase):

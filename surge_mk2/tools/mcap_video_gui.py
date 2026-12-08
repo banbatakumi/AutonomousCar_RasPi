@@ -12,15 +12,14 @@
 
 from __future__ import annotations
 
-import queue
 import subprocess
-import threading
 import tkinter as tk
 import traceback
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from tools.mcap_video import DEFAULT_FPS, default_out_path, export_videos
+from tools.worker_gui import DRAIN_MS, WorkerApp
 
 DEFAULT_DIR = Path.home() / "Downloads"
 
@@ -29,7 +28,7 @@ CAMS = (("front", "右（主）"), ("left", "左"))
 FPS_CHOICES = ("10", "15", "30", "60")
 
 
-class McapVideoApp(tk.Tk):
+class McapVideoApp(WorkerApp):
     def __init__(self) -> None:
         super().__init__()
         self.title("動画の書き出し — 記録のカメラ画像を mp4 に")
@@ -40,11 +39,9 @@ class McapVideoApp(tk.Tk):
         self.cam_vars = {cam: tk.BooleanVar(value=True) for cam, _ in CAMS}
         self.fps = tk.StringVar(value=str(int(DEFAULT_FPS)))
         self.out_dir = tk.StringVar(value="")         # 空なら入力と同じフォルダ
-        self._q: queue.Queue = queue.Queue()
-        self._worker: threading.Thread | None = None
 
         self._build()
-        self.after(100, self._drain)
+        self.after(DRAIN_MS, self._drain)
 
     # ── 画面 ──
 
@@ -106,11 +103,6 @@ class McapVideoApp(tk.Tk):
                                      command=self._reveal_last)
         self.finder_btn.pack(side="left", padx=4)
 
-    def _log(self, s: str) -> None:
-        self.text.configure(state="normal")
-        self.text.insert("end", s + "\n")
-        self.text.see("end")
-        self.text.configure(state="disabled")
 
     # ── 入力の管理 ──
 
@@ -148,7 +140,7 @@ class McapVideoApp(tk.Tk):
     # ── 実行 ──
 
     def _run(self) -> None:
-        if self._worker is not None and self._worker.is_alive():
+        if self._busy():
             return
         if not self.files:
             messagebox.showinfo("入力がありません", "「ファイルを追加…」で記録を選んでください")
@@ -168,10 +160,7 @@ class McapVideoApp(tk.Tk):
             return
         self.run_btn.configure(state="disabled")
         self.outputs.clear()
-        self._worker = threading.Thread(
-            target=self._work, args=(list(self.files), out_dir, cams, float(self.fps.get())),
-            daemon=True)
-        self._worker.start()
+        self._start_worker(self._work, list(self.files), out_dir, cams, float(self.fps.get()))
 
     def _work(self, files: list[Path], out_dir: Path | None, cams: list[str],
               fps: float) -> None:
@@ -187,13 +176,6 @@ class McapVideoApp(tk.Tk):
                              traceback.format_exc()))
         self._q.put(("finished",))
 
-    def _drain(self) -> None:
-        try:
-            while True:
-                self._handle(self._q.get_nowait())
-        except queue.Empty:
-            pass
-        self.after(100, self._drain)
 
     def _handle(self, ev: tuple) -> None:
         kind = ev[0]

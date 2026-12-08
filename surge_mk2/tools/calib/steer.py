@@ -39,10 +39,10 @@ from raspi.core.control_params import STEER_LINK_X_MAX_RAD, steer_link_road, ste
 from .encoder import _stm_time
 from .log import Log
 from .result import Result
+from .vehicle_consts import WHEELBASE_M
 
 __all__ = ["analyze_static", "analyze_dynamic", "arc_points", "ArcPoint"]
 
-WHEELBASE_M = 0.23
 _SKIP_M = 0.08
 _MIN_V = 0.2
 _STEER_SETTLED_RAD = 0.006

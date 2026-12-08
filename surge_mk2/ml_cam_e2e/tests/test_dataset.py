@@ -6,14 +6,13 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # ml_cam_e2e/
 
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
 
-from dataset import DriveDataset, load_rgb  # noqa: E402
+from ml_cam_e2e.dataset import DriveDataset, load_rgb  # noqa: E402
 from raspi.core.cam_e2e_preproc import preprocess  # noqa: E402
-from samples import Sample, left_path  # noqa: E402
+from ml_cam_e2e.samples import Sample, left_path  # noqa: E402
 
 
 def _write_frame(path: Path, *, size=(40, 30), left_bright=True) -> None:

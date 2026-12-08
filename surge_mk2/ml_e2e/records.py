@@ -207,13 +207,10 @@ def iter_image_pairs(path: Path, rejects=None):
     """
     import sys
 
-    root = Path(__file__).resolve().parents[1]
-    for p in (str(root), str(root / "ml_cam_e2e")):
-        if p not in sys.path:
-            sys.path.insert(0, p)
-    from extract_pairs import (
-        iter_images,  # ml_cam_e2e のスクリプト形式のモジュール
-    )
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from ml_cam_e2e.extract_pairs import iter_images
 
     for _cam, t, data, left in iter_images(path, rejects=rejects):
         yield (t, base64.b64decode(json.loads(data)["data"]),

@@ -56,11 +56,11 @@ from ml_common.notes import read_note, write_note  # noqa: E402
 from ml_common.paths import make_rel  # noqa: E402
 from ml_common.train_graph import TrainCurveCanvas  # noqa: E402
 
-from balance_tab import BalanceTab  # noqa: E402
-from eval_tab import EvalTab  # noqa: E402
-from extract_pairs import DEFAULT_LABEL_SHIFT_MS  # noqa: E402
+from ml_cam_e2e.balance_tab import BalanceTab  # noqa: E402
+from ml_cam_e2e.eval_tab import EvalTab  # noqa: E402
+from ml_cam_e2e.extract_pairs import DEFAULT_LABEL_SHIFT_MS  # noqa: E402
 from raspi.core.vehicle import Vehicle  # noqa: E402
-from review_tab import ReviewTab  # noqa: E402
+from ml_cam_e2e.review_tab import ReviewTab  # noqa: E402
 
 __all__ = [
     "ML_CAM_E2E_DIR", "REPO_ROOT", "RUNS_DIR", "MODELS_DIR",
@@ -139,7 +139,7 @@ def extract_warning(lines: list[str]) -> str | None:
 def build_train_cmd(python: str, frames_dir: str, out_dir: str, epochs: int,
                     batch_size: int, size: str, no_pretrained: bool, *,
                     balance: float = 0.5, speed_weight: float = 0.0,
-                    no_flip: bool = False) -> list[str]:
+                    no_flip: bool = False, assume_current_calib: bool = False) -> list[str]:
     cmd = [python, str(ML_CAM_E2E_DIR / "train.py"), "--frames", frames_dir, "--out", out_dir,
           "--epochs", str(epochs), "--batch-size", str(batch_size), "--size", size,
           "--balance", f"{balance:.2f}", "--speed-weight", f"{speed_weight:g}"]
@@ -147,6 +147,8 @@ def build_train_cmd(python: str, frames_dir: str, out_dir: str, epochs: int,
         cmd.append("--no-flip")
     if no_pretrained:
         cmd.append("--no-pretrained")
+    if assume_current_calib:
+        cmd.append("--assume-current-calib")
     return cmd
 
 
@@ -522,10 +524,14 @@ class App(JobPanelBase):
             cmd = build_train_cmd(self.python, str(model_dir / "frames"), str(model_dir), epochs,
                                   batch, size_var.get(), no_pretrained_var.get(),
                                   balance=self.balance_var.get(), speed_weight=speed_weight,
-                                  no_flip=no_flip_var.get())
+                                  no_flip=no_flip_var.get(), assume_current_calib=assume_var.get())
             self._run("train", cmd, "学習", on_line=on_epoch_line, on_done=self._refresh_model_status)
 
         ttk.Button(frame, text="学習開始", command=run).grid(row=10, column=0, sticky="w", pady=10)
+        # 既定は切る: 記録したときの校正値（calib.json）が無ければ学習は止まる（ml_common/calib.py。レビュー B-12）
+        assume_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frame, text="記録に校正値が無い古いデータを今の vehicle.toml で学習する（記録の後で校正を直していないときだけ）",
+                        variable=assume_var).grid(row=10, column=1, columnspan=2, sticky="w", pady=10)
 
         graph_frame = ttk.LabelFrame(
             frame, text="学習曲線（赤=loss・青=val_mae＝検証データでの舵の誤差。正規化値）")

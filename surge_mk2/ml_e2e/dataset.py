@@ -6,10 +6,10 @@
 ## 拡張（`augment=True`）
 
 - **向きをずらす**（`yaw_max_deg`）: 車が ψ だけ左を向いたことにする。画像は窓を横へずらし
-  （`ml_cam_e2e/yaw_aug.py`）、点群は ψ ぶん角度をずらし、経路点は −ψ 回す（どれも同じ ψ）。
+  （`ml_common/yaw_aug.py`）、点群は ψ ぶん角度をずらし、経路点は −ψ 回す（どれも同じ ψ）。
   点群と経路点は幾何として正確で、画像だけが近似
 - **左右反転**: 画像・点群・経路点と、車両状態の実舵角・ヨーレートを一緒に反転する
-- **画像の外乱**（`photo_strength`）: ブレ・ノイズ・色味・JPEG（`ml_cam_e2e/photo_aug.py`）
+- **画像の外乱**（`photo_strength`）: ブレ・ノイズ・色味・JPEG（`ml_common/augment.py`）
 - 入力を伏せる（どの入力が使えるかの `avail`）のは学習ループ側（`train.py`）
 
 ## 左右2台
@@ -34,20 +34,15 @@ from torch.utils.data import Dataset
 
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT))
-sys.path.insert(0, str(_ROOT / "ml_cam_e2e"))        # yaw_aug・photo_aug（スクリプト形式のモジュール）
 
-import photo_aug  # noqa: E402
-from yaw_aug import yawed_window  # noqa: E402
-
+from ml_common.augment import brightness_jitter, flip_pair, photo_pair  # noqa: E402
+from ml_common.yaw_aug import yawed_window  # noqa: E402
 from raspi.auto.base import scan_window  # noqa: E402
 from raspi.core.cam_e2e_preproc import crop_margin_px, crop_window, normalize, resize_area  # noqa: E402
 from raspi.core.e2e_fusion_preproc import lidar_rows  # noqa: E402
 from raspi.msgs.types import Scan  # noqa: E402
 
 __all__ = ["Record", "InputSpec", "load_records", "split_records", "FusionDataset", "sample_weights"]
-
-_BRIGHTNESS = 25.0
-_CONTRAST = 0.2
 
 
 @dataclass(frozen=True)
@@ -212,8 +207,7 @@ class FusionDataset(Dataset):
         keys = ("image", "image_left")
         rgbs = [np.asarray(Image.open(self.data_dir / str(d[k][i])).convert("RGB")) for k in keys]
         if self.augment and self.photo_strength > 0:
-            seed = np.random.randint(0, 2**31)          # 左右は同じ外乱
-            rgbs = [photo_aug.apply(r, np.random.default_rng(seed), self.photo_strength) for r in rgbs]
+            rgbs = photo_pair(rgbs, self.photo_strength)          # 左右は同じ外乱
         if self.augment and self.yaw_max_deg > 0:
             fxs = (self.fx_px, self.fx_px_left)
             bodies = (self.body_mask, self.body_mask_left)
@@ -223,11 +217,9 @@ class FusionDataset(Dataset):
             rgbs = [crop_window(r, sp.crop_x) for r in rgbs]
         smalls = [resize_area(r, w, h) for r in rgbs]
         if do_flip:
-            smalls = [x[:, ::-1, :] for x in smalls[::-1]]   # 左右は入れ替えてから鏡像
+            smalls = flip_pair(smalls)   # 左右は入れ替えてから鏡像
         if self.augment:
-            gain = 1.0 + np.random.uniform(-_CONTRAST, _CONTRAST)
-            bias = np.random.uniform(-_BRIGHTNESS, _BRIGHTNESS)
-            smalls = [np.clip(x.astype(np.float32) * gain + bias, 0.0, 255.0) for x in smalls]
+            smalls = brightness_jitter(smalls)
         return np.concatenate([normalize(np.ascontiguousarray(x))[0] for x in smalls], axis=0)
 
     def _state_and_target(self, rec: Record, i: int, psi: float, do_flip: bool) -> dict[str, torch.Tensor]:

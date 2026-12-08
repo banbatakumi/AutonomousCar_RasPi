@@ -34,10 +34,11 @@ from .log import Log
 from .result import Result
 from .slip_gains import WC_RAD_S, gains_for_inertia
 from .speed import _FINE_DT, Segment, _fine_input, _report_torque_scale
+from .vehicle_consts import WHEEL_RADIUS_M
 
 __all__ = ["analyze", "WheelFit", "fit_wheels"]
 
-R = 0.030
+R = WHEEL_RADIUS_M
 _MIN_RIM = 0.05
 _D_GRID = np.arange(0.0, 0.0151, 0.0005)
 _TAU_GRID = np.arange(0.0, 0.0121, 0.001)

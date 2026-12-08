@@ -1,4 +1,4 @@
-"""`ml_cam_e2e/yaw_aug.py`（向きをずらす拡張）と、それを使う `DriveDataset` のテスト。合成画像だけで検証する。"""
+"""`ml_common/yaw_aug.py`（向きをずらす拡張）と、それを使う `DriveDataset` のテスト。合成画像だけで検証する。"""
 
 import math
 import sys
@@ -8,13 +8,12 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # ml_cam_e2e/
 
-import dataset as D
+from ml_cam_e2e import dataset as D
 import numpy as np
 from PIL import Image
-from samples import Sample
-from yaw_aug import (
+from ml_cam_e2e.samples import Sample
+from ml_common.yaw_aug import (
     estimate_body_mask,
     front_fx_px,
     margin_for,
@@ -90,7 +89,7 @@ class TestDatasetYawAugment(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.path = Path(self._tmp.name) / "a.png"
         Image.fromarray(_columns(100, 8)).save(self.path)
-        from samples import left_path
+        from ml_cam_e2e.samples import left_path
         Image.fromarray(_columns(100, 8)).save(left_path(self.path))      # 左も同じ絵
         self.sample = Sample(path=self.path, source_mcap="r.mcap", cam="front", t_ns=0,
                              target_steer=0.1, target_speed=1.0, speed_actual=1.0, brake=False)

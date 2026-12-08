@@ -12,9 +12,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))          # repo root
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))          # ml_cam_e2e/
 
-from extract_pairs import (  # noqa: E402
+from ml_cam_e2e.extract_pairs import (  # noqa: E402
     CMD_MCAP_TOPIC,
     STATE_MCAP_TOPIC,
     check_manifest_header,
@@ -24,7 +23,7 @@ from extract_pairs import (  # noqa: E402
     reject_reason,
 )
 from raspi.msgs.types import TOPIC_CMD, DriveCmd, VehicleState  # noqa: E402
-from samples import MANIFEST_COLUMNS, load_manifest  # noqa: E402
+from ml_cam_e2e.samples import MANIFEST_COLUMNS, load_manifest  # noqa: E402
 from raspi.rec.mcap_log import McapLog  # noqa: E402
 
 
@@ -319,8 +318,8 @@ class TestStereoPairs(unittest.TestCase):
     def test_pairs_right_and_left_and_drops_unpaired_right(self):
         from collections import Counter
 
-        from extract_pairs import REASON_NO_LEFT
-        from samples import has_left, left_path
+        from ml_cam_e2e.extract_pairs import REASON_NO_LEFT
+        from ml_cam_e2e.samples import has_left, left_path
         with tempfile.TemporaryDirectory() as d:
             mcap_path = Path(d) / "run.mcap"
             r_jpg, l_jpg = b"\xff\xd8right\xff\xd9", b"\xff\xd8left\xff\xd9"

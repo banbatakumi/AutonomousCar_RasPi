@@ -12,9 +12,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # ml_cam_e2e/
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root
 
-from app import (  # noqa: E402
+from ml_cam_e2e.app import (  # noqa: E402
     App,
     _CONFIRM_STOP_JOB_KEYS,
     MODELS_DIR,
@@ -25,7 +25,7 @@ from app import (  # noqa: E402
     describe_model_status,
     extract_warning,
 )
-from extract_pairs import DEFAULT_LABEL_SHIFT_MS  # noqa: E402
+from ml_cam_e2e.extract_pairs import DEFAULT_LABEL_SHIFT_MS  # noqa: E402
 
 from ml_common.close_handler import confirm_and_close  # noqa: E402
 

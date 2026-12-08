@@ -10,7 +10,9 @@
 - `<out>/frames/<記録名>/<撮影時刻>.jpg` — 画像（記録のまま）。右の画像で、同じ瞬間の左は
   `<撮影時刻>_left.jpg`。組にならなかったコマは「左のコマが無い」で使わない
 - `<out>/<記録名>.npz` — 標本の配列（下の「配列」）
-- `<out>/dataset.json` — 抽出の設定（`K`・`ds` など）と記録ごとの内訳
+- `<out>/dataset.json` — 抽出の設定（`K`・`ds` など）と記録ごとの内訳。内訳の `calib_values` は**記録したときの**
+  校正値（`max_steer`・`steer_link`・fx。記録のメタデータ `provenance` から。無い古い記録は `null`）。学習はこれだけを
+  使い、今の `vehicle.toml` を見ない（`ml_common/calib.py`。レビュー B-12）
 
 ## ラベル
 
@@ -55,6 +57,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
 
+from ml_common.calib import SOURCE_RECORDED, calib_for_recording  # noqa: E402
 from ml_e2e import labels as L  # noqa: E402
 from ml_e2e import records as R  # noqa: E402
 
@@ -155,6 +158,7 @@ def extract_recording(path: Path, out_dir: Path, cfg: ExtractConfig, *,
         "v_ok", "kind", "map_pose")}
     names: list[str] = []
     names_left: list[str] = []
+    first_jpg: bytes | None = None
     for t, jpg, jpg_left in R.iter_image_pairs(path, rejects):
         ci = _nearest(rec.cmd_t, t)
         if abs(int(rec.cmd_t[ci]) - t) > 0.1 * NS:
@@ -207,6 +211,8 @@ def extract_recording(path: Path, out_dir: Path, cfg: ExtractConfig, *,
             continue
 
         name = f"{t}.jpg"
+        if first_jpg is None:
+            first_jpg = jpg
         if write_images:
             (img_dir / name).write_bytes(jpg)
         names.append(f"frames/{stem}/{name}")
@@ -237,6 +243,16 @@ def extract_recording(path: Path, out_dir: Path, cfg: ExtractConfig, *,
                 auto=int((kind_arr == KIND_AUTO).sum()), manual=int((kind_arr == KIND_MANUAL).sum()),
                 pose_lag_rms=None if not np.isfinite(lag_rms) else round(lag_rms, 4),
                 maps=sorted({ln.map_name for ln in rec.lines if ln.map_name}))
+    # 記録したときの校正値（学習が使う。無ければ None で、学習は止まる。`ml_common/calib.py`）
+    import io
+
+    from PIL import Image, UnidentifiedImageError
+    try:
+        image_w = Image.open(io.BytesIO(first_jpg)).size[0]
+    except (UnidentifiedImageError, OSError):
+        image_w = 0                                  # 画像が読めない（学習でも読めない）。校正値は残さない
+    info["calib_values"] = calib_for_recording(path, image_w) if image_w else None
+    info["calib"] = SOURCE_RECORDED if info["calib_values"] else "無し"
     np.savez_compressed(
         out_dir / f"{stem}.npz",
         image=np.array(names),
@@ -324,7 +340,8 @@ def main() -> int:
         args.mcap_files, args.out, {"config": cfg.to_json()},
         lambda p, rejects: extract_recording(p, args.out, cfg, rejects=rejects),
         lambda info: (f"{info['samples']}枚（ライン {info.get('line', 0)}・軌跡 {info.get('future', 0)}／"
-                      f"自動 {info.get('auto', 0)}・手動 {info.get('manual', 0)}／姿勢のずれ {info.get('pose_lag_ms')}ms）"),
+                      f"自動 {info.get('auto', 0)}・手動 {info.get('manual', 0)}／姿勢のずれ {info.get('pose_lag_ms')}ms"
+                      f"／校正は{info.get('calib')}）"),
         lambda info: info["samples"])
 
 
