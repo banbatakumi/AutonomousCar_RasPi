@@ -178,6 +178,8 @@ def export(path: str | Path, out: str | Path, *, viz: bool = True,
             print(f"  {topic:24} {n:8}")
         if getattr(node, "truncated", False):
             print("  !! 元の .sfl の末尾が切れている（記録中に落ちた可能性）")
+        if getattr(node, "corrupt_reason", ""):
+            print(f"  !! 元の .sfl が途中で壊れていて、そこから先は変換していない: {node.corrupt_reason}")
     return log
 
 

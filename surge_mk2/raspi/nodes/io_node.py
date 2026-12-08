@@ -670,13 +670,15 @@ class IoNode:
             print(f"\n# .sfl 記録開始: {path}", file=sys.stderr)
             self._log_event("record_start", {"path": str(path)})
         else:
-            self._log_event("record_stop")
+            # 開くのは専用スレッドなので、同名があって連番が付くと開始時に表示した名前と変わりうる
+            # （`open_exclusive`）。実際に書いた名前は止めるときに出す
+            self._log_event("record_stop", {"path": str(self._log.path)})
             log, self._log = self._log, None
             try:
                 log.close()
             except Exception:
                 self._log_errors += 1
-            print("\n# .sfl 記録停止", file=sys.stderr)
+            print(f"\n# .sfl 記録停止: {log.path}", file=sys.stderr)
 
     def _log_linkstats(self, now_ns: int) -> None:
         """1Hz のリンク健全性スナップショット。

@@ -83,7 +83,8 @@ def summarize(path: Path) -> int:
         print(f"== {path}  ({path.stat().st_size / 1e6:.2f} MB) ==")
         print(f"形式 v{r.header.format_version}  長さ {dur:.2f} s"
               + ("  ** 末尾が切れている（記録中に落ちた可能性）**" if r.truncated else "")
-              + ("" if closed or r.truncated else "  ** close イベント無し **"))
+              + ("" if closed or r.truncated else "  ** close イベント無し **")
+              + (f"  ** 途中で壊れている（そこから先は読んでいない）: {r.corrupt_reason} **" if r.corrupt else ""))
 
         if r.meta:
             print("\n-- META --")

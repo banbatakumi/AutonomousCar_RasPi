@@ -182,6 +182,8 @@ class ReplayNode:
                 self._handle(rec)
 
             self.truncated = reader.truncated
+            #: 途中のレコードの頭が壊れていてそこで読むのを止めた（`FrameLogReader.corrupt`）
+            self.corrupt_reason = reader.corrupt_reason if reader.corrupt else ""
 
         # 最後のフレームから end_s（または記録終端）までも進めて health を確定させる
         if self._running and self.end_s is not None:
@@ -417,6 +419,8 @@ def main() -> int:
         print(f"lidar sectors seen: {len(node.state.lidar_sectors)}/12")
     if getattr(node, "truncated", False):
         print("!! ログの末尾が切れている（記録中に落ちた可能性）")
+    if getattr(node, "corrupt_reason", ""):
+        print(f"!! ログが途中で壊れていて、そこから先は読んでいない: {node.corrupt_reason}")
     if node.bad_records:
         print(f"!! 解釈できずに飛ばしたレコード: {node.bad_records}件")
 
