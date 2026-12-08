@@ -4,8 +4,8 @@
 性質——色順の入れ替え・面積平均・出力の形——だけを確かめる。
 """
 
+import hashlib
 import unittest
-
 
 import numpy as np
 
@@ -83,28 +83,33 @@ class TestResizeArea(unittest.TestCase):
         self.assertEqual(out[0, 0].tolist(), [80, 0, 0])
 
 
-def _resize_area_matmul(rgb: np.ndarray, width: int, height: int) -> np.ndarray:
-    """2026-10-30 までの `resize_area`（重み行列との積を BLAS に任せる）。突き合わせ用。"""
-    def weights(src, out):
-        idx = (np.arange(out, dtype=np.int64) * src) // out
-        counts = np.maximum(np.diff(np.append(idx, src)), 1)
-        m = np.zeros((out, src), dtype=np.float32)
-        for i, (start, n) in enumerate(zip(idx, counts)):
-            m[i, start:start + n] = 1.0 / n
-        return m
-    src_h, src_w = rgb.shape[:2]
-    x = np.tensordot(weights(src_h, height), rgb.astype(np.float32), axes=(1, 0))
-    x = np.tensordot(x, weights(src_w, width), axes=(1, 1))
-    return np.floor(x.transpose(0, 2, 1) + 0.5).astype(np.uint8)
-
-
-class TestResizeAreaMatchesMatmul(unittest.TestCase):
-    """BLAS を使わない実装に替えても、出力が旧実装と画素単位で同じであること。
+class TestResizeAreaMatchesGolden(unittest.TestCase):
+    """出力が 2026-10-30 までの旧実装（重み行列との積を BLAS に任せる）と画素単位で同じであること。
 
     学習済みモデル（旧実装の絵で学習）をそのまま使うための条件。四捨五入がちょうど
-    .5 になる画素（区画が 2x3 画素のとき起きる）は、足す順と丸め方まで同じでないと
-    1ずれる。旧実装は Mac（Accelerate）と Pi（参照 BLAS）で同じ結果だった。
+    .5 になる画素（区画が 2x3 画素のとき起きる）は、足す順と丸め方まで同じでないと 1 ずれる。
+
+    **旧実装をテストの中で動かして突き合わせない。** 旧実装の足し算の順序は BLAS 次第で、
+    Mac（Accelerate）と Pi（参照 BLAS）では同じだが、CI の Linux（OpenBLAS）では .5 の画素が
+    1 ずれ、11-09 から CI が落ち続けた（2026-12-08 のレビュー C-1）。そこで、Mac と Pi で旧実装が
+    出した絵のハッシュ（sha256 の先頭 16 桁）を固定値として持ち、今の実装（BLAS を使わない）と比べる。
+    入力は `default_rng` の固定シードなので、どの機械でも同じ絵になる。
     """
+
+    GOLDEN_CAM = [
+        "e19d9fa9d4375462", "2f91c3d6f7128877", "6ccb7f0fe15e6e14", "c162018b2c0bc007",
+        "4712b10447a82cf4", "b0a929f38e8ba13f", "dfb290691e7ddbd2", "0fada653c62e570b",
+        "8357cbcd928d714c", "db93850eb0e64de2", "ed55f9ff677b43da", "013df8ce49a77e19",
+    ]
+    GOLDEN_FULL = [
+        "7abb7f3eb10c74a4", "c9f64cfb04978e3d", "ba6a77b5fdb33c3a",
+        "4c5bcdec1fef0392", "034d0441942ed26c", "6a019b8e9c60182b",
+    ]
+    GOLDEN_OTHER = ["e1c1a4f95f7b2417", "60d87725ed91dd84", "04a1c566994c992f", "faf3d1274fab3134"]
+
+    @staticmethod
+    def _hash(a: np.ndarray) -> str:
+        return hashlib.sha256(np.ascontiguousarray(a).tobytes()).hexdigest()[:16]
 
     @staticmethod
     def _images(rng, n):
@@ -119,26 +124,25 @@ class TestResizeAreaMatchesMatmul(unittest.TestCase):
     def test_cam_e2e_input(self):
         """cam_e2e: BGR のリング → RGB → 左右切り落とし → 224x128（v7 の契約）。"""
         rng = np.random.default_rng(0)
-        for src in self._images(rng, 12):
-            rgb = crop_window(to_rgb(src, "BGR888"), 0.0515625)
-            np.testing.assert_array_equal(resize_area(rgb, 224, 128),
-                                          _resize_area_matmul(rgb, 224, 128))
+        got = [self._hash(resize_area(crop_window(to_rgb(src, "BGR888"), 0.0515625), 224, 128))
+               for src in self._images(rng, 12)]
+        self.assertEqual(got, self.GOLDEN_CAM)
 
     def test_full_width_input(self):
         """全幅（切り落としなし）→ 224x224（縦は拡大を含まない 360→224）。"""
         rng = np.random.default_rng(1)
-        for src in self._images(rng, 6):
-            rgb = to_rgb(src, "BGR888")
-            np.testing.assert_array_equal(resize_area(rgb, 224, 224),
-                                          _resize_area_matmul(rgb, 224, 224))
+        got = [self._hash(resize_area(to_rgb(src, "BGR888"), 224, 224))
+               for src in self._images(rng, 6)]
+        self.assertEqual(got, self.GOLDEN_FULL)
 
     def test_other_sizes(self):
         rng = np.random.default_rng(2)
+        got = []
         for (h, w), (oh, ow) in [((480, 640), (128, 224)), ((37, 53), (10, 7)),
                                  ((20, 30), (25, 40)), ((360, 640), (36, 64))]:
             src = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
-            np.testing.assert_array_equal(resize_area(src, ow, oh),
-                                          _resize_area_matmul(src, ow, oh))
+            got.append(self._hash(resize_area(src, ow, oh)))
+        self.assertEqual(got, self.GOLDEN_OTHER)
 
 
 class TestCropWindow(unittest.TestCase):
