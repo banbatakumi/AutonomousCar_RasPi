@@ -42,32 +42,20 @@ jobs:
       # **onnxruntime が読める IR バージョンに合わせて `<1.23` で留める**: onnx 1.23 は IR 14 を書くが、
       # onnxruntime 1.31 の上限は IR 13 で、モデルの読み込みに失敗して 50 件落ちた
       - run: pip install -r surge_mk2/raspi/requirements.txt -r surge_mk2/tools/requirements.txt pytest ruff "onnx<1.23"
-      - name: 生成物が正と一致しているか
+      # ファーム（公開リポジトリ）。fwsim のテストが C をコンパイルして、ファームの定数の写し・制御ロジックを
+      # 突き合わせる。無いと全部 skip（緑）のまま照合が走らない（2026-12-08 のレビュー C-5）
+      - uses: actions/checkout@v4
+        with:
+          repository: banbatakumi/AutonomousCar
+          ref: main
+          path: fw
+      # 対象の一覧は tools/check.sh にしか書かない（CI と手元で食い違わせない）
+      - name: 生成物・ruff・pytest（raspi / tools / sim / slam2d）
         working-directory: surge_mk2
-        run: |
-          python config/generate.py --check       # vehicle.toml  → gui/src/generated/vehicle.ts
-          python raspi/proto/generate.py --check  # protocol.toml → proto/packets.py, surge_proto.h
-          python config/gen_msgs.py --check       # msgs/types.py → gui/src/generated/msgs.ts
-          python config/check_docs.py --check     # protocol.toml → 文書中の版番号
-      - name: ruff（未使用import・空f-string・未定義名。issue #24 の再発防止）
-        working-directory: surge_mk2
-        run: ruff check --select F401,F541,F821 --exclude raspi/proto/generated raspi slam2d config tools sim
-      - name: pytest
-        working-directory: surge_mk2
-        run: python -m pytest raspi/tests -q
-      # tools/check.sh と同じ対象にする（片方だけ直して食い違うと、削除済みの tools/sysid を参照したまま
-      # 赤になった。2026-10-21 のレビュー VER-01）。ファームが無いので fwsim の2本は skip になる
-      - name: pytest (tools)
-        working-directory: surge_mk2
-        run: python -m pytest tools/tests tools/calib/tests tools/cam_calib/tests tools/fwsim/tests/test_fw_constants.py tools/fwsim/tests/test_control_logic.py -q
-      # sim/ のテスト。シムと実機の一致を保つ網（2026-10-21 のレビュー VER-03）
-      - name: pytest (sim)
-        working-directory: surge_mk2
-        run: python -m pytest sim/tests -q
-      # slam2d/ のテスト（tools/check.sh と同じ）
-      - name: pytest (slam2d)
-        working-directory: surge_mk2
-        run: python -m pytest slam2d/tests -q
+        env:
+          SURGE_FW_DIR: ${{ github.workspace }}/fw/Program/MainF446RE_V3
+          SURGE_REQUIRE_FW: '1'
+        run: ./tools/check.sh --only gen,ruff,raspi,tools,sim,slam2d
 
   ml:
     runs-on: ubuntu-latest
@@ -81,12 +69,9 @@ jobs:
       - run: |
           pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
           pip install -r surge_mk2/raspi/requirements.txt -r surge_mk2/tools/requirements.txt -r surge_mk2/ml_lidar/requirements.txt pytest "onnx<1.23" onnxscript
-      - name: pytest (ml)
+      - name: pytest (ml_*)
         working-directory: surge_mk2
-        run: |
-          for d in ml_cam_e2e ml_lidar ml_common ml_arrow_yolo; do
-            python -m pytest "$d/tests" -q || exit 1
-          done
+        run: ./tools/check.sh --only ml
 
   gui:
     runs-on: ubuntu-latest
@@ -99,9 +84,9 @@ jobs:
           cache-dependency-path: surge_mk2/gui/package-lock.json
       - working-directory: surge_mk2/gui
         run: npm ci
-      # `tsc -b` は `strict` + `noUncheckedIndexedAccess` で通す
-      - working-directory: surge_mk2/gui
-        run: npx tsc -b
+      # tsc -b・eslint・vitest（tools/check.sh の gui 区分）
+      - working-directory: surge_mk2
+        run: ./tools/check.sh --only gui
       # ビルドまで通しておく。**型が通ってもバンドルが割れることがある**
       - working-directory: surge_mk2/gui
         run: npm run build

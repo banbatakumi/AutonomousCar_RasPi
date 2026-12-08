@@ -52,7 +52,7 @@ def test_droop_is_zero_when_not_turning():
 def test_rear_slip_moves_the_axle_outward_of_the_heading():
     v = _circle(_spec(rear_slip_rad_per_m_s2=0.0155), t=2.0)
     ay = v.speed * v.yaw_rate
-    x0, y0, yaw0 = v.x, v.y, v.yaw
+    x0, y0 = v.x, v.y
     v.step(0.005)
     course = math.atan2(v.y - y0, v.x - x0)
     beta = (course - v.yaw + math.pi) % (2 * math.pi) - math.pi     # 位置は回した後の向きで進める
@@ -63,7 +63,7 @@ def test_rear_slip_moves_the_axle_outward_of_the_heading():
 
 def test_no_slip_follows_the_heading():
     v = _circle(_spec(), t=2.0)
-    x0, y0, yaw0 = v.x, v.y, v.yaw
+    x0, y0 = v.x, v.y
     v.step(0.005)
     course = math.atan2(v.y - y0, v.x - x0)
     assert abs((course - v.yaw + math.pi) % (2 * math.pi) - math.pi) < 1e-6

@@ -9,9 +9,7 @@
 from __future__ import annotations
 
 import ctypes as C
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -19,7 +17,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from tools.fwsim.fw import FW_DIR  # noqa: E402
+from tools.fwsim.fw import build_shared, skip_unless_fw  # noqa: E402
 from tools.fwsim.kf_raw_replay import _Kf  # noqa: E402  speed_kf.h の SpeedKf の写し（並びを1か所に）
 
 R = 0.03                       # 前輪の半径 [m]（drive.h の DRIVE_FRONT_WHEEL_RADIUS_M）
@@ -27,10 +25,7 @@ DT = 5e-4
 
 
 def _build() -> C.CDLL:
-    out = Path(tempfile.mkdtemp()) / "libspeedkf.so"
-    subprocess.run(["cc", "-O2", "-shared", "-fPIC", f"-I{FW_DIR / 'src/control'}", str(FW_DIR / "src/control/speed_kf.c"),
-                    "-o", str(out), "-lm"], check=True)
-    lib = C.CDLL(str(out))
+    lib = build_shared("speedkf_stall", ["src/control/speed_kf.c"])
     p = C.POINTER(_Kf)
     for name, args in (("SpeedKf_Init", [p]), ("SpeedKf_Predict", [p, C.c_float]),
                        ("SpeedKf_UpdateDistance", [p, C.c_float]), ("SpeedKf_UpdateAccel", [p, C.c_float])):
@@ -71,7 +66,7 @@ def _run(lib: C.CDLL, speed: float, stall_s: float, unwrap: bool, t_stall: float
     return err
 
 
-@unittest.skipUnless((FW_DIR / "src" / "control" / "speed_kf.c").exists(), "ファームに speed_kf が無い")
+@skip_unless_fw("src/control/speed_kf.c")
 class TestSpeedKfStall(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

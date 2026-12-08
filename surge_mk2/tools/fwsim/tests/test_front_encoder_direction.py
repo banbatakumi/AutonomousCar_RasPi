@@ -15,9 +15,7 @@ LiDAR を地図に合わせた車体の速度では車は前進しており（�
 from __future__ import annotations
 
 import ctypes as C
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -25,7 +23,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from tools.fwsim.fw import FW_DIR  # noqa: E402
+from tools.fwsim.fw import build_shared, skip_unless_fw  # noqa: E402
 from tools.fwsim.kf_raw_replay import _Kf  # noqa: E402
 
 R = 0.03                       # 前輪の半径 [m]（drive.h の DRIVE_FRONT_WHEEL_RADIUS_M）
@@ -43,11 +41,7 @@ class _Dir(C.Structure):
 
 
 def _build() -> C.CDLL:
-    out = Path(tempfile.mkdtemp()) / "libencdir.so"
-    src = FW_DIR / "src/control"
-    subprocess.run(["cc", "-O2", "-shared", "-fPIC", f"-I{src}", str(src / "speed_kf.c"), str(src / "encoder_direction.c"),
-                    "-o", str(out), "-lm"], check=True)
-    lib = C.CDLL(str(out))
+    lib = build_shared("encdir", ["src/control/speed_kf.c", "src/control/encoder_direction.c"])
     pk, pd = C.POINTER(_Kf), C.POINTER(_Dir)
     for name, args in (("SpeedKf_Init", [pk]), ("SpeedKf_Predict", [pk, C.c_float]),
                        ("SpeedKf_UpdateDistance", [pk, C.c_float]), ("SpeedKf_UpdateAccel", [pk, C.c_float]),
@@ -124,7 +118,7 @@ def _drive(lib: C.CDLL, secs: float, v_car, v_rear, mirror: tuple = ((), ()),
     return t, out, p
 
 
-@unittest.skipUnless((FW_DIR / "src/control/encoder_direction.c").exists(), "ファームに encoder_direction が無い")
+@skip_unless_fw("src/control/encoder_direction.c", "src/control/speed_kf.c")
 class FrontEncoderDirectionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

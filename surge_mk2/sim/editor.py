@@ -921,7 +921,6 @@ class Editor(CenterlineMode, WallMode, ImageMode):
         shown = self.obstacles[-4:]
         for i, (_ox, _oy, r_obs) in enumerate(shown):
             real_i = len(self.obstacles) - len(shown) + i
-            row = pygame.Rect(x, y, inner, 24)
             txt = f"障害物 {real_i + 1}: 直径 {r_obs * 2:g}m"
             self.screen.blit(self.ui.lbl.render(txt, True, U.DIM), (x, y + 4))
             dr = pygame.Rect(x + inner - 24, y, 24, 22)

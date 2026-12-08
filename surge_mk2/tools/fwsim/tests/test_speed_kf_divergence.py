@@ -21,7 +21,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from tools.fwsim.fw import FW_DIR  # noqa: E402
+from tools.fwsim.fw import FW_DIR, skip_unless_fw  # noqa: E402
 from tools.fwsim.kf_raw_replay import _Kf, build  # noqa: E402
 
 R = 0.03     # 前輪の半径 [m]（drive.h の DRIVE_FRONT_WHEEL_RADIUS_M）
@@ -61,7 +61,7 @@ class _Car:
         return self.kf.x[1]
 
 
-@unittest.skipUnless((FW_DIR / "src" / "control" / "speed_kf.c").exists(), "ファームに speed_kf が無い")
+@skip_unless_fw("src/control/speed_kf.c")
 class TestSpeedKfDivergence(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

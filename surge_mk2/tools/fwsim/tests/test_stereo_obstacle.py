@@ -9,15 +9,13 @@
 from __future__ import annotations
 
 import ctypes as C
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from tools.fwsim.fw import FW_DIR  # noqa: E402
+from tools.fwsim.fw import build_shared, c_sizeof, skip_unless_fw  # noqa: E402
 
 MAXP = 40
 
@@ -39,12 +37,13 @@ class _Params(C.Structure):
                 ("self_ext_front_m", C.c_float), ("self_ext_side_m", C.c_float)]
 
 
+_SOURCES = ["src/control/stereo_obstacle.c", "src/control/auto_stop_path.c"]
+_needs_fw = skip_unless_fw(*_SOURCES)
+LIB: C.CDLL | None = None
+
+
 def _build() -> C.CDLL:
-    out = Path(tempfile.mkdtemp()) / "libstereoobs.so"
-    src = FW_DIR / "src/control"
-    subprocess.run(["cc", "-O2", "-shared", "-fPIC", f"-I{src}", str(src / "stereo_obstacle.c"),
-                    str(src / "auto_stop_path.c"), "-o", str(out), "-lm"], check=True)
-    lib = C.CDLL(str(out))
+    lib = build_shared("stereoobs", _SOURCES)
     lib.StereoObstacles_Init.argtypes = [C.POINTER(_Obs)]
     lib.StereoObstacles_Push.argtypes = [C.POINTER(_Obs), C.c_uint32, C.c_uint16, C.c_uint8, C.POINTER(C.c_int16)]
     lib.StereoObstacles_IsFresh.argtypes = [C.POINTER(_Obs), C.c_uint32, C.c_float]
@@ -54,7 +53,12 @@ def _build() -> C.CDLL:
     return lib
 
 
-LIB = _build()
+def _lib() -> C.CDLL:
+    """import の時点ではビルドしない（ファームが無い環境で収集エラーにしないため）。"""
+    global LIB
+    if LIB is None:
+        LIB = _build()
+    return LIB
 
 
 def params(**kw) -> _Params:
@@ -67,22 +71,23 @@ def params(**kw) -> _Params:
 
 def push(obs, t_us: int, pts_m, age_ms: int = 50) -> None:
     arr = (C.c_int16 * (2 * len(pts_m)))(*[int(round(v * 1000)) for p in pts_m for v in p])
-    LIB.StereoObstacles_Push(C.byref(obs), t_us, age_ms, len(pts_m), arr)
+    _lib().StereoObstacles_Push(C.byref(obs), t_us, age_ms, len(pts_m), arr)
 
 
 def new():
     o = _Obs()
-    LIB.StereoObstacles_Init(C.byref(o))
+    _lib().StereoObstacles_Init(C.byref(o))
     return o
 
 
 def ev(obs, t_us: int, forward: bool = True, p: _Params | None = None) -> bool:
-    return bool(LIB.StereoObstacles_Evaluate(C.byref(obs), t_us, forward, C.byref(p or params())))
+    return bool(_lib().StereoObstacles_Evaluate(C.byref(obs), t_us, forward, C.byref(p or params())))
 
 
 WALL = [(1.0, y) for y in (-0.05, 0.0, 0.05)]  # 先端 0.3m から 0.7m 先
 
 
+@_needs_fw
 class StereoObstacleTest(unittest.TestCase):
     def test_two_frames_needed(self):
         o = new()
@@ -203,10 +208,10 @@ class StereoObstacleTest(unittest.TestCase):
 
     def test_fresh(self):
         o = new()
-        self.assertFalse(bool(LIB.StereoObstacles_IsFresh(C.byref(o), 0, 0.3)))
+        self.assertFalse(bool(_lib().StereoObstacles_IsFresh(C.byref(o), 0, 0.3)))
         push(o, 100_000, [])
-        self.assertTrue(bool(LIB.StereoObstacles_IsFresh(C.byref(o), 150_000, 0.3)))
-        self.assertFalse(bool(LIB.StereoObstacles_IsFresh(C.byref(o), 500_000, 0.3)))
+        self.assertTrue(bool(_lib().StereoObstacles_IsFresh(C.byref(o), 150_000, 0.3)))
+        self.assertFalse(bool(_lib().StereoObstacles_IsFresh(C.byref(o), 500_000, 0.3)))
 
     def test_micros_wrap(self):
         o = new()
@@ -214,6 +219,17 @@ class StereoObstacleTest(unittest.TestCase):
         push(o, t0, WALL)
         push(o, (t0 + 100_000) & 0xFFFF_FFFF, WALL)
         self.assertTrue(ev(o, (t0 + 105_000) & 0xFFFF_FFFF))
+
+
+@_needs_fw
+class StructLayoutTest(unittest.TestCase):
+    """手書きの ctypes 構造体が C の構造体と同じ大きさか（並びがずれると黙って別の値を読む）。"""
+
+    def test_sizes_match_the_firmware(self):
+        want = c_sizeof("stereo_obstacle.h", "StereoFrame", "StereoObstacles", "StereoEvalParams")
+        self.assertEqual(C.sizeof(_Frame), want["StereoFrame"])
+        self.assertEqual(C.sizeof(_Obs), want["StereoObstacles"])
+        self.assertEqual(C.sizeof(_Params), want["StereoEvalParams"])
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ from raspi.auto.base import CMD_HZ  # noqa: E402
 from raspi.core.vehicle import DEFAULT_PATH  # noqa: E402
 from sim.vehicle import SpeedController  # noqa: E402
 from tools.fwsim import scenarios as S  # noqa: E402
-from tools.fwsim.fw import FW_DIR, OUT, Firmware  # noqa: E402
+from tools.fwsim.fw import FW_DIR, OUT, Firmware, skip_unless_fw  # noqa: E402
 from tools.fwsim.plant import NOMINAL  # noqa: E402
 
 HEADERS = ("src/control/drive.h", "src/vehicle/vehicle.h", "src/sensing/lidar.h", "src/control/speed_kf.h",
@@ -58,7 +58,7 @@ def fw_value(defines: dict[str, str], name: str, _depth: int = 0) -> float:
     return float(eval(expr, {"__builtins__": {}}))  # noqa: S307  上の正規表現で数式だけに絞ってある
 
 
-@unittest.skipUnless((FW_DIR / HEADERS[0]).exists(), f"ファームのリポジトリが無い（{FW_DIR}）")
+@skip_unless_fw(HEADERS[0])
 class TestFirmwareConstants(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -221,7 +221,7 @@ def kf_lag_s(out: np.ndarray, dt: float = 5e-4) -> float:
     return float(np.mean((v - k)[m] * np.sign(a[m])) / np.mean(np.abs(a[m])))
 
 
-@unittest.skipUnless((FW_DIR / "src" / "control" / "speed_kf.c").exists(), "ファームに speed_kf が無い")
+@skip_unless_fw("src/control/speed_kf.c")
 class TestSpeedKfLag(unittest.TestCase):
     """`[dynamics] speed_kf_lag_s`（シムの車速PIの帰還・`speed` の遅れ）を、コンパイルしたファームで測る。"""
 

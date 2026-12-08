@@ -10,9 +10,7 @@ from __future__ import annotations
 
 import ctypes as C
 import math
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -21,7 +19,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 import sim.stm32 as st  # noqa: E402
-from tools.fwsim.fw import FW_DIR  # noqa: E402
+from tools.fwsim.fw import build_shared, c_sizeof, skip_unless_fw  # noqa: E402
 
 FRONT, REAR = st.AUTO_STOP_BODY_FRONT_X_M, st.AUTO_STOP_BODY_REAR_X_M
 W = st.AUTO_STOP_HALF_WIDTH_M
@@ -39,11 +37,7 @@ class _Path(C.Structure):
 
 
 def _build() -> C.CDLL:
-    out = Path(tempfile.mkdtemp()) / "libautostoppath.so"
-    src = FW_DIR / "src/control"
-    subprocess.run(["cc", "-O2", "-shared", "-fPIC", f"-I{src}", str(src / "auto_stop_path.c"), "-o", str(out), "-lm"],
-                   check=True)
-    lib = C.CDLL(str(out))
+    lib = build_shared("autostoppath", ["src/control/auto_stop_path.c"])
     lib.AutoStopPath_Init.argtypes = [C.POINTER(_Path), C.c_bool, C.c_float, C.c_float, C.c_float, C.c_float,
                                       C.c_float]
     lib.AutoStopPath_Contains.argtypes = [C.POINTER(_Path), C.c_float, C.c_float]
@@ -75,10 +69,15 @@ def _swept(px: np.ndarray, py: np.ndarray, forward: bool, k: float, length: floa
     return hit
 
 
+@skip_unless_fw("src/control/auto_stop_path.c")
 class AutoStopPathTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.lib = _build()
+
+    def test_struct_size_matches_the_firmware(self):
+        """手書きの `_Path` が C の `AutoStopPath` と同じ大きさか（並びがずれると黙って別の値を読む）。"""
+        self.assertEqual(C.sizeof(_Path), c_sizeof("auto_stop_path.h", "AutoStopPath")["AutoStopPath"])
 
     def contains(self, forward: bool, k: float, length: float, px: np.ndarray, py: np.ndarray) -> np.ndarray:
         p = _Path()

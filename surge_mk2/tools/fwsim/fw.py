@@ -26,12 +26,68 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from raspi.core.control_params import DEFAULT_TOML, load_control_params  # noqa: E402
 
-__all__ = ["FW_DIR", "ParamSpec", "param_table", "Firmware", "Session", "HostPlant", "HostConfig",
+__all__ = ["FW_DIR", "HAVE_CC", "REQUIRE_FW", "fw_has", "skip_unless_fw", "build_shared", "c_sizeof", "ParamSpec", "param_table", "Firmware", "Session", "HostPlant", "HostConfig",
            "IN", "OUT", "ABI"]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FW_DIR = Path(os.environ.get("SURGE_FW_DIR",
                              REPO_ROOT.parent.parent / "AutonomousCar" / "Program" / "MainF446RE_V3"))
+
+#: C コンパイラ（ファームの C を共有ライブラリにするのに要る）
+HAVE_CC = shutil.which("cc") is not None
+
+#: `SURGE_REQUIRE_FW=1` なら、ファームが無いときに**飛ばさず失敗させる**（CI 用）。
+#: 飛ばすと緑のまま「ファームの写しの照合」が一度も走らない（2026-12-08 のレビュー C-5）
+REQUIRE_FW = os.environ.get("SURGE_REQUIRE_FW", "") == "1"
+
+
+def fw_has(*rel: str) -> bool:
+    """ファームの作業ツリーに `rel`（FW_DIR からの相対パス）が全部あり、cc もあるか。"""
+    return HAVE_CC and all((FW_DIR / r).exists() for r in rel)
+
+
+def skip_unless_fw(*rel: str):
+    """ファームが無ければテストを飛ばす `unittest.skipUnless`。`SURGE_REQUIRE_FW=1` なら収集の時点で失敗させる。"""
+    import unittest
+    ok = fw_has(*rel)
+    if not ok and REQUIRE_FW:
+        raise RuntimeError(f"SURGE_REQUIRE_FW=1 なのにファームか cc が無い（{FW_DIR}: {', '.join(rel)}）")
+    return unittest.skipUnless(ok, f"ファーム（{FW_DIR}）か cc が無い: {', '.join(rel)}")
+
+
+_BUILD_DIR: Path | None = None
+
+
+def _build_dir() -> Path:
+    """テスト用の共有ライブラリを置く一時ディレクトリ（プロセス終了時に消す）。"""
+    global _BUILD_DIR
+    if _BUILD_DIR is None:
+        import atexit
+        _BUILD_DIR = Path(tempfile.mkdtemp(prefix="surge_fwlib."))
+        atexit.register(shutil.rmtree, _BUILD_DIR, True)
+    return _BUILD_DIR
+
+
+def build_shared(name: str, sources: list[str], include: str = "src/control") -> ctypes.CDLL:
+    """ファームの C（FW_DIR からの相対パス）を共有ライブラリにして読む。"""
+    out = _build_dir() / f"lib{name}.so"
+    subprocess.run(["cc", "-O2", "-shared", "-fPIC", f"-I{FW_DIR / include}",
+                    *[str(FW_DIR / s) for s in sources], "-o", str(out), "-lm"], check=True)
+    return ctypes.CDLL(str(out))
+
+
+def c_sizeof(header: str, *types: str, include: str = "src/control") -> dict[str, int]:
+    """ファームのヘッダの型の `sizeof`。手書きの ctypes 構造体の並びが C とずれていないかの照合に使う。"""
+    src = _build_dir() / f"sizeof_{abs(hash((header, types)))}.c"
+    lines = [f'#include "{header}"', "#include <stdio.h>", "int main(void) {"]
+    lines += [f'  printf("{t} %zu\\n", sizeof({t}));' for t in types]
+    lines += ["  return 0;", "}"]
+    src.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    exe = src.with_suffix("")
+    subprocess.run(["cc", f"-I{FW_DIR / include}", str(src), "-o", str(exe)], check=True)
+    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
+    return {k: int(v) for k, v in (ln.split() for ln in out.splitlines())}
+
 
 #: `host/host_sim.c` の HOST_SIM_ABI
 ABI = 9

@@ -195,8 +195,14 @@ fi
 if [ "$RUN_TEST" = 1 ]; then
   echo
   echo "# Pi 上でユニットテスト"
-  # `| tail` の終了コードで失敗を隠さないよう、テストの終了コードを持ち帰る
-  ssh_pi "cd $DEST && out=\$(.venv/bin/python -m unittest discover -s raspi/tests -t . 2>&1); rc=\$?; \
+  # `| tail` の終了コードで失敗を隠さないよう、テストの終了コードを持ち帰る。
+  # pytest があればそれで回す。`unittest discover` はクラスに入っていない `def test_*`（ステレオ系など
+  # 約 50 件）を拾わないので、Pi では一度も走らないテストが出る（2026-12-08 のレビュー C-6）。
+  # Pi の venv に pytest が無ければ unittest に落とし、その旨を出す（入れるには `.venv/bin/pip install pytest`）
+  ssh_pi "cd $DEST && if .venv/bin/python -c 'import pytest' 2>/dev/null; then \
+out=\$(.venv/bin/python -m pytest raspi/tests -q -p no:cacheprovider 2>&1); rc=\$?; else \
+echo '  ※ Pi に pytest が無いので unittest で回す（関数形式のテストは走らない。.venv/bin/pip install pytest）'; \
+out=\$(.venv/bin/python -m unittest discover -s raspi/tests -t . 2>&1); rc=\$?; fi; \
 printf '%s\n' \"\$out\" | tail -5; exit \$rc" || { echo "!! Pi 上のテストが失敗した" >&2; exit 1; }
 fi
 

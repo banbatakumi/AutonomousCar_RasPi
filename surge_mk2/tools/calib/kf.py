@@ -146,7 +146,7 @@ class Replay:
 
 def replay(series: Series, p: KfParams, extra_s_var: float = _QUANT_VAR, keep: bool = False) -> Replay:
     """`series` をフィルタに通した残差の負の対数尤度（とその他）。`extra_s_var` は記録の量子化の分散。"""
-    t, ds, acc, om2, spd = series.t, series.ds, series.accel, series.omega2, series.speed
+    t, ds, acc, om2 = series.t, series.ds, series.accel, series.omega2
     q, qb = p.jerk_psd, p.bias_walk_psd
     rs = p.sigma_s_m ** 2 + extra_s_var
     s0, s1, k_lev = p.sigma_a_m_s2, p.sigma_a_per_m_s, p.lever_arm_m

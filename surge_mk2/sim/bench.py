@@ -1054,7 +1054,6 @@ class Bench:
 
         course = self.sim.course
         ox, oy, oyaw = self._origin
-        c, s = math.cos(-oyaw), math.sin(-oyaw)
 
         # 地図の壁セル → 世界座標（シムの座標系）
         rows, cols = np.nonzero(wall)

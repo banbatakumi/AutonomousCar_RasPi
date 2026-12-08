@@ -18,7 +18,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from tools.fwsim import scenarios as S  # noqa: E402
-from tools.fwsim.fw import FW_DIR, OUT, Firmware  # noqa: E402
+from tools.fwsim.fw import OUT, Firmware, skip_unless_fw  # noqa: E402
 from tools.fwsim.plant import NOMINAL  # noqa: E402
 
 #: 実機の静止実測（生の前輪角速度の標準偏差 2.7〜3.4 rad/s、隣り合う周期の相関 -0.45）に合わせた前輪
@@ -36,7 +36,7 @@ def _rmse(out: np.ndarray) -> float:
     return float(np.sqrt(np.mean((out[w, OUT["fw_speed"]] - out[w, OUT["speed"]]) ** 2)))
 
 
-@unittest.skipUnless((FW_DIR / "src" / "control" / "speed_kf.c").exists(), "ファームに speed_kf が無い")
+@skip_unless_fw("src/control/speed_kf.c")
 class TestSpeedKf(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -113,7 +113,7 @@ def _telemetry_windows(out: np.ndarray, rows: int = 20) -> dict:
             "kf_ac_dist": mean("fw_ac_dist"), "kf_ac_accel": mean("fw_ac_accel")}
 
 
-@unittest.skipUnless((FW_DIR / "src" / "control" / "speed_kf.c").exists(), "ファームに speed_kf が無い")
+@skip_unless_fw("src/control/speed_kf.c")
 class TestKfDiagnostics(unittest.TestCase):
     """TELEMETRY v0.26 の一貫性の診断（NIS・自己相関）が、雑音の性質を言い分けられること。
 

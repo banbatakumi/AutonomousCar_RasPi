@@ -16,11 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from raspi.core.control_params import CONTROL_PARAM_IDS, ENABLE_KEYS, LINK_PARAM_IDS, load_control_params  # noqa: E402
 from tools.fwsim import scenarios as S  # noqa: E402
-from tools.fwsim.fw import (FLAG_LAUNCH, FW_DIR, MODE_BRAKE, MODE_SPEED, MODE_SPEED_LAUNCH,  # noqa: E402
+from tools.fwsim.fw import (FLAG_LAUNCH, FW_DIR, skip_unless_fw, MODE_BRAKE, MODE_SPEED, MODE_SPEED_LAUNCH,  # noqa: E402
                             MODE_TORQUE, OUT, firmware)
 from tools.fwsim.plant import DEFAULT_TOML, NOMINAL, Plant  # noqa: E402
 
-HAVE_FW = (FW_DIR / "host" / "host_sim.c").exists() and shutil.which("cc") is not None
+_needs_fw = skip_unless_fw("host/host_sim.c")
 #: ファームの同定用ヨーモーメント注入（`tv_test_moment_nm`）の確認に使う値 [N·m]
 MOMENT_NM = 0.12
 QUIET = replace(NOMINAL, front_noise_rad_s=0.0, rear_noise_rad_s=0.0, gyro_noise_rad_s=0.0)
@@ -33,7 +33,7 @@ MECH_SPEED_PI = {"speed_kp": 0.3, "speed_ki": 0.6}
 def scenario(key: str) -> S.Scenario:
     return {s.key: s for s in S.ALL}[key]
 
-@unittest.skipUnless(HAVE_FW, "ファームがありません")
+@_needs_fw
 class TestParamTable(unittest.TestCase):
     def test_ids_match_protocol(self):
         """`control_params.h` の表と `protocol.toml` の param_id が同じ（名前も）。"""
@@ -53,7 +53,7 @@ class TestParamTable(unittest.TestCase):
             self.assertTrue(spec.lo <= spec.default <= spec.hi, spec.name)
 
 
-@unittest.skipUnless(HAVE_FW, "ファームがありません")
+@_needs_fw
 class TestLogic(unittest.TestCase):
     """ファームの制御の約束（見直しで直した点が戻っていないこと）。"""
 
@@ -272,9 +272,7 @@ class TestLogic(unittest.TestCase):
         self.assertLess(r.metrics["wheel_peak"], 3.0)
 
 
-@unittest.skipUnless(HAVE_FW, "ファームがありません")
-
-@unittest.skipUnless(HAVE_FW, f"ファームのリポジトリ（{FW_DIR}）か cc がありません")
+@_needs_fw
 class TestBuildCache(unittest.TestCase):
     def test_lib_header_change_rebuilds(self):
         """`lib/`（ヘッダだけの PID・フィルタ）を直したら別のライブラリになる（古いキャッシュを使わない）。"""

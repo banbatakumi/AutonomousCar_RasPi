@@ -9,17 +9,16 @@
 
 from __future__ import annotations
 
-import shutil
 import unittest
 
 import numpy as np
 
 from sim.vehicle import DriveInput, VehicleModel, VehicleSpec
 from tools.fwsim import scenarios as S
-from tools.fwsim.fw import FW_DIR, MODE_SPEED, OUT, firmware
+from tools.fwsim.fw import MODE_SPEED, OUT, firmware, skip_unless_fw
 from tools.fwsim.plant import Plant
 
-HAVE_FW = (FW_DIR / "host" / "host_sim.c").exists() and shutil.which("cc") is not None
+
 TARGET_M_S = 1.5
 ACCEL_LIMIT = 2.0
 DURATION_S = 3.0
@@ -43,7 +42,7 @@ def _sim_trace() -> tuple[np.ndarray, np.ndarray]:
     return t, v
 
 
-@unittest.skipUnless(HAVE_FW, "ファームのリポジトリか cc が無い")
+@skip_unless_fw("host/host_sim.c")
 class TestSimFollowsFirmwareSpeedStep(unittest.TestCase):
     def test_speed_step_matches_within_tolerance(self):
         sc = S.Scenario("drift", "車速の段差", (S.Seg(DURATION_S, MODE_SPEED, TARGET_M_S, accel_limit=ACCEL_LIMIT),))

@@ -8,3 +8,18 @@
 [tool.pytest.ini_options]
 # `pytest raspi/tests` などをどこから打っても、根を import の起点にする
 pythonpath = ["."]
+
+# ruff の規則と対象はここが正（tools/check.sh と CI はこれを読むだけ）。ここに無いと、各自の
+# グローバル設定（~/.config/ruff）で全く別の規則が走り、人によって結果が変わる（2026-12-08 のレビュー C-6）。
+# 規則は「確実にバグか不要物」のものだけ: 未使用 import・空 f-string・未定義名・未使用の変数。
+[tool.ruff]
+target-version = "py312"
+line-length = 130
+extend-exclude = ["raspi/proto/generated", "gui", "docs", "**/runs"]
+
+[tool.ruff.lint]
+select = ["F401", "F541", "F821", "F841"]
+
+[tool.ruff.lint.per-file-ignores]
+# matplotlib の FuncAnimation は参照を持っていないと GC で止まる（代入は必要）
+"ml_lidar/live_watch.py" = ["F841"]

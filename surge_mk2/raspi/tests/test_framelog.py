@@ -425,7 +425,7 @@ class TestEnospc(TempDirCase):
 class TestJsonEncoding(TempDirCase):
     def test_japanese_not_escaped(self):
         p = self.tmp / "a.sfl"
-        with FrameLogWriter(p, meta={"note": "ベンチ試験"}) as w:
+        with FrameLogWriter(p, meta={"note": "ベンチ試験"}):
             pass
         raw = p.read_bytes()
         self.assertIn("ベンチ試験".encode("utf-8"), raw)
