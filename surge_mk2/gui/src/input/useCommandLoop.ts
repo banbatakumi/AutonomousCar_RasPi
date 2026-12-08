@@ -12,7 +12,7 @@ import { SAFETY } from '../generated/vehicle'
 import { rafLoop } from '../hooks/useRaf'
 import { notify } from '../store/notice'
 import { ACCEL_SAFETY_LIMIT, STEER_RATE_SAFETY_LIMIT, type LaunchPhase } from '../store/settings'
-import { LIGHT_CYCLE, LIGHT_OFF, currentArmBlockReason, useUi } from '../store/ui'
+import { LIGHT_CYCLE, LIGHT_OFF, currentArmHoldReason, useUi } from '../store/ui'
 import type { CmdOut } from '../types'
 import type { ControlChannel } from '../ws/control'
 import {
@@ -263,8 +263,9 @@ export function useCommandLoop(
       // `arm=false` を一度受けるまで ARM を通さないので、ここで下ろして DISARM を送り
       // （`useDriving.ts` の購読）、理由を出す。走らせるには原因を解いてから人が ARM し直す。
       // **判定は `arm()` と同じ `armBlockReason`**（入れる条件と保つ条件をずらさない。A-4）。
-      // 以前は `link` が無い（テレメトリが切れて `clearLive` された）ときに素通りしていた
-      const blocked = ui.armRequested ? currentArmBlockReason() : ''
+      // 以前は `link` が無い（テレメトリが切れて `clearLive` された）ときに素通りしていた。
+      // ただし engage 中はテレメトリの切断だけでは下ろさない（Wi-Fi の瞬断で走行中に DISARM しない。`armHoldReason`）
+      const blocked = ui.armRequested ? currentArmHoldReason() : ''
       if (blocked) {
         ui.disarm(blocked)
         mirrorAux(false, false, false)

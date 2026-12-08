@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { live } from '../bus/live'
 import type { LinkDiag } from '../generated/msgs'
-import { LIGHT_DAYTIME, LIGHT_NORMAL, LIGHT_OFF, armBlockReason, useUi, type ArmGateInput } from './ui'
+import { LIGHT_DAYTIME, LIGHT_NORMAL, LIGHT_OFF, armBlockReason, armHoldReason, useUi, type ArmGateInput } from './ui'
 
 /** ARM を入れてよい link（封印・E-Stop なし） */
 const OK_LINK = { estop_active: false, arm_inhibited: false, arm_inhibit_reason: '' }
@@ -69,6 +69,27 @@ describe('armBlockReason（ARM を入れてよいか。入口によらず同じ�
     ['vs が古い', { vsStale: true }, /車両状態が古い/],
   ])('%s なら理由を返す', (_name, patch, re) => {
     expect(armBlockReason({ ...ok, ...patch })).toMatch(re)
+  })
+})
+
+describe('armHoldReason（ARM を保つか。engage 中は Wi-Fi の切断だけでは下ろさない）', () => {
+  const ok: ArmGateInput = { telemetryOpen: true, schemaMismatch: false, link: OK_LINK, vsStale: false }
+  // clearLive の後と同じ形（テレメトリが切れると link は消え vsStale は true）
+  const lost: ArmGateInput = { telemetryOpen: false, schemaMismatch: false, link: null, vsStale: true }
+  it('engage 中はテレメトリ切断・link 未受信で下ろさない', () => {
+    expect(armHoldReason(lost, true)).toBe('')
+    expect(armHoldReason({ ...ok, link: null }, true)).toBe('')
+  })
+  it('engage していなければ切断で下ろす（入れる条件と同じ）', () => {
+    expect(armHoldReason(lost, false)).toMatch(/テレメトリ未接続/)
+  })
+  it.each<[string, Partial<ArmGateInput>, RegExp]>([
+    ['E-Stop 中', { link: { ...OK_LINK, estop_active: true } }, /E-STOP/],
+    ['封印中', { link: { ...OK_LINK, arm_inhibited: true } }, /封印中/],
+    ['vs が古い', { vsStale: true }, /車両状態が古い/],
+    ['型定義の不一致', { schemaMismatch: true }, /版が違う/],
+  ])('engage 中でも %s なら下ろす', (_name, patch, re) => {
+    expect(armHoldReason({ ...ok, ...patch }, true)).toMatch(re)
   })
 })
 

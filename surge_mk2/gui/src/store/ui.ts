@@ -64,15 +64,40 @@ export function armBlockReason(g: ArmGateInput): string {
   return ''
 }
 
-/** 今の状態での `armBlockReason`（store と `live` を読む） */
-export function currentArmBlockReason(): string {
+/**
+ * ARM 中に**保持してはいけない理由**（保ってよければ空文字）。送信ループ（`useCommandLoop.ts`）が使う。
+ *
+ * 入れる条件（`armBlockReason`）と同じだが、**自律走行中（engage 中）は「テレメトリ未接続」「`link` 未受信」
+ * だけでは下ろさない**。テレメトリの WS は 2 秒何も届かなければ切れたとみなす（`ws/telemetry.ts` の `IDLE_MS`）
+ * 一方、サーバは自律走行中に GUI の指令が途絶えても `auto_link_grace_ms`（5 秒）は走らせ続ける（Wi-Fi の
+ * 瞬断で止めないため）。ここで下ろすと、2〜5 秒の瞬断で溜まった `arm=false` が回線の復帰時に届き、
+ * 走行中に DISARM される（止める指令は遅れても通る）。どちらも切れた・状態が分からないのは Wi-Fi の問題で、
+ * 車の状態の悪化ではない（io_node・planning・STM32 の安全は Pi 側で独立に働く）。
+ * E-Stop・封印・車両状態が古い（サーバが言っている）・版の不一致は engage 中でも下ろす。
+ */
+export function armHoldReason(g: ArmGateInput, autoEngaged: boolean): string {
+  if (autoEngaged && (!g.telemetryOpen || !g.link)) return ''
+  return armBlockReason(g)
+}
+
+function currentArmGate(): ArmGateInput {
   const s = useUi.getState()
-  return armBlockReason({
+  return {
     telemetryOpen: s.telemetryOpen,
     schemaMismatch: s.schemaMismatch,
     link: live.link,
     vsStale: live.vsStale,
-  })
+  }
+}
+
+/** 今の状態での `armBlockReason`（store と `live` を読む） */
+export function currentArmBlockReason(): string {
+  return armBlockReason(currentArmGate())
+}
+
+/** 今の状態での `armHoldReason`（engage は control の `status` の `auto.engaged`） */
+export function currentArmHoldReason(): string {
+  return armHoldReason(currentArmGate(), useUi.getState().auto?.engaged ?? false)
 }
 
 /**
