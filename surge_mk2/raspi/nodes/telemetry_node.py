@@ -68,6 +68,12 @@ SSHで surge-io を止める」手順が結局要り、GUIに置く意味が薄�
 「沈黙」ではなく「明示的な DISARM」を流すことで、
 io_node 側の途絶判定は純粋に「telemetry_node が死んだか」だけを見ればよくなる。
 
+## 指令の決定は `telemetry/cmd_arbiter.py` に閉じてある（レビュー A-1）
+
+下の「デッドマン」「自律走行の中継」「E-Stop の保持」「解除の受け渡し」の判断は、バスも WS も知らない
+`CmdArbiter` が持つ。本ノードはバスと `/ws/control` から入力を集めて渡し、返ってきた指令をバスへ出すだけ
+（`_publish_cmd`・`_ctl_cmd`・`_ctl_estop`・`_release_control`）。
+
 ## 自律走行は「中継」であって「別経路」ではない（§8）
 
 `cmd` に publish するノードは**本ノードだけ**にしてある。planning_node は
@@ -89,7 +95,7 @@ io_node 側の途絶判定は純粋に「telemetry_node が死んだか」だけ
 - GUI の E-Stop のあとは、操縦者が ARM を入れ直す（`arm=False` を一度送る）まで ARM を通さない
 - `auto/cmd` が 200ms 途絶したら、engage したままでも**制動**に読み替える
 - 走行中に engage が落ちたら（理由を問わない）、止まるか人がアクセルを入れるまで**制動**し、
-  舵は自律の最後の値を保つ（`_handover`。人の無操作の指令＝舵0・惰行へいきなり替えない）。
+  舵は自律の最後の値を保つ（`CmdArbiter._handover`。人の無操作の指令＝舵0・惰行へいきなり替えない）。
   planner が解除の後も経路に沿って舵を取っていれば（release stop、slam2d 系の RACE）、その舵と減速度で止める
 
 差し替えるのは `target_speed` / `target_steer` / `brake` だけ。灯火・ホーン・
@@ -130,6 +136,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import http
 import ipaddress
 import math
@@ -152,7 +159,7 @@ from websockets.datastructures import Headers
 from websockets.http11 import Response
 
 from raspi.auto import mapstore
-from raspi.auto.base import CMD_HZ, RELEASE_STOP_TAG
+from raspi.auto.base import CMD_HZ
 from raspi.auto.registry import PLANNERS, catalog as auto_catalog, merged_params
 from raspi.auto.route_config import ROUTE_KEYS
 from raspi.bus import LATEST, Policy, Publisher, Subscriber
@@ -181,10 +188,7 @@ from raspi.msgs.convert import MAX_BRAKE_TORQUE_NM, MAX_TARGET_TORQUE_NM
 from raspi.msgs.schema import schema_version
 from raspi.core import deploy_version
 from raspi.msgs.types import (
-    CMD_SOURCE_DEADMAN,
-    CMD_SOURCE_ESTOP_HOLD,
     CMD_SOURCE_SHUTDOWN,
-    CMD_SOURCE_VS_STALE,
     TOPIC_AUTO_CMD,
     TOPIC_AUTO_CTRL,
     TOPIC_AUTO_MAP,
@@ -206,6 +210,13 @@ from raspi.msgs.types import (
     TOPIC_VEHICLE_STATE,
 )
 
+from raspi.nodes.telemetry.cmd_arbiter import (  # noqa: F401  (CMD_*・VS_STALE_NS はテストと診断が引く名前)
+    CMD_LATE_RELEASE_NS,
+    CMD_SPARSE_GAP_NS,
+    VS_STALE_NS,
+    ArbiterLimits,
+    CmdArbiter,
+)
 from raspi.nodes.telemetry.conf import read_conf, write_conf
 from raspi.nodes.telemetry.models import MODEL_HZ, MODEL_SLOTS, ModelSlot, onnx_model_files
 from raspi.nodes.telemetry.periodic import run_periodic
@@ -363,33 +374,61 @@ PI_HEALTH_PUMP_HZ = 1
 #: `hb/<node>` の受信ポリシー。**CONFLATE にしない**——1本のソケットで全ノードぶんを
 #: 受けるので、最新1件だけ残すと他のノードの生存申告を捨ててしまう
 HB_POLICY = Policy(conflate=False, hwm=200)
-#: 安全タイマの正。**`config/vehicle.toml` の `[safety]` が唯一の出どころ**で、
-#: io_node は同じファイルから、GUI は `config/generate.py` の生成物から読む
-#: 
-_SAFETY = Vehicle.load()
-
-#: カメラの役割（前方ステレオ。先頭が主カメラ＝右 `front`、2台目が左 `left`）と、そのトピック。
-#: 対応は `raspi/core/vehicle.py` の `CAMERA_DEVICES`
-CAM_ROLES: tuple[str, ...] = _SAFETY.camera_roles
-CAM_ROLE_TOPIC: dict[str, str] = {role: f"image/{role}" for role in CAM_ROLES}
 #: 他ノードが JPEG 化済みのものを中継するだけの `/ws/camera/<名前>`（`_camera_pump` の対象外）
 _RELAYED_CAMS = frozenset({"depth"})
-_CAM_TOPICS = frozenset(CAM_ROLE_TOPIC.values())
-#: 主カメラは `image/front`（推論ノード・前方映像・📷 がこの名前で読む）
-assert CAM_ROLE_TOPIC[CAM_ROLES[0]] == TOPIC_IMAGE_FRONT
-#: `auto/cmd` がこれだけ古ければ中継しない（＝制動に落とす）。
-#: planning_node は 50Hz で出しているので 10 発ぶんの猶予
-AUTO_CMD_STALE_NS = int(_SAFETY.auto_cmd_stale_ms * 1_000_000)
-#: 解除の受け渡し（`_handover`）で「止まった」とみなす車速 [m/s]。これより速く走っている間に
-#: 解除されたら、人がアクセルを入れるまで最大制動で止める
-HANDOVER_STILL_M_S = 0.1
-#: 受け渡しで planner の舵を借りて止めるときの減速度の下限 [m/s²]（`_handover_cmd`）
-HANDOVER_DECEL_MIN_M_S2 = 1.0
-#: 解除が planning_node に届いて release stop の指令が来るまでのつなぎの減速度 [m/s²]と、つなぐ最長 [ns]
-HANDOVER_DECEL_M_S2 = 2.0
-HANDOVER_BRIDGE_NS = 200_000_000
-#: 受け渡し中に「人が舵を切った」とみなす舵の指令 [rad]（GUI は無操作で 0 を送る）
-HANDOVER_STEER_INPUT_RAD = 0.01
+
+
+# ── `config/vehicle.toml` から来る値（A-5） ──
+#
+# **import の時点では読まない。** 読むのは `main` の1回（`_vehicle()`）で、同じものを `TelemetryServer` に渡す。
+# 安全タイマ（`[safety]`）の正は `vehicle.toml` が唯一の出どころで、io_node は同じファイルから、GUI は
+# `config/generate.py` の生成物から読む。下のモジュール属性（`CMD_DEADMAN_NS`・`CAM_ROLES` など）は
+# 表示・テスト用に残してあり、初めて引かれたときに `__getattr__` が `_vehicle()` から作る（io_node と同じ形）。
+
+_default_vehicle: Vehicle | None = None
+
+
+def _vehicle() -> Vehicle:
+    """`TelemetryServer` に `vehicle` を渡さなかったとき（テスト）・`main`・下のモジュール属性が使う
+    `vehicle.toml`。1プロセスで1回だけ読む。"""
+    global _default_vehicle
+    if _default_vehicle is None:
+        _default_vehicle = Vehicle.load()
+    return _default_vehicle
+
+
+def _cam_roles() -> tuple[str, ...]:
+    """カメラの役割（前方ステレオ。先頭が主カメラ＝右 `front`、2台目が左 `left`）。
+    対応は `raspi/core/vehicle.py` の `CAMERA_DEVICES`。"""
+    return _vehicle().camera_roles
+
+
+def _cam_role_topic() -> dict[str, str]:
+    """カメラの役割 → トピック。主カメラは `image/front`（推論ノード・前方映像・📷 がこの名前で読む）。"""
+    return {role: f"image/{role}" for role in _cam_roles()}
+
+
+def __getattr__(name: str):
+    """`vehicle.toml` 由来のモジュール属性を初めて引いたときに作る（PEP 562）。
+
+    `from telemetry_node import CMD_DEADMAN_NS` は今までどおり使える。値の意味は `telemetry/cmd_arbiter.py`
+    の `ArbiterLimits`（実際の判定は `TelemetryServer` が注入された `Vehicle` から作った `CmdArbiter` が持つ）。"""
+    if name == "_SAFETY":
+        return _vehicle()
+    if name == "CAM_ROLES":
+        return _cam_roles()
+    if name == "CAM_ROLE_TOPIC":
+        return _cam_role_topic()
+    limits = ArbiterLimits.from_vehicle(_vehicle())
+    if name == "CMD_DEADMAN_NS":
+        return limits.cmd_deadman_ns
+    if name == "AUTO_LINK_GRACE_NS":
+        return limits.auto_link_grace_ns
+    if name == "AUTO_CMD_STALE_NS":
+        return limits.auto_cmd_stale_ns
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 #: バスを覗きに行く間隔（`auto/cmd` の到着で起きられない構成＝テストの偽物の `sub` だけ）。
 #: 1ms（長いと即時の経路に平均2.5ms・最大5ms残る）
 BUS_POLL_S = 0.001
@@ -397,24 +436,6 @@ BUS_POLL_S = 0.001
 #: 起きるので（`_bus_pump`）、これは他のトピック（`vehicle_state`・ハートビート等）を
 #: `sub.latest` へ取り込む周期。ARM/DISARM の切り替え（`_on_armed_change`）の遅れもこの値まで
 BUS_IDLE_POLL_S = 0.01
-#: 操縦クライアントからの指令がこれだけ途絶したら DISARM に落とす（§9.4）。
-#: io_node の `CMD_TIMEOUT_NS` と**同じ値**（別々に判定するが数字は1つ）
-CMD_DEADMAN_NS = int(_SAFETY.cmd_deadman_ms * 1_000_000)
-#: **自律走行中だけ**、GUI の指令の途絶をここまで待つ（`vehicle.toml` の `auto_link_grace_ms`）。
-#: `CMD_DEADMAN_NS` より短くはしない
-AUTO_LINK_GRACE_NS = max(CMD_DEADMAN_NS, int(_SAFETY.auto_link_grace_ms * 1_000_000))
-#: GUI の時計と Pi の時計の進みの差として見込む量 [ms/s]（`_cmd_lateness_ms`）。
-#: 水晶のずれ（0.1ms/s 未満）より十分大きく、溜まっていた指令の遅れ（秒単位）より十分小さい
-CMD_CLOCK_DRIFT_MS_PER_S = 1.0
-#: 遅れた「走れ」を捨て続けて（`_cmd_lateness_ms`）これだけ経ったら、遅れが一時的な溜まりではなく
-#: 恒常的な増加（回線の遅延が増えたまま）とみなして**操縦権を外す**。基準は操縦権を取るたびに
-#: 測り直すので、人が取り直せば新しい遅延で再開できる（放っておくと基準が追いつく最大約50秒、
-#: 走れないまま待たされる）。まとめて届く溜まりは数百ms で流れ切るので、それより十分長く
-CMD_LATE_RELEASE_NS = 2 * NS
-#: 操縦者の指令の間隔がこれより開いたあとの**最初の**「走れ」は通さない。バックグラウンドで 1Hz に
-#: 間引かれた GUI が、1発ごとに「変化あり」で即時中継されて 150ms ずつ走るのを止める
-#: （50Hz で再開すれば次の1発（20ms 後）から通る）。デッドマン（150ms）より十分長く
-CMD_SPARSE_GAP_NS = 300_000_000
 #: mcap のライブ中継で1台あたりに焼く画像頻度の既定（`logger_node` 単体の既定 5Hz とは別）。
 #: 動画は別の 🎥 ボタン（`video_node`、30fps）で録る
 DEFAULT_MCAP_IMAGE_HZ = 10.0
@@ -431,13 +452,8 @@ CMD_JSON_KEYS = frozenset({
     "steer_rate_limit", "brake_torque", "torque_mode", "target_torque", "auto_stop", "side_brake",
     "launch", "winker_left", "winker_right", "winker_mode",
 })
-#: `CmdOut` に無く、送る側（`gui/src/ws/control.ts` の `cmd()`）が足す封筒のキー（`t` は送った時刻。`_cmd_lateness_ms`）
+#: `CmdOut` に無く、送る側（`gui/src/ws/control.ts` の `cmd()`）が足す封筒のキー（`t` は送った時刻。`CmdArbiter.lateness_ms`）
 CMD_JSON_ENVELOPE = frozenset({"type", "t"})
-#: `vehicle_state` の `t_pub` がこれより古ければ「古い」（io_node が止まった・バスが詰まった）。
-#: io_node は `TELEMETRY` が届くたび（100Hz）に出す。`TELEMETRY` の途絶は io_node 自身が 200ms で FAULT にして
-#: 止めるので、それより長く取り、io_node より先には効かせない。古い間は GUI の操縦の ARM を落として中継する
-#: （`_publish_cmd`。状態の見えない車を走らせない）・`/ws/telemetry` に古さを載せる（`_snapshot`。A-3）
-VS_STALE_NS = 500_000_000
 #: `GET /logs/<name>` で `MAX_INLINE_LOG_BYTES` を超えるもの（録画の `.mp4`。最大 `MAX_INLINE_VIDEO_BYTES`）を
 #: 同時に読み込む数。全量を `bytes` にして返す作り（websockets の HTTP 応答は本文を丸ごと持つ）なので、
 #: 何本も同時に叩かれると 256MB ずつ積まれて Pi（4GB）が OOM で落ちる。超えた要求には 503 を返す
@@ -561,44 +577,74 @@ def _preset_name(v) -> str:
     return name
 
 
+class _DefaultVehicle:
+    """`TelemetryServer.vehicle` の既定。`__init__` を通さずに組んだサーバ（テスト）はプロセスの `_vehicle()` を見る。
+    `__init__` は実体の属性で上書きする（`__get__` だけの記述子なので実体の属性が勝つ）。"""
+
+    def __get__(self, obj, owner=None) -> Vehicle:
+        return _vehicle()
+
+
+def _arb_attr(name: str) -> property:
+    """`CmdArbiter` の状態を、切り出す前の `TelemetryServer` の属性名で読み書きする口。
+
+    正は `self._arb`（`telemetry/cmd_arbiter.py`）。既存のテスト（`__new__` で組んで状態を直に置く）と
+    診断（`_control_status`）がこの名前を使うので残してある。新しく書くコードは `self._arb` を直接使う。"""
+    return property(lambda self: getattr(self._arb, name),
+                    lambda self, v: setattr(self._arb, name, v),
+                    doc=f"`CmdArbiter.{name}` の別名")
+
+
 class TelemetryServer:
-    #: 遅れて届いたので捨てた「走れ」の指令の数（`_cmd_lateness_ms`）
-    stale_cmds = 0
-    #: 間隔が開いたあとの最初の「走れ」として通さなかった指令の数（`CMD_SPARSE_GAP_NS`）
-    sparse_cmds = 0
-    #: 遅れた「走れ」を捨て続けている最初の時刻（捨てていなければ None。`CMD_LATE_RELEASE_NS`）
-    _late_since_ns: int | None = None
-    #: 操縦者の直前の指令の到着時刻（捨てたものも含む。0 = 操縦権を取って最初）
-    _prev_cmd_arrival_ns = 0
     #: 壊れていて捨てた `/ws/control` のメッセージの数（`_on_control`）
     bad_cmds = 0
-    #: GUI の時刻 → Pi の受信時刻の差の最小値 [ms] と、それを更新した時刻。操縦権ごとに測り直す
-    _cmd_clock_base_ms: float | None = None
-    _cmd_clock_base_ns = 0
-    #: GUI の E-Stop を受けたあと、**操縦者から `arm=False` の指令が一度届くまで True**。
-    #: その間は ARM 付きの指令を通さない（`_publish_cmd`）。止めた直後に、ARM を保持したままの
-    #: GUI が操縦権を取り直しただけで走り出すのを防ぐ（人が ARM を入れ直すことを求める）
-    _estop_hold = False
     #: 配ったコードの版（`_deploy_version`）。プロセスの間は変わらないので最初の1回だけ読む
     _deploy_version_cache: dict[str, str] | None = None
     #: 大きいダウンロードの同時数（`LARGE_DOWNLOAD_SLOTS`。1プロセスに1つのサーバなのでクラスで持つ）
     _large_downloads = threading.BoundedSemaphore(LARGE_DOWNLOAD_SLOTS)
-    #: 直前に見た `diag/link.estop_active`（立ち上がりで engage を落とす。`_on_estop_change`）
-    _last_estop_active = False
-    #: 直前に送った `/cmd` が自律の指令だったか（`_publish_cmd`。解除の瞬間を見つける）
-    _relayed_auto = False
-    #: 解除の受け渡しで止めている間の舵（自律が最後に出した値）。止めていなければ None
-    #: （`_handover`）
-    _handover_steer: float | None = None
-    #: 受け渡しを始めた時刻（`time.monotonic_ns()`）。release stop が届くまでのつなぎ（`_handover_cmd`）に使う
-    _handover_t0 = 0
-    #: 解除の受け渡しで止めた回数
-    handover_stops = 0
+    #: `config/vehicle.toml`（A-5。`main` が1回読んで渡す）
+    vehicle = _DefaultVehicle()
+    #: 選ばれている planner と engage（`__init__` が上書きする。既定は「自動運転しない」。
+    #: `_publish_cmd` は操縦者が居なくても毎回これを `CmdArbiter.decide` へ渡す）
+    _auto_mode = ""
+    _auto_engaged = False
+
+    # ── 指令の決定の状態（正は `self._arb`。`_arb_attr` 参照） ──
+    _last_cmd = _arb_attr("last_cmd")
+    _last_cmd_ns = _arb_attr("last_cmd_ns")
+    _cmd_was_live = _arb_attr("cmd_was_live")
+    deadman_trips = _arb_attr("deadman_trips")
+    _estop_hold = _arb_attr("estop_hold")
+    stale_cmds = _arb_attr("stale_cmds")
+    sparse_cmds = _arb_attr("sparse_cmds")
+    _late_since_ns = _arb_attr("late_since_ns")
+    _prev_cmd_arrival_ns = _arb_attr("prev_cmd_arrival_ns")
+    _cmd_clock_base_ms = _arb_attr("clock_base_ms")
+    _cmd_clock_base_ns = _arb_attr("clock_base_ns")
+    auto_stalls = _arb_attr("auto_stalls")
+    _auto_was_fresh = _arb_attr("auto_was_fresh")
+    _auto_last_steer = _arb_attr("auto_last_steer")
+    _last_auto_key = _arb_attr("last_auto_key")
+    _relayed_auto = _arb_attr("relayed_auto")
+    _handover_steer = _arb_attr("handover_steer")
+    _handover_t0 = _arb_attr("handover_t0")
+    handover_stops = _arb_attr("handover_stops")
+
+    @functools.cached_property
+    def _arb(self) -> CmdArbiter:
+        """`/cmd` に出す指令を決めるもの（`__init__` が作る。`__new__` で組んだテストのサーバでは初めて引いたとき）。"""
+        return CmdArbiter(ArbiterLimits.from_vehicle(self.vehicle))
 
     def __init__(self, *, port: int = DEFAULT_PORT, host: str = DEFAULT_HOST,
                  dist: Path = GUI_DIST, camera: bool = True,
                  jpeg_quality: int = 70, camera_hz: float = CAMERA_HZ,
-                 token: str = "") -> None:
+                 token: str = "", vehicle: Vehicle | None = None) -> None:
+        #: `config/vehicle.toml`。**渡さなければプロセスで1回だけ読んだもの**（`_vehicle()`）
+        self.vehicle = vehicle if vehicle is not None else _vehicle()
+        #: 主カメラは `image/front`（推論ノード・前方映像・📷 がこの名前で読む）
+        assert _cam_role_topic()[_cam_roles()[0]] == TOPIC_IMAGE_FRONT
+        #: `/cmd` に出す指令を決めるもの（デッドマン・自律の合流・受け渡し・E-Stop の保持。A-1）
+        self._arb = CmdArbiter(ArbiterLimits.from_vehicle(self.vehicle))
         self.port = port
         self.host = host
         self.dist = dist
@@ -616,7 +662,7 @@ class TelemetryServer:
             TOPIC_VEHICLE_STATE: LATEST,
             TOPIC_SCAN: LATEST,
             TOPIC_DIAG_LINK: LATEST,
-            **{topic: LATEST for topic in CAM_ROLE_TOPIC.values()},
+            **{topic: LATEST for topic in _cam_role_topic().values()},
             TOPIC_AUTO_CMD: LATEST,
             TOPIC_AUTO_STATE: LATEST,
             TOPIC_AUTO_MAP: LATEST,
@@ -642,7 +688,7 @@ class TelemetryServer:
         #: `"depth"` はステレオの深度映像（`_depth_pump` が中継。front/left と違い
         #: telemetry_node 自身のエンコーダを使わないので `_camera_channel` の
         #: `self._jpeg is None` チェックの対象外にしてある）
-        self.camera_clients: dict[str, set] = {**{role: set() for role in CAM_ROLES},
+        self.camera_clients: dict[str, set] = {**{role: set() for role in _cam_roles()},
                                                "depth": set()}
         #: mcap のライブ中継を見ている `/ws/record` クライアント
         self.record_clients: set = set()
@@ -654,10 +700,6 @@ class TelemetryServer:
         #: 操縦権を持つ接続。**同時に1つだけ**
         self.controller = None
         self.controller_name = ""
-        self._last_cmd: DriveCmd | None = None
-        self._last_cmd_ns = 0
-        #: デッドマンが働いて DISARM に落とした回数
-        self.deadman_trips = 0
         self._why_released = ""
 
         self.logs_dir = LOGS_DIR
@@ -706,19 +748,10 @@ class TelemetryServer:
         self._auto_routes_seq = 0
         self._auto_route_group = ""
         self._auto_route_seq = 0
-        #: engage したまま `auto/cmd` が途絶して制動に落とした回数
-        self.auto_stalls = 0
-        self._auto_was_fresh = True
-        #: planner が最後に出した舵角 [rad]。`auto/cmd` が途絶えて制動に落とす間、これを保持する
-        self._auto_last_steer = 0.0
-        #: 最後に見た `auto/cmd` の中身（速度・舵・制動・arm・mode）。変わったら `/cmd` を即送る
-        self._last_auto_key: tuple | None = None
         #: カメラの新しいフレームがバスに届いたら立つ（`_bus_pump` → `_camera_pump`）
         self._cam_wake = asyncio.Event()
         #: 新しい `vehicle_state` がバスに届いたら立つ（`_bus_pump` → `_telemetry_pump`）
         self._tel_wake = asyncio.Event()
-        #: `_publish_cmd` が前回「操縦者が居た」と判断したか（デッドマンの切れ目を数える）
-        self._cmd_was_live = False
         self._load_auto_conf()
         self._load_auto_presets()
 
@@ -759,15 +792,15 @@ class TelemetryServer:
         #: GUI へ配る映像を魚眼のままにするか、仮想ピンホールに補正するか
         #: （`_camera_pump`）。**記録・下流ノード・撮影ボタンは常に生画像**
         self._cam_undistort = False
-        #: カメラの役割（`CAM_ROLES`）→ 補正器。`vehicle.toml` に校正値が無いカメラは入らない
+        #: カメラの役割（`_cam_roles()`）→ 補正器。`vehicle.toml` に校正値が無いカメラは入らない
         self._undistorters: dict[str, Undistorter] = {}
-        for cam in CAM_ROLES:
-            calib = getattr(_SAFETY, f"cam_{cam}_fisheye")
+        for cam in _cam_roles():
+            calib = getattr(self.vehicle, f"cam_{cam}_fisheye")
             if calib is not None:
                 self._undistorters[cam] = Undistorter(
-                    calib, getattr(_SAFETY, f"cam_{cam}_undistort_hfov"),
-                    getattr(_SAFETY, f"cam_{cam}_bottom_crop"),
-                    getattr(_SAFETY, f"cam_{cam}_top_crop"))
+                    calib, getattr(self.vehicle, f"cam_{cam}_undistort_hfov"),
+                    getattr(self.vehicle, f"cam_{cam}_bottom_crop"),
+                    getattr(self.vehicle, f"cam_{cam}_top_crop"))
         self._load_camera_conf()          # camera_hz(GUI配信)もここで上書きされうる
 
         # ── GUIの運転設定（速度ダイヤル・制御モード・フィール値等） ──
@@ -900,7 +933,7 @@ class TelemetryServer:
         （`raspi/core/camera_model.py` の「座標はフル画角」の節）。
         """
         cam = path[len("/snapshot/"):].split("?")[0].removesuffix(".png")
-        topic = CAM_ROLE_TOPIC.get(cam)
+        topic = _cam_role_topic().get(cam)
         if topic is None:
             return _response(404, "text/plain; charset=utf-8", b"unknown camera")
         if self._jpeg is None:
@@ -925,11 +958,12 @@ class TelemetryServer:
         except Exception as e:                                 # noqa: BLE001
             return _response(500, "text/plain; charset=utf-8",
                              f"PNG 化に失敗: {type(e).__name__}: {e}".encode())
-        crop = getattr(_SAFETY, f"cam_{cam}_bottom_crop")
-        top = getattr(_SAFETY, f"cam_{cam}_top_crop")
+        # （テストは `__init__` を通さない偽物の `self` で呼ぶので、カメラの値はプロセスの `_vehicle()` から読む）
+        crop = getattr(_vehicle(), f"cam_{cam}_bottom_crop")
+        top = getattr(_vehicle(), f"cam_{cam}_top_crop")
         # レンズ名も入れる（`vehicle.toml` の `lens`）。校正ツールは別レンズの写真を
         # 混ぜないようにこれで振り分け、書き込み先のプロファイルも決める
-        lens = getattr(_SAFETY, f"cam_{cam}_lens")
+        lens = getattr(_vehicle(), f"cam_{cam}_lens")
         stamp = time.strftime("%Y%m%d_%H%M%S") + f"{int(time.time() * 1000) % 1000:03d}"
         name = (f"surge_{cam}_{lens + '_' if lens else ''}{desc.width}x{desc.height}"
                 f"_crop{crop:g}_{f'top{top:g}_' if top else ''}{stamp}.png")
@@ -1158,11 +1192,7 @@ class TelemetryServer:
             return
         self.controller = ws
         self.controller_name = str(m.get("name", "gui"))[:CONTROLLER_NAME_MAX]
-        self._last_cmd = None
-        self._last_cmd_ns = 0
-        self._cmd_clock_base_ms = None    # 遅れの基準は操縦権を取るたびに測り直す
-        self._late_since_ns = None
-        self._prev_cmd_arrival_ns = 0
+        self._arb.reset_operator()        # 遅れの基準は操縦権を取るたびに測り直す
         self._relay_now()
         self._status_soon()
 
@@ -1185,53 +1215,20 @@ class TelemetryServer:
             # **GUI のバグ1つで走行中に操縦が切れる**方には倒さない
             self.bad_cmds += 1
             return
-        if not cmd.arm:
-            # 人が ARM を外した。E-Stop 後の「ARM を入れ直すまで通さない」をここで解く
-            self._estop_hold = False
-        # **遅れて届いた「走れ」は捨てる**。Wi-Fi が詰まると GUI の指令は
-        # ブラウザと TCP に溜まり、復帰した瞬間にまとめて届く。受信時刻だけで鮮度を
-        # 見ると、何十秒も前の ARM でデッドマンが「生きている」に戻り、人の操作なしに
-        # 走り出す。**止める指令（DISARM・`arm=false`）は遅れていても通す**
-        now_ns = time.monotonic_ns()
-        late_ms = self._cmd_lateness_ms(m.get("t"), now_ns)
-        gap_ns = now_ns - self._prev_cmd_arrival_ns if self._prev_cmd_arrival_ns else 0
-        self._prev_cmd_arrival_ns = now_ns
-        go = cmd.arm and cmd.mode != 0
-        if late_ms > _SAFETY.cmd_deadman_ms and go:
-            self.stale_cmds += 1
-            if self._late_since_ns is None:
-                self._late_since_ns = now_ns
-            elif now_ns - self._late_since_ns >= CMD_LATE_RELEASE_NS:
-                # 遅れが続いている＝基準が古い。操縦権を外して人に取り直させる（測り直す）
-                self._release_control("通信の遅れが続いたため操縦権を解放（取り直してください）")
-                self._relay_now()
-                self._status_soon()
-            return
-        if go:
-            self._late_since_ns = None
-        if go and gap_ns > CMD_SPARSE_GAP_NS:
-            # 間引かれた指令（バックグラウンドの 1Hz 等）や途絶明けの最初の1発では走らせない。
-            # 到着は記録したので、続けて 50Hz で届けば次の指令から通る
-            self.sparse_cmds += 1
-            return
-        # **中身が変わったらその場で `/cmd` へ**。50Hz の `_cmd_pump` を待つと
-        # GUI の 50Hz と非同期で平均10ms・最大20ms遅れ、人のブレーキも同じだけ遅れた。
-        # 同じ中身の繰り返し（スティックを保持中）は送らない——デッドマンの鮮度だけ更新し、
-        # 定期送信に任せる。Wi-Fi の詰まりでまとめて届いても、変化したものだけが順に出る
-        # （時間で間引くと、まとめて届いたブレーキが次の定期送信まで遅れる）
-        changed = cmd != self._last_cmd or not self._cmd_was_live
-        self._last_cmd = cmd
-        self._last_cmd_ns = time.monotonic_ns()
-        if changed:
+        # 遅れた「走れ」・間引かれた「走れ」を捨てる判断と、E-Stop の保持の解除は `CmdArbiter.accept_gui_cmd`
+        verdict = self._arb.accept_gui_cmd(cmd, m.get("t"), time.monotonic_ns())
+        if verdict.release:
+            self._release_control("通信の遅れが続いたため操縦権を解放（取り直してください）")
+            self._relay_now()
+            self._status_soon()
+        elif verdict.relay:
             self._relay_now()
 
     async def _ctl_estop(self, ws, m: dict) -> None:
-        # **誰であっても止められる。** 操縦権を持っていなくても通す
-        self._last_cmd = None
-        self._last_cmd_ns = 0
-        # 次の操縦者が ARM を入れ直す（`arm=False` を一度送る）まで ARM を通さない
-        self._estop_hold = True
-        # 同じ「入れ直すまで通さない」を io_node のラッチにも載せる。`_estop_hold` はこのプロセスのメモリにしか
+        # **誰であっても止められる。** 操縦権を持っていなくても通す。
+        # 次の操縦者が ARM を入れ直す（`arm=False` を一度送る）まで ARM を通さない（`CmdArbiter.estop`）
+        self._arb.estop()
+        # 同じ「入れ直すまで通さない」を io_node のラッチにも載せる。`estop_hold` はこのプロセスのメモリにしか
         # 無く、telemetry_node が再起動すると消える（A-2）。io_node は再起動をまたいで覚え、人の `arm=False` で外す
         self.pub.send(TOPIC_UI_EVENT, UiEvent(kind="estop"))
         self._release_control("E-Stop 要求")
@@ -1451,29 +1448,6 @@ class TelemetryServer:
         # バイト列で比べる（`compare_digest` は ASCII 以外の str を受け付けない）
         return secrets.compare_digest(str(m.get("token", "")).encode(), self.token.encode())
 
-    def _cmd_lateness_ms(self, t_client, now_ns: int) -> float:
-        """この指令が**いつもよりどれだけ遅れて届いたか** [ms]。時計合わせは要らない。
-
-        GUI は指令に自分の時計（`performance.now()` [ms]）を載せる。「Pi の受信時刻 −
-        GUI の時刻」は「時計の差 ＋ 届くまでの時間」で、**その最小値がいちばん速く届いた
-        ときの値**。今回の値がそこからどれだけ大きいかが遅れになる。2つの時計の進みの差で
-        基準がずれないよう、最小値は `CMD_CLOCK_DRIFT_MS_PER_S` ずつ緩めていく。
-
-        `t` を載せない古い GUI は 0（判定しない）。
-        """
-        if not isinstance(t_client, (int, float)) or isinstance(t_client, bool) \
-                or not math.isfinite(t_client):
-            return 0.0
-        sample = now_ns / 1e6 - float(t_client)
-        base = self._cmd_clock_base_ms
-        if base is not None:
-            base += (now_ns - self._cmd_clock_base_ns) / 1e9 * CMD_CLOCK_DRIFT_MS_PER_S
-        if base is None or sample < base:
-            base = sample
-        self._cmd_clock_base_ms = base
-        self._cmd_clock_base_ns = now_ns
-        return sample - base
-
     def _decode_cmd(self, m: dict) -> DriveCmd:
         """`{"type":"cmd", ...}` → `DriveCmd`。**`float()`/`int()` をここに閉じる。**
 
@@ -1526,7 +1500,7 @@ class TelemetryServer:
             # 必ずここも直すこと——型を直しただけでは WS の JSON から拾われない
             side_brake=bool(m.get("side_brake", False)),
             # v0.20: ローンチコントロール（手動操作。GUI がブレーキ＋アクセル→ブレーキを離す、の手順を
-            # 踏んだ発進の間だけ立てる）。自律走行では `_merge_auto` が planner の値に差し替える
+            # 踏んだ発進の間だけ立てる）。自律走行では `CmdArbiter.merge_auto` が planner の値に差し替える
             launch=bool(m.get("launch", False)),
             # v0.14: ウィンカー。side_brake と同じ理由で追加
             winker_left=bool(m.get("winker_left", False)),
@@ -1535,13 +1509,9 @@ class TelemetryServer:
             source=f"gui:{self.controller_name}")
 
     def _release_control(self, why: str) -> None:
-        self._cmd_clock_base_ms = None
-        self._late_since_ns = None
-        self._prev_cmd_arrival_ns = 0
+        self._arb.reset_operator()
         self.controller = None
         self.controller_name = ""
-        self._last_cmd = None
-        self._last_cmd_ns = 0
         self._why_released = why
         # **操縦者が消えたら自律走行も解除する。** engage を残すと、次に誰かが
         # 操縦権を取って ARM した瞬間に、その人の意思と無関係に走り出す
@@ -1623,9 +1593,7 @@ class TelemetryServer:
             # モードが無いのに engage はできない。**解除は常に通す**
             self._auto_engaged = want and bool(self._auto_mode)
             if self._auto_engaged:
-                self.auto_stalls = 0
-                self._auto_was_fresh = True
-                self._auto_last_steer = 0.0     # 前の走行の舵を持ち越さない
+                self._arb.engaged()
         self._save_auto_conf_soon()
 
     def _auto_ctrl(self) -> AutoCtrl:
@@ -1887,7 +1855,7 @@ class TelemetryServer:
             #: 校正値があり補正映像を出せるカメラ。GUI はこれで「補正中か」を判断して
             #: 進路ガイドの投影モデルを切り替える（未校正のカメラは魚眼のまま届く）
             "undistort_available": {cam: cam in self._undistorters
-                                    for cam in CAM_ROLES},
+                                    for cam in _cam_roles()},
             #: いま左右を同期して撮らせているか・照合させているか
             "stereo_effective": self._desired_stereo(),
             "depth_effective": self._desired_depth(),
@@ -1945,7 +1913,8 @@ class TelemetryServer:
     #: 広げるので、ここは**壊れた値を弾くだけの広い天井**にしてある（実際の上限は io_node と
     #: STM32 が `LIMITS` で掛ける）。範囲外は切り詰めて通す（捨てると保存が古いまま残る）
     _DRIVE_SETTINGS_RANGE: dict[str, tuple[float, float]] = {
-        "maxSpeed": (0.1, 10.0), "maxSteer": (0.175, _SAFETY.max_steer),
+        # 舵の上限は `vehicle.toml` の最大路面舵角（注入された `Vehicle` から `_valid_drive_settings` が入れる）
+        "maxSpeed": (0.1, 10.0), "maxSteer": (0.175, math.inf),
         "accel": (0.5, 70.0), "coast": (0.5, 70.0), "brake": (0.5, 70.0),
         "steerRate": (0.5, 6.5), "steerReturn": (0.5, 6.5), "steerCounter": (0.5, 6.5),
         "gamepadSteerExpo": (0.0, 1.0), "gamepadSteerDeadzone": (0.0, 0.3),
@@ -1964,7 +1933,8 @@ class TelemetryServer:
         """既知キーだけ、型検査とレンジ（`_DRIVE_SETTINGS_RANGE`）を通ったものだけを取り出す
         （`_on_drive_settings`／`_load_drive_settings` 共通）。範囲外は切り詰める。"""
         out: dict = {}
-        for k, (lo, hi) in self._DRIVE_SETTINGS_RANGE.items():
+        ranges = {**self._DRIVE_SETTINGS_RANGE, "maxSteer": (0.175, self.vehicle.max_steer)}
+        for k, (lo, hi) in ranges.items():
             v = raw.get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
                 out[k] = min(hi, max(lo, float(v)))
@@ -2288,7 +2258,7 @@ class TelemetryServer:
             #: 今のモードのプリセットの名前（GUI のドロップダウン）
             "presets": sorted(self._auto_presets.get(self._auto_mode, {})),
             "stalls": self.auto_stalls,
-            #: 走行中の解除のあと、止まる（人がアクセルを入れる）まで制動している（`_handover`）
+            #: 走行中の解除のあと、止まる（人がアクセルを入れる）まで制動している（`CmdArbiter._handover`）
             "handover_stop": self._handover_steer is not None,
         }
         if catalog:
@@ -2614,12 +2584,13 @@ class TelemetryServer:
         `BUS_IDLE_POLL_S`（10ms）ごとに覗いていた頃と変わらない。
         """
         wake, fds = self._watch_bus()
+        cam_topics = frozenset(_cam_role_topic().values())
         try:
             while self._running:
                 for topic, msg in self.sub.poll(0):
                     if topic.startswith(TOPIC_HB_PREFIX):
                         self._node_hb[msg.node] = (time.monotonic_ns(), msg.pid, msg.detail)
-                    elif topic in _CAM_TOPICS:
+                    elif topic in cam_topics:
                         self._cam_wake.set()
                     elif topic == TOPIC_VEHICLE_STATE:
                         self._tel_wake.set()
@@ -2650,7 +2621,7 @@ class TelemetryServer:
         wake = asyncio.Event()
         fds: list[int] = []
         loop = asyncio.get_running_loop()
-        for topic in (TOPIC_AUTO_CMD, *CAM_ROLE_TOPIC.values(), TOPIC_VEHICLE_STATE):
+        for topic in (TOPIC_AUTO_CMD, *_cam_role_topic().values(), TOPIC_VEHICLE_STATE):
             sock = socks.get(topic)
             if sock is None:
                 if topic == TOPIC_AUTO_CMD:
@@ -2691,11 +2662,10 @@ class TelemetryServer:
         """
         link = self.sub.latest.get(TOPIC_DIAG_LINK)
         active = bool(link.estop_active) if link is not None else False
-        if active and not self._last_estop_active and self._auto_engaged:
+        if self._arb.estop_rising(active) and self._auto_engaged:
             self._auto_engaged = False
             self._publish_auto_ctrl()
             self._status_soon()
-        self._last_estop_active = active
 
     def _apply_cpu_cap(self) -> None:
         """今の ARM 状態の上限周波数にする（今の値と同じなら書かない）。`_resend_cam_config`
@@ -2713,14 +2683,7 @@ class TelemetryServer:
         auto = self.sub.latest.get(TOPIC_AUTO_CMD)
         if auto is None:
             return
-        # 指令の中身で STM32 に効くものは全部キーに入れる（入れ忘れると、その変化だけ次の定期送信まで最大 20ms 遅れる）
-        key = (auto.mode, auto.arm, auto.brake, auto.brake_torque, auto.target_speed, auto.target_steer,
-               auto.accel_limit, auto.launch, auto.passing, auto.winker_left, auto.winker_right,
-               auto.torque_mode, auto.target_torque, tuple(sorted(auto.fw_overrides.items())))
-        if key == self._last_auto_key:
-            return
-        self._last_auto_key = key
-        if self._auto_engaged and self._auto_mode:
+        if self._arb.auto_changed(auto) and self._auto_engaged and self._auto_mode:
             self._publish_cmd(now)
 
     async def _map_pump(self) -> None:
@@ -2863,209 +2826,30 @@ class TelemetryServer:
 
     def _publish_cmd(self, now: int) -> None:
         """今この瞬間の `/cmd` を1つ決めて送る。定期送信（`_cmd_pump`）と、新しい判断の
-        即時送信（`_on_auto_cmd`・`_relay_now`）が**この1箇所**を通る。"""
-        last = self._last_cmd
-        # **自律走行中は GUI の指令の途絶を長く待つ**。走らせているのは planner で、
-        # GUI の指令は「人が ARM したまま」を伝えているだけ。Wi-Fi の瞬断で止める理由が無い。
-        # planner の指令が古くなれば `_merge_auto` が制動に読み替えるのは変わらない
-        riding_auto = (last is not None and last.mode == 2 and last.arm
-                       and self._auto_engaged and bool(self._auto_mode))
-        limit = AUTO_LINK_GRACE_NS if riding_auto else CMD_DEADMAN_NS
-        live = last is not None and (now - self._last_cmd_ns) <= limit
-        if live and last.arm and self._vs_age_ns(now) > VS_STALE_NS:
-            # `vehicle_state` が古い（io_node が止まった等）。車の状態が見えないまま走らせない。
-            # ARM を落として中継する（`estop_hold` と同じ形。io_node はこれを「人が外した」に数えない）
-            cmd = msgspec.structs.replace(
-                last, arm=False, target_speed=0.0, target_torque=0.0, launch=False,
-                source=CMD_SOURCE_VS_STALE)
-        elif live and self._estop_hold and last.arm:
-            # E-Stop のあと、人が ARM を入れ直していない。**ARM を落として中継する**
-            # （灯火などはそのまま通す。自律の指令も混ぜない）
-            cmd = msgspec.structs.replace(
-                last, arm=False, target_speed=0.0, target_torque=0.0, launch=False,
-                source=CMD_SOURCE_ESTOP_HOLD)
-        elif live:
-            cmd = self._last_cmd
-            if cmd.mode == 2 and self._auto_engaged and self._auto_mode:
-                cmd = self._merge_auto(cmd, now)
-            elif self._handover(cmd):
-                cmd = self._handover_cmd(cmd, now)
-            else:
-                # **`_last_cmd` そのものを送らない**。`pub.send` は渡した msg に
-                # `seq`/`t_pub` を押すので、`_on_control` の「前回と同じ中身か」の比較が
-                # 常に不一致になり、手動操縦中は GUI の指令を毎回その場で中継していた
-                # （実機で `/cmd` が 50Hz のはずが 97Hz。定期送信と合わせて2倍）
-                cmd = msgspec.structs.replace(cmd)
-        else:
-            if self._cmd_was_live:
-                self.deadman_trips += 1
-                if riding_auto:
-                    # **自律走行中に GUI の指令が途絶えた。engage も落とす。** 残すと、回線が
-                    # 戻って GUI の ARM が届いた瞬間に、人の操作なしでまた走り出す
-                    # （止まった車を取りに行っている最中かもしれない）。再開は人の engage から
-                    self._auto_engaged = False
-                    self._publish_auto_ctrl()
-                self._status_soon()
-            cmd = DriveCmd(mode=0, source=CMD_SOURCE_DEADMAN)
-        self._cmd_was_live = live
-        self._relayed_auto = cmd.source.startswith("auto:")
-        if not cmd.source.startswith("handover") and self._handover_steer is not None:
-            self._handover_steer = None
+        即時送信（`_on_auto_cmd`・`_relay_now`）が**この1箇所**を通る。
+
+        決めるのは `CmdArbiter.decide`（`telemetry/cmd_arbiter.py`。バスも WS も知らない）。
+        ここはバスから入力を集め、結果をバスへ出すだけ。"""
+        vs = self.sub.latest.get(TOPIC_VEHICLE_STATE)
+        d = self._arb.decide(now, auto_mode=self._auto_mode, auto_engaged=self._auto_engaged,
+                             auto=self.sub.latest.get(TOPIC_AUTO_CMD),
+                             vs_speed=vs.speed if vs is not None else None,
+                             vs_age_ns=self._vs_age_ns(now))
+        if d.disengage:
+            self._auto_engaged = False
+            self._publish_auto_ctrl()
+        if d.status:
             self._status_soon()
-        self.pub.send(TOPIC_CMD, cmd)
+        self.pub.send(TOPIC_CMD, d.cmd)
         self.cmds_published += 1
 
-    def _handover(self, gui: DriveCmd) -> bool:
-        """自律の解除から人の操縦への受け渡しの間か（True なら `_publish_cmd` が止める指令に替える）。
-
-        **解除は「人の無操作の指令へ切り替わる」ことであって、止まることではない。** GUI の手動の
-        指令は、無操作なら舵 0・速度 0（トルク制御ならトルク 0 = 惰行）。走行中に解除すると、その瞬間に
-        舵が直進へ戻り、トルク制御なら惰行で進み続ける。2026-11-06 `surge_20261106_024246`: 左旋回中
-        （2.6m/s・舵 +0.20rad）に解除 → 舵 0・トルク 0 の惰行（−0.6m/s²）になり、0.55s 後に外の壁へ
-        2.15m/s で当たった。
-
-        そこで、**自律の指令を送っていた直後に自律でなくなり、車が走っていたら**（解除の理由は問わない:
-        GUI の解除・モードの変更・操縦権の解放・E-Stop の後始末）、次のどれかまで止める（止め方は
-        `_handover_cmd`: planner が経路に沿って止めていればその舵と減速度、無ければ最大制動）:
-
-        - 車が止まった（`HANDOVER_STILL_M_S` 未満）
-        - 人がアクセルを入れた（速度・トルクの指令が 0 でない）= 人が運転を引き取った
-        - もう一度 engage した（`_publish_cmd` の自律の分岐が先に効く）
-
-        舵は自律が最後に出した値を保つ（直進へ戻すと旋回中なら外へ飛び出す。`_merge_auto` の途絶時と
-        同じ方針）。人が舵を切っていればその値を使う（ブレーキは掛けたまま）。GUI の運転の設定
-        （速度・トルク・MT）に依らない。DISARM・デッドマンは別の分岐で、ここは通らない。
-        """
-        if gui.mode == 0 or not gui.arm:
-            return False
-        vs = self.sub.latest.get(TOPIC_VEHICLE_STATE)
-        moving = vs is None or abs(float(vs.speed)) >= HANDOVER_STILL_M_S
-        human_drives = gui.target_speed != 0.0 or (gui.torque_mode and gui.target_torque != 0.0)
-        if not moving or human_drives:
-            return False
-        if self._handover_steer is None:
-            if not self._relayed_auto:
-                return False
-            self._handover_steer = float(getattr(self, "_auto_last_steer", 0.0))
-            self._handover_t0 = time.monotonic_ns()
-            self.handover_stops += 1
-            self._status_soon()
-        return True
-
-    def _handover_cmd(self, gui: DriveCmd, now: int) -> DriveCmd:
-        """解除の受け渡し中（`_handover`）に送る、止める指令。
-
-        planning_node が解除の後も経路に沿って舵を取っている（release stop、`planning_node._release_cmd`）
-        なら、**その舵と減速度を借りて**、目標車速 0 へ `accel_limit` で減速する（制動は planner が
-        止まれと言ったときだけ）。★舵を固定した最大制動は、後輪だけの制動で 3.8〜4.0m/s からスピンして
-        壁に当たった（2026-11-08 の試走、5 本中 3 本）。解除が planning_node に届くまでの数十 ms は、
-        まだ普通の自律の指令が来るので、その舵で `HANDOVER_DECEL_M_S2` の減速にする。
-        借りられる指令が無い（planner が対応していない・指令が古い）なら、舵を最後の値で保って
-        最大制動。人が舵を切っていればその値を使う。
-        """
-        steer_in = abs(gui.target_steer) >= HANDOVER_STEER_INPUT_RAD
-        auto = self.sub.latest.get(TOPIC_AUTO_CMD)
-        usable = (auto is not None and auto.mode == 2 and auto.arm
-                  and (now - auto.t_pub) <= AUTO_CMD_STALE_NS
-                  and math.isfinite(auto.target_steer) and math.isfinite(auto.accel_limit))
-        if usable and auto.source.endswith(RELEASE_STOP_TAG):
-            decel = auto.accel_limit
-            brake = auto.brake
-        elif usable and auto.source.startswith("planning:") and self._handover_t0 > 0 \
-                and now - self._handover_t0 <= HANDOVER_BRIDGE_NS:
-            decel = HANDOVER_DECEL_M_S2
-            brake = False
-        else:
-            usable = False
-        if usable:
-            self._handover_steer = float(auto.target_steer)
-            return msgspec.structs.replace(
-                gui, brake=brake, brake_torque=0.0, target_speed=0.0,
-                accel_limit=min(max(decel, HANDOVER_DECEL_MIN_M_S2), _SAFETY.speed_ramp_max_m_s2),
-                target_steer=gui.target_steer if steer_in else self._handover_steer,
-                torque_mode=False, target_torque=0.0, launch=False, source="handover:path")
-        return msgspec.structs.replace(
-            gui, brake=True, brake_torque=0.0, target_speed=0.0,
-            target_steer=gui.target_steer if steer_in else self._handover_steer,
-            torque_mode=False, target_torque=0.0, launch=False, source="handover")
-
     def _merge_auto(self, gui: DriveCmd, now: int) -> DriveCmd:
-        """GUI の `cmd` の**速度・舵・制動だけ**を `auto/cmd` で差し替える。
-
-        差し替えないもの（前照灯のモード・ホーン・`auto_stop`・`brake_torque`・
-        レートリミット・`arm`）は GUI の値のまま通す。**自律走行中に前照灯の
-        操作だけ効かなくなる理由が無い**し、`arm` は人間しか立てられない。
-        パッシング・ウィンカーは planner の要求（障害物・駐車完了）と GUI の値の OR。
-
-        `auto/cmd` が古ければ**最大制動**に落とす。engage したまま planning_node が
-        死んだときに、最後の「走れ」が 150ms 残って壁に向かうのを防ぐ。
-        `brake_torque` は GUI のスライダの値を使わず 0（= STM32 の最大）にする——弱く設定した
-        まま自律走行していると、planner が止まったときの制動まで弱くなる。舵は最後に planner が
-        出した値のまま保持する（直進へ戻すと、旋回中なら外へ飛び出す。STM32 のフェイルセーフが
-        舵角を保持するのと同じ方針）。
-        """
-        auto = self.sub.latest.get(TOPIC_AUTO_CMD)
-        fresh = (auto is not None and (now - auto.t_pub) <= AUTO_CMD_STALE_NS
-                 # **走れという指令（mode=2・arm）だけを本物とみなす**（`_handover_cmd` の `usable` と
-                 # 同じ条件）。planning_node が engage していない間の `planning:idle`（速度0・舵0・
-                 # 制動なし）を載せると、planning の再起動や engage が届くまでの数十 ms に、制動なしで
-                 # 舵が直進へ戻る。外れたら stale と同じ経路（最大制動＋舵保持）に落とす
-                 and auto.mode == 2 and auto.arm
-                 # **NaN/Inf な auto/cmd は「無い」のと同じ扱いにする**（issue #1）。
-                 # `command_from_cmd` も同じ検査で弾くが（多層防御）、ここで落として
-                 # おけば壊れた planner の出力を stale と同じ経路（制動）で扱える
-                 and math.isfinite(auto.target_speed) and math.isfinite(auto.target_steer)
-                 and math.isfinite(auto.accel_limit) and math.isfinite(auto.brake_torque))
-        if not fresh:
-            if self._auto_was_fresh:
-                self.auto_stalls += 1
-                self._status_soon()
-            self._auto_was_fresh = False
-            return msgspec.structs.replace(
-                gui, mode=2, brake=True, brake_torque=0.0, target_speed=0.0,
-                target_steer=self._auto_last_steer,
-                torque_mode=False, target_torque=0.0, launch=False, fw_overrides={},
-                source=f"auto:{self._auto_mode}:stale")
-        self._auto_was_fresh = True
-        self._auto_last_steer = auto.target_steer
-        # 加速度の上限は GUI の値と planner の値の**小さい方**（planner は締める向きにしか
-        # 効かせられない。0 は「指定なし」なので、指定のある方を採る）
-        accel = gui.accel_limit
-        if auto.accel_limit > 0:
-            if accel > 0:
-                accel = min(accel, auto.accel_limit)
-            else:
-                # GUI が指定していない（`accel_limit=0` を送るクライアント）と planner の値がそのまま
-                # 出る。STM32 は上限を掛けないので、Pi 側の正（`[safety] cmd_accel_limit_m_s2`）
-                # で頭打ちにする
-                accel = min(auto.accel_limit, _SAFETY.speed_ramp_max_m_s2)
-        # 制動トルクは planner の指定があればそれ、無ければ GUI の値。人（GUI）もブレーキを
-        # 掛けていれば**強い方**（0 は「STM32 の最大」なので一番強い）
-        brake_torque = gui.brake_torque
-        if auto.brake and auto.brake_torque > 0:
-            brake_torque = auto.brake_torque
-            if gui.brake:
-                brake_torque = 0.0 if gui.brake_torque <= 0 else max(gui.brake_torque, auto.brake_torque)
-        # **人間のブレーキは自律中も必ず通る。** GUI は engage 解除も同時に投げるが、
-        # その往復（数十 ms）のあいだブレーキが効かない時間を作らない
-        return msgspec.structs.replace(
-            gui, mode=2, brake=gui.brake or auto.brake, brake_torque=brake_torque,
-            target_speed=auto.target_speed, target_steer=auto.target_steer, accel_limit=accel,
-            # トルク直接指令は planner が自分で指定したときだけ（同定の試験）。**GUI 側の設定は
-            # 持ち込まない**（ラジコンのトルクモードが ON のまま engage されうる）
-            torque_mode=auto.torque_mode,
-            target_torque=auto.target_torque if (auto.torque_mode
-                                                 and math.isfinite(auto.target_torque)) else 0.0,
-            # ローンチコントロールも planner の指定だけ（★v0.20。手動操作では GUI の値がそのまま通る）
-            launch=auto.launch,
-            # 灯火は人（GUI）の操作と planner の要求の OR（人が消せない・planner が人の操作を消さない）
-            passing=gui.passing or auto.passing,
-            winker_left=gui.winker_left or auto.winker_left,
-            winker_right=gui.winker_right or auto.winker_right,
-            winker_mode=gui.winker_mode,
-            # STM32 の設定の一時的な上書きも planner の指定だけ（GUI の指令では常に空）
-            fw_overrides=auto.fw_overrides,
-            source=f"auto:{self._auto_mode}")
+        """`CmdArbiter.merge_auto` に今の `auto/cmd` を渡す（自律の合流だけを試すテストの口）。"""
+        cmd = self._arb.merge_auto(gui, now, auto_mode=self._auto_mode,
+                                   auto=self.sub.latest.get(TOPIC_AUTO_CMD))
+        if self._arb.take_status():
+            self._status_soon()
+        return cmd
 
     # ── 「現在の意思」の周期的な再送（`telemetry/periodic.py` の1本のループ） ──
 
@@ -3135,10 +2919,10 @@ class TelemetryServer:
         """
         if self._jpeg is None:
             return
-        topics = CAM_ROLE_TOPIC
-        last_seq = {role: -1 for role in CAM_ROLES}
+        topics = _cam_role_topic()
+        last_seq = {role: -1 for role in topics}
         #: カメラごとの「次に送ってよい時刻」。`gui_hz` は上限で、刻みではない
-        next_due = {role: 0.0 for role in CAM_ROLES}
+        next_due = {role: 0.0 for role in topics}
         #: 上限に当たって見送ったフレームを送れるようになる時刻（無ければ None）
         pending: float | None = None
         while self._running:
@@ -3401,11 +3185,13 @@ def main() -> int:
     args = ap.parse_args()
 
     token = args.token or _load_token()
+    # `vehicle.toml` はここで1回だけ読み、サーバへ渡す（A-5。`_vehicle()` が覚えるので、カメラの配置もこれを見る）
+    vehicle = _vehicle()
 
     srv = TelemetryServer(port=args.port, host=args.host, dist=args.dist,
                           camera=not args.no_camera,
                           jpeg_quality=args.jpeg_quality, camera_hz=args.camera_hz,
-                          token=token)
+                          token=token, vehicle=vehicle)
 
     _log.info(f"telemetry_node  http://{args.host}:{args.port}/  "
           f"(mDNS を入れてあれば http://surge.local:{args.port}/)")

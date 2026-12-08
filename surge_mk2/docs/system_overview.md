@@ -193,6 +193,11 @@ GUI ──cmd(mode, arm, 灯火…)──▶ telemetry_node ──cmd──▶ i
 planning_node ──auto/cmd(速度・舵)──▶     ↑ ここで差し替える（_cmd_pump）
 ```
 
+どの指令を出すか（デッドマン・自律の合流・解除の受け渡し・E-Stop の保持・`vehicle_state` の途絶）は
+`raspi/nodes/telemetry/cmd_arbiter.py` の `CmdArbiter` が決める。バスも WebSocket も知らない純粋なクラスで、
+時刻も入力として受けるので単体で試せる（`raspi/tests/test_cmd_arbiter.py`）。telemetry_node は入力を集めて渡し、
+結果を `cmd` に出すだけ。
+
 増える遅延は telemetry_node の中継ぶんだけで、指令の生成元が1つに定まる価値の方が大きい。
 この形なら自律走行中も人間の安全網（ARM 保持・`cmd` 途絶で DISARM・E-Stop）がそのまま生きる。
 
