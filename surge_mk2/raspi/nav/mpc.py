@@ -47,6 +47,10 @@ planner が差し替えるだけで比較できる。
 学習ではない（保存しない・その場の推定だけ）。値の形（横 G に比例する等）も仮定しない。時定数 `dist_tau_s` は
 推定の速さで、位置の補正が点群の周期（0.1s）ごとにしか入らないので、その数周期ぶんにする。偏差の測り方は
 planner が渡す姿勢しだいで、推測航法で経路をずらすモード（e2e 系）では横すべりが見えず効かない（悪さもしない）。
+
+**有限でない測定（NaN・Inf の姿勢・車速・舵）は推定に入れない。** `abs(nan) > 閾値` は偽なので跳びの検査を
+すり抜け、さらに `max(-M, min(M, nan))` は Python では `+M` を返すので、舵の NaN 1回で `dkappa` が上限に
+張り付き、以後の舵が偏った（2026-12-08 のレビュー B-6）。推定が有限でなくなったら（保険）0 に戻して警告を出す。
 """
 
 from __future__ import annotations
@@ -56,8 +60,11 @@ from typing import NamedTuple
 
 import numpy as np
 
-from .purepursuit import Pursuit, PursuitConfig, SteerMap, _predict, follow, nearest_index
+from ..core.log import get_logger
+from .purepursuit import Pursuit, PursuitConfig, SteerMap, _predict, nearest_index, pursuit_of, steer_of, track
 from .raceline import RaceLine
+
+_log = get_logger("nav")
 
 __all__ = ["MPCConfig", "MPCFollower", "steer_rate_for"]
 
@@ -183,13 +190,27 @@ class MPCFollower:
         if cfg.dist_tau_s <= 0.0:
             self.slip = self.dkappa = 0.0
             return
+        if not (math.isfinite(self.slip) and math.isfinite(self.dkappa)):
+            _log.warning(f"MPC のずれの推定が有限でない（slip={self.slip}・dkappa={self.dkappa}）。0 に戻す")
+            self.slip = self.dkappa = 0.0
+            self._obs = None
+        if not all(math.isfinite(x) for x in (pose[0], pose[1], pose[2], v, delta_now)):
+            self._obs = None                      # 測れなかった周期。前後をつながない
+            return
         m = self._errors(path, pose[0], pose[1], pose[2], hint)
         if m is None:
             self._obs = None
             return
         _, e_y, e_psi, _, k_i = m
         cur = (now, path.xy, e_y, e_psi, v, delta_now, k_i)
-        prev, self._obs = self._obs, cur
+        prev = self._obs
+        if prev is not None and prev[1] is cur[1] and now - prev[0] <= 1e-3:
+            # ★ 同じ時刻にもう一度呼ばれた（`plan()` と `tick()` が同じ車両状態で呼ぶ）。比べる基準は前の
+            #   時刻の観測のまま残す。ここで基準を差し替えると、点群で直した姿勢の跳び——推測航法は車体の
+            #   向きに進むので、後輪の横すべりはこの跳びにしか現れない——が毎回「時間差 0」で捨てられ、
+            #   横すべりの推定が 0 のまま動かなかった（toyota2・slam2d_route、2026-12-08）
+            return
+        self._obs = cur
         if prev is None or prev[1] is not cur[1]:
             return                                # 経路が替わった（偏差の基準が違う）
         dt = now - prev[0]
@@ -202,8 +223,8 @@ class MPCFollower:
         epsi_pred = epsi0 + vm * dt * (math.tan(d0) / L - k0 / max(1.0 - k0 * ey0, 0.2) + self.dkappa)
         r_y = e_y - ey_pred
         r_psi = (e_psi - epsi_pred + math.pi) % (2.0 * math.pi) - math.pi
-        if abs(r_y) > DIST_JUMP_Y or abs(r_psi) > DIST_JUMP_PSI:
-            return                                # 再特定・乗り換えの飛び
+        if not (abs(r_y) <= DIST_JUMP_Y and abs(r_psi) <= DIST_JUMP_PSI):
+            return                                # 再特定・乗り換えの飛び（NaN もここで落ちる）
         # r/(v·dt) がその間の外れの大きさ。時定数 `dist_tau_s` のローパスで推定に入れる（ゲイン dt/τ）
         g = 1.0 / (vm * cfg.dist_tau_s)
         self.slip = max(-SLIP_MAX, min(SLIP_MAX, self.slip + g * r_y))
@@ -278,28 +299,37 @@ class MPCFollower:
         pcfg = PursuitConfig(wheelbase=cfg.wheelbase, max_steer=cfg.max_steer,
                              delay_s=cfg.delay_s, speed_preview_s=cfg.speed_preview_s,
                              steer_map=sm)
-        # 添字・横偏差・速度・残りは Pure Pursuit と同じ定義（比較できるように）
-        base = follow(path, pose, v_now, steer_now, pcfg, hint=hint)
+        # 添字・横偏差・速度・残りは Pure Pursuit と同じ定義（比較できるように）。舵は下で MPC が決めるので
+        # Pure Pursuit の舵は、MPC が解けなかったとき（`_pp`）だけ計算する（レビュー P-5）
+        tr = track(path, pose, v_now, steer_now, pcfg, hint=hint)
+
+        def _pp() -> Pursuit:
+            return pursuit_of(tr, steer_of(path, tr, v_now, pcfg))
 
         delta_now = sm.effective(steer_now, v_now)
+        if not math.isfinite(delta_now):
+            # 実舵角が測れなかった周期（テレメトリの NaN）。舵の遅れは τ≈1ms なので、直前に出した指令が
+            # ほぼ実舵角。★NaN のまま進めると指令の履歴（`_sent`）に NaN が入り、以後の予測が全部 NaN に
+            # なって `command()` の範囲の切り詰めが舵の上限を出し続けた（1回の NaN で旋回し続ける）
+            delta_now = self._sent[0][1] if self._sent else 0.0
         n = len(path)
         # 接線が取れない・曲率の列が経路と合わない（曲率なしで作った経路）なら Pure Pursuit の舵で返す
         self.fallback = ""
         if len(path.kappa) != n:
             self.fallback = "経路の接線・曲率が取れない"
-            return base
+            return _pp()
         self._observe(path, pose, v_now, delta_now, cfg, now, hint)
         px, py, pyaw = self._predict_delay(pose, v_now, delta_now, cfg, now)
         m = self._errors(path, px, py, pyaw, hint)
         if m is None:
             self.fallback = "経路の接線・曲率が取れない"
-            return base
+            return _pp()
         i, e_y, e_psi, s_off, k_i = m
         if abs(e_psi) > E_PSI_LINEAR_MAX:
             # 線形化（sin ψ ≈ ψ）の範囲外。値を切って解くと静かに誤った舵を出すので、向きの大きなずれでも
             # 幾何で正しい Pure Pursuit の舵にする（レビュー L12）
             self.fallback = f"向きのずれ {math.degrees(e_psi):+.0f}° が MPC の範囲外"
-            return base
+            return _pp()
 
         N = cfg.horizon
         v = np.empty(N)
@@ -382,11 +412,17 @@ class MPCFollower:
                 else:
                     break
                 d = nd
+        if not np.all(np.isfinite(d)):
+            # 解が有限でない（入力の姿勢・曲率の異常）。履歴に入れず（入れると以後の予測が全部汚れる）、
+            # Pure Pursuit の舵で返す
+            self._warm = None
+            self.fallback = "MPC の解が有限でない"
+            return _pp()
         # 前回解は、次に呼ばれるまでに 1 刻み（`dt`）進むなら 1 つずらす。刻みより短い間隔で
         # 呼ばれる（50Hz）なら、ずらさない方が近い
         last = self._sent[0][0] if self._sent else None
-        step = last is None or now - last >= 0.5 * cfg.dt
-        self._warm = np.r_[d[1:], d[-1]] if step else d.copy()
+        shift = last is None or now - last >= 0.5 * cfg.dt
+        self._warm = np.r_[d[1:], d[-1]] if shift else d.copy()
         if last is not None and abs(now - last) < 1e-4:
             self._sent[0] = (now, float(d[0]))     # 同じ時刻にもう一度呼ばれた（経路を乗り換えた）
         else:
@@ -405,5 +441,4 @@ class MPCFollower:
         tjn = max(math.hypot(*tj), 1e-9)
         tgt = (float(path.xy[j, 0] - tj[1] / tjn * X[m, 0]),
                float(path.xy[j, 1] + tj[0] / tjn * X[m, 0]))
-        return base._replace(steer=steer, target=tgt,
-                             lookahead=float(np.sum(v[:m + 1]) * cfg.dt))
+        return pursuit_of(tr, steer)._replace(target=tgt, lookahead=float(np.sum(v[:m + 1]) * cfg.dt))

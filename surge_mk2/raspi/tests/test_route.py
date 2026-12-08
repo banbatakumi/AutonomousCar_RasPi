@@ -1493,7 +1493,7 @@ class TestRouteSelectBus(unittest.TestCase):
 
         calls = []
         node = SimpleNamespace(
-            _last_route_select=("", 0), quiet=True,
+            _last_route_select=("", 0), _route_select_seen=True, quiet=True,
             planner=SimpleNamespace(request_signal=lambda v, s: calls.append((v, s))))
         for _ in range(3):                  # 同じ要求を繰り返し流されても1回
             PlanningNode._apply_route_select(node, RouteSelect(value="left", event_id=1))

@@ -86,8 +86,7 @@ import math
 
 from ..core.vehicle import Vehicle
 from ..msgs.types import AutoState, Scan, VehicleState
-from .base import (ParamSpec, Planner, blind_reason, extend_disparity, min_filter,
-                   scan_window)
+from .base import ParamSpec, Planner, best_band, extend_disparity, gap_input
 
 __all__ = ["DisparityExtender"]
 
@@ -168,40 +167,11 @@ class DisparityExtender(Planner):
              p: dict[str, float], dt: float) -> AutoState:
         st = AutoState(mode=self.id, planner=self.name)
 
-        max_range = p["max_range"]
-
-        # ── ① / ② 視野の切り出しと前処理 ──
-        w = scan_window(scan, p["fov_deg"], max_range)
-        degs, measured = w.degs, w.measured
-        st.valid_ratio = w.valid_ratio
-
-        if w.seen_ratio < MIN_SEEN_RATIO:
-            st.reason = (f"点群の欠測が多すぎる（視野の {w.seen_ratio * 100:.0f}% しか"
-                         f"受信できていない）")
+        # ── ① / ② 視野の切り出しと前処理・最近傍・正面の余裕（`base.gap_input`）──
+        g = gap_input(scan, p, st, MIN_SEEN_RATIO)
+        if g is None:
             return st                      # ready=False のまま返す ＝ 制動
-        blind = blind_reason(w)
-        if blind:
-            st.reason = blind
-            return st                      # 測距不能を「空き」と読んで走らない（`base.blind_reason`）
-
-        # **最近傍はフィルタを掛ける前の実測点から探す**（GUI の表示用）。
-        # フィルタ後だと欠測の 0.0 が隣へ広がり、そこが最近傍に化ける
-        nearest = max_range
-        nearest_j = -1
-        for j, ok in enumerate(measured):
-            if ok and w.dist[j] < nearest:
-                nearest = w.dist[j]
-                nearest_j = j
-        st.nearest = nearest
-        st.nearest_deg = float(degs[nearest_j]) if nearest_j >= 0 else 0.0
-
-        usable = min_filter(list(w.dist), int(p["min_filter_deg"]))
-
-        # 正面の余裕。**段差を塗る前に測る**（塗るのは進路選択のための加工であって、
-        # 正面に何 m あるかという事実ではない）
-        fw = int(p["front_deg"])
-        front = [usable[j] for j, d in enumerate(degs) if abs(d) <= fw]
-        st.free_ahead = min(front) if front else 0.0
+        degs, usable, nearest = g.w.degs, g.usable, st.nearest
 
         # ── ③ 段差を埋める ──
         ext = extend_disparity(usable, p["disparity_m"], p["safety_half_width"])
@@ -218,7 +188,7 @@ class DisparityExtender(Planner):
                          f"最近傍 {nearest * 100:.0f}cm）")
             return st                      # ready=False ＝ 制動
 
-        a, b = _best_band(ext, best - TIE_M, degs)
+        a, b = best_band(ext, best - TIE_M, degs)
         j_best = (a + b) // 2
         st.ready = True
         st.gap_start_deg = float(degs[a])
@@ -254,38 +224,3 @@ class DisparityExtender(Planner):
         st.reason = (f"{degs[j_best]:+d}° の見通し {lookahead:.2f}m へ・"
                      f"正面 {st.free_ahead:.2f}m")
         return st
-
-
-# ── 小道具 ────────────────────────────────────────────────────────────
-
-def _best_band(r: list[float], threshold: float,
-               degs: list[int]) -> tuple[int, int]:
-    """`threshold` 以上が続く区間のうち**いちばん広いもの**を返す（両端含む）。
-
-    ★ **「一番遠い点」ではなく「一番遠い帯の真ん中」を狙う。** 塗ったあとの
-    配列は、抜けている方向が同じ距離で平らに並ぶ（`max_range` で頭打ちになる
-    ため）。そこで素直に `argmax` を採ると平らな帯の**端**が選ばれ、
-    コーナーで内側の壁を舐める線になる。実測（circuit・180秒）で
-    **ラップ 48.7s → 端を狙った場合**、真ん中を狙うと大きく縮む。
-
-    同じ広さが並んだら**正面に近い方**。開けた場所で理由もなく片側へ
-    曲がっていくのを防ぐ。
-    """
-    best = (0, 0)
-    best_len = -1
-    best_off = 1e9
-    j = 0
-    n = len(r)
-    while j < n:
-        if r[j] < threshold:
-            j += 1
-            continue
-        k = j
-        while k + 1 < n and r[k + 1] >= threshold:
-            k += 1
-        length = k - j + 1
-        off = abs(degs[(j + k) // 2])
-        if length > best_len or (length == best_len and off < best_off):
-            best, best_len, best_off = (j, k), length, off
-        j = k + 1
-    return best

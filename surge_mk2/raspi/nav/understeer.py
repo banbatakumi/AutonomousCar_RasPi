@@ -26,6 +26,9 @@
 - 横加速度が `ay_strong` 以上の標本が `strong_min_s` 秒ぶん溜まるまでは、推定を使わず前の値（地図に保存した値、
   無ければ 0）のまま。cam_e2e の記録のように横をあまり使わない走りでは K が定まらない（前半と後半で符号が変わった）
 - 推定は `[k_min, k_max]` に収める
+- **有限でない標本（NaN・Inf）は捨てる。** 1つでも和に入ると以後の推定が全部 NaN になって学習が凍る。
+  さらに `max(lo, min(hi, nan))` は Python では `hi` を返すので、範囲に収める所で `k_max` に化ける
+  （2026-12-08 のレビュー B-6）。推定が有限でなくなったら（保険）学習を捨てて保存値に戻し、警告を出す
 - **舵が上限（`lock` − `lock_band` 以上）の標本は K に使わない**（下の「舵の上限」）
 - **前後に加減速している標本（|a_x| ≥ `ax_max`）は K に使わない**。後輪だけで駆動・制動するので、コーナーの入口で
   制動すると後輪の横滑り角が増えて舵の割に回り込む（2026-11-06 `surge_20261106_133258`: 学習した減速の上限が
@@ -48,6 +51,10 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass
+
+from ..core.log import get_logger
+
+_log = get_logger("nav")
 
 __all__ = ["UndersteerConfig", "UndersteerLearner", "K_MIN", "K_MAX", "K_FORMAT"]
 
@@ -101,8 +108,10 @@ class UndersteerLearner:
 
     def reset(self, prior: float = 0.0, lock_prior: float = 0.0) -> None:
         """学習を捨てる。`prior`・`lock_prior` は推定が使えるようになるまで使う値（地図に保存した K・`a_lock`）。"""
-        self.prior = max(self.cfg.k_min, min(self.cfg.k_max, float(prior)))
-        self.lock_prior = max(0.0, float(lock_prior))
+        prior, lock_prior = float(prior), float(lock_prior)
+        # 範囲に収める前に有限か見る（`min(k_max, nan)` は k_max になる）
+        self.prior = max(self.cfg.k_min, min(self.cfg.k_max, prior)) if math.isfinite(prior) else 0.0
+        self.lock_prior = max(0.0, lock_prior) if math.isfinite(lock_prior) else 0.0
         self._lock = [0.0, 0.0]           # Σ1, Σ(v·|r|)（忘却つき、飽和した舵の上限の標本）
         self.lock_s = 0.0                 #: 飽和した舵の上限の標本の時間（忘却つき）[s]
         self._s = [0.0] * 6               # Σ1, Σz, Σx, Σy, Σzx, Σzy（忘却つき）
@@ -121,7 +130,7 @@ class UndersteerLearner:
     @property
     def k(self) -> float:
         """追従に使う K [rad/(m/s²)]。"""
-        if self.ready:
+        if self.ready and math.isfinite(self.estimate):
             return max(self.cfg.k_min, min(self.cfg.k_max, self.estimate))
         return self.prior
 
@@ -152,6 +161,10 @@ class UndersteerLearner:
         アンダーステアの大きい標本ほど落ちて K が小さく偏った（`K_FORMAT` の 1）。
 
         :param a_x: 前後の加速度 [m/s²]（IMU。`None` = 使えない。加減速の標本を外さない）"""
+        # 有限でない標本は履歴にも入れない（舵の履歴は遅れのぶん後で使われる）
+        if not all(math.isfinite(x) for x in (t, v, yaw_rate, steer_actual)) or (
+                a_x is not None and not math.isfinite(a_x)):
+            return
         cfg = self.cfg
         h = self._hist
         h.append((t, float(steer_actual)))
@@ -199,3 +212,8 @@ class UndersteerLearner:
         if czx > 0.5:                     # 横加速度の振れが小さすぎると比が定まらない [(m/s²)²]
             self.estimate = czy / czx
             self.offset = my - self.estimate * mx
+        if not (math.isfinite(czx) and math.isfinite(czy)) or (
+                self.estimate is not None and not math.isfinite(self.estimate)):
+            # 入口で有限の標本だけにしているので本来起きない（保険）。和が汚れたら学習を捨てて保存値に戻す
+            _log.warning(f"アンダーステアの学習が有限でなくなった（K={self.estimate}）。学習を捨てる")
+            self.reset(self.prior, self.lock_prior)

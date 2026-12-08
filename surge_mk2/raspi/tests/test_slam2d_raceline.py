@@ -1379,3 +1379,75 @@ class TestCrossCap(unittest.TestCase):
         self.assertLess(p._cross_cap(SimpleNamespace(steer=0.0, cross_track=0.06, index=10), path, v, prm), 2.0)
         self.assertLess(p._cross_cap(SimpleNamespace(steer=0.0, cross_track=-0.13, index=10), path, v, prm), 2.0)
 
+
+
+class TestDropJobStopsRunningWork(unittest.TestCase):
+    """B-8: 計算を捨てるとき、走っていれば（`cancel()` に失敗すれば）ワーカーごと止める。
+    以前は `Slam2dRoute._abort_job` だけが止めていて、ライン計算中に地図を読み直すと古い計算が
+    十数秒ワーカーをふさいだ。"""
+
+    class _Job:
+        def __init__(self, running: bool):
+            self._running = running
+            self.cancelled = False
+
+        def done(self):
+            return False
+
+        def cancel(self):
+            self.cancelled = not self._running
+            return self.cancelled
+
+    def _drop(self, name, running):
+        from unittest import mock
+
+        from raspi.auto import slam2d_raceline as mod
+        pl = mod.Slam2dRaceLine()
+        try:
+            setattr(pl, name, self._Job(running))
+            with mock.patch.object(mod, "kill_worker", return_value=True) as kill:
+                pl._drop_job(name)
+            self.assertIsNone(getattr(pl, name))
+            return kill
+        finally:
+            pl.close()
+
+    def test_running_job_kills_its_worker(self):
+        self.assertEqual(self._drop("_line_job", True).call_args_list[0].args, (False,))
+        self.assertEqual(self._drop("_stop_job", True).call_args_list[0].args, (True,))   # 急ぎのワーカー
+
+    def test_pending_job_is_only_cancelled(self):
+        self._drop("_line_job", False).assert_not_called()
+
+    def test_close_stops_a_running_line_job(self):
+        from unittest import mock
+
+        from raspi.auto import slam2d_raceline as mod
+        pl = mod.Slam2dRaceLine()
+        pl._line_job = self._Job(True)
+        with mock.patch.object(mod, "kill_worker", return_value=True) as kill:
+            pl.close()
+        kill.assert_called_once_with(False)
+
+
+class TestKillWorker(unittest.TestCase):
+    """`kill_worker` は 3.14 の `terminate_workers` があれば使い、無ければ私的属性 `_processes` で止める。"""
+
+    def test_prefers_terminate_workers(self):
+        from unittest import mock
+
+        from raspi.auto import slam2d_raceline as mod
+        w = mock.Mock(spec=["terminate_workers", "shutdown"])
+        with mock.patch.dict(mod._WORKERS, {False: w}, clear=False):
+            self.assertTrue(mod.kill_worker(False))
+            self.assertNotIn(False, mod._WORKERS)
+        w.terminate_workers.assert_called_once_with()
+
+    def test_thread_worker_cannot_be_stopped(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        from raspi.auto import slam2d_raceline as mod
+        w = ThreadPoolExecutor(max_workers=1)
+        with mock.patch.dict(mod._WORKERS, {False: w}, clear=False):
+            self.assertFalse(mod.kill_worker(False))

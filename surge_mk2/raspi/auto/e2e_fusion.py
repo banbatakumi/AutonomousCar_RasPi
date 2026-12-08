@@ -42,6 +42,7 @@ from ..core.vehicle import Vehicle
 from ..msgs.types import TOPIC_E2E_FUSION_PLAN, AutoState, E2EFusionPlan, VehicleState
 from ..nav import raceline as rl_mod
 from ..nav import speedctl
+from ..nav.delay import ref_lead, steer_delay
 from ..nav.mpc import MPCConfig, MPCFollower, steer_rate_for
 from ..nav.purepursuit import PursuitConfig, follow, nearest_index
 from .base import CMD_HZ, ParamSpec, Planner, bool_param, choice_param
@@ -171,10 +172,6 @@ class E2EFusion(Planner):
         self._ctx = None
         self._idx = 0
 
-    def _cmd_latency(self) -> float:
-        v = self.vehicle
-        return v.control_latency_s if v.control_latency_s > 1e-4 else 0.02
-
     def on_vehicle_state(self, vs: VehicleState) -> None:
         """全サンプル（100Hz）で推測航法を進める。"""
         self.track.update(vs)
@@ -235,14 +232,14 @@ class E2EFusion(Planner):
     def _pursuit(self, p: dict[str, float]) -> PursuitConfig:
         veh = self.vehicle
         return PursuitConfig(wheelbase=veh.wheelbase, max_steer=veh.max_steer, lookahead_k=p["look_k"],
-                             lookahead_min=p["look_min"], delay_s=veh.steer_delay_s + self._cmd_latency(),
+                             lookahead_min=p["look_min"], delay_s=steer_delay(veh),
                              speed_preview_s=p["speed_preview"], steer_map=veh.steer_map)
 
     def _mpc_config(self, p: dict[str, float]) -> MPCConfig:
         veh = self.vehicle
         return MPCConfig(wheelbase=veh.wheelbase, max_steer=veh.max_steer,
                          steer_rate=steer_rate_for(veh.cmd_steer_rate_limit_rad_s), horizon=int(p["mpc_horizon"]),
-                         dt=p["mpc_dt"], delay_s=veh.steer_delay_s + self._cmd_latency(),
+                         dt=p["mpc_dt"], delay_s=steer_delay(veh),
                          q_y=p["mpc_q_y"], q_psi=p["mpc_q_psi"], r_d=p["mpc_r_d"], steer_map=veh.steer_map,
                          servo_gain=veh.steer_servo_gain, speed_preview_s=p["speed_preview"])
 
@@ -260,7 +257,7 @@ class E2EFusion(Planner):
         self._idx = pp.index
         j = nearest_index(path, pose[0], pose[1], pp.index, window=4)
         pos = speedctl.arc_index(path, j, pose[0], pose[1])
-        lead = 0.5 / CMD_HZ + self._cmd_latency() + self.vehicle.speed_ff_filter_s
+        lead = ref_lead(self.vehicle, CMD_HZ)
         speed, ramp = speedctl.ref_command(path, pos, vs.speed, lead_s=lead, catch_s=self.vehicle.speed_loop_tau_s)
         return pp.steer, min(speed, p["max_speed"]), ramp, pp.cross_track
 

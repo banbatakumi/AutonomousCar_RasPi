@@ -76,7 +76,7 @@ import math
 from ..core.vehicle import Vehicle
 from ..msgs.types import AutoState, Scan, VehicleState
 from ..nav.purepursuit import steer_for_target
-from .base import ParamSpec, Planner, blind_reason, min_filter, scan_window
+from .base import ParamSpec, Planner, gap_input
 
 __all__ = ["FollowTheGap"]
 
@@ -151,44 +151,15 @@ class FollowTheGap(Planner):
 
         max_range = p["max_range"]
 
-        # ── ① / ② 視野の切り出しと前処理（`base.scan_window`）──
-        w = scan_window(scan, p["fov_deg"], max_range)
-        degs, usable, measured = w.degs, list(w.dist), w.measured
-        st.valid_ratio = w.valid_ratio
-
-        if w.seen_ratio < MIN_SEEN_RATIO:
-            st.reason = (f"点群の欠測が多すぎる（視野の {w.seen_ratio * 100:.0f}% しか"
-                         f"受信できていない）")
+        # ── ① / ② 視野の切り出しと前処理・最近傍・正面の余裕（`base.gap_input`）──
+        # **最近傍はフィルタを掛ける前の値から探す**（`gap_input` の中。フィルタ後の配列で探すと
+        # 「欠測の隣にある壁」が距離 0 の実測点に化け、下のバブルが 90°（＝半面）に開いて全部塞ぐ）
+        g = gap_input(scan, p, st, MIN_SEEN_RATIO)
+        if g is None:
             return st                      # ready=False のまま返す ＝ 制動
-        blind = blind_reason(w)
-        if blind:
-            st.reason = blind
-            return st                      # 測距不能を「空き」と読んで走らない（`base.blind_reason`）
+        degs, usable, nearest_j, nearest = g.w.degs, g.usable, g.nearest_j, st.nearest
 
         # ── ③ 安全バブル ──
-        #
-        # **最近傍はフィルタを掛ける前の値から探す。** 最小値フィルタは欠測区間の
-        # 0.0 を隣へ広げるので、フィルタ後の配列で探すと「欠測の隣にある壁」が
-        # 距離 0 の実測点に化け、バブルが 90°（＝半面）に開いて全部塞いでしまう
-        nearest_j = -1
-        nearest = max_range
-        for j, ok in enumerate(measured):
-            if ok and usable[j] < nearest:
-                nearest = usable[j]
-                nearest_j = j
-        st.nearest = nearest
-        st.nearest_deg = float(degs[nearest_j]) if nearest_j >= 0 else 0.0
-
-        usable = min_filter(usable, int(p["min_filter_deg"]))
-
-        # 正面の余裕。**バブルを塗る前の値で測る**（バブルは進路選択のための
-        # 加工であって、正面に何 m あるかという事実ではない）。
-        # 欠測が正面に掛かれば 0 になり、そのまま停止条件に落ちる ＝ 前が見えない
-        # なら止まる、で正しい
-        fw = int(p["front_deg"])
-        front = [usable[j] for j, d in enumerate(degs) if abs(d) <= fw]
-        st.free_ahead = min(front) if front else 0.0
-
         if nearest_j >= 0 and nearest < max_range:
             # 距離 `nearest` の点から半径 `bubble_m` を見込む角度。至近では
             # 90°（＝半面）で頭打ちにする。atan2 は nearest→0 で 90° に収束する

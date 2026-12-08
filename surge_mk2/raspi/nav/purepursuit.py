@@ -55,7 +55,8 @@ import numpy as np
 
 from .raceline import RaceLine
 
-__all__ = ["Pursuit", "PursuitConfig", "SteerMap", "follow", "steer_for_target"]
+__all__ = ["Pursuit", "PursuitConfig", "SteerMap", "Track", "follow", "pursuit_of", "steer_for_target", "steer_of",
+           "track"]
 
 
 class SteerMap(NamedTuple):
@@ -94,7 +95,14 @@ class SteerMap(NamedTuple):
         return d if f == 1.0 else math.atan(math.tan(d) / f)
 
     def command(self, delta: float, max_steer: float, v: float = 0.0) -> float:
-        """欲しい実効舵角（運動学の等価な舵角）→ 指令舵角 [rad]（`±max_steer` で頭打ち）。"""
+        """欲しい実効舵角（運動学の等価な舵角）→ 指令舵角 [rad]（`±max_steer` で頭打ち）。
+
+        有限でない `delta` は NaN を返す（頭打ちにしない）。`max(-M, min(M, nan))` は Python では `+M` なので、
+        姿勢・舵の NaN が舵の上限の指令に化けて、planning_node の「NaN は制動」の検査をすり抜けていた
+        （2026-12-08 のレビュー B-6 の調査で見つけた）。
+        """
+        if not math.isfinite(delta):
+            return math.nan
         f = self._speed_factor(v)
         if f != 1.0:
             delta = math.atan(math.tan(delta) * f)
@@ -167,7 +175,11 @@ def steer_for_target(eta: float, lookahead: float, wheelbase: float, max_steer: 
 
     **狙点が真横より後ろ（|η|>90°）なら最大舵角に飽和させる。** 式の `sinη` は 90° を超えると
     減るので、そのままだと後ろ寄りの狙点ほど舵が戻って旋回をやめてしまう。
+
+    有限でない `eta`（姿勢の NaN）は NaN を返す（`SteerMap.command` と同じ理由。頭打ちにすると舵の上限に化ける）。
     """
+    if not math.isfinite(eta):
+        return math.nan
     eta = (eta + math.pi) % (2.0 * math.pi) - math.pi
     if abs(eta) > 0.5 * math.pi:
         return math.copysign(max_steer, eta)
@@ -213,13 +225,27 @@ def nearest_index(path: RaceLine, x: float, y: float, hint: int = -1,
     return int(np.argmin((xy[:, 0] - x) ** 2 + (xy[:, 1] - y) ** 2))
 
 
-def follow(path: RaceLine, pose: tuple[float, float, float], v_now: float,
-           steer_now: float, cfg: PursuitConfig, *, hint: int = -1) -> Pursuit:
-    """1周期ぶんの追従。
+class Track(NamedTuple):
+    """`follow()` のうち舵を決める前までの量（`track()` が返す）。MPC は舵を自分で決めるのでこれだけを使う。"""
 
-    :param pose: 現在の base_link 姿勢（map フレーム）
-    :param v_now: 現在の車速 [m/s]。lookahead と遅延補償に使う
-    :param steer_now: 現在の**実**舵角 [rad]（指令値ではない）
+    px: float                              #: 遅延補償した位置・向き（`delay_s` 先）
+    py: float
+    pyaw: float
+    index: int                             #: 予測位置の最寄りの経路点
+    cross_track: float                     #: 横偏差 [m]（現在位置で測る。左が正）
+    lookahead: float                       #: 前方注視距離 [m]
+    step: float                            #: 経路の点の間隔 [m]
+    goal: tuple[float, float]              #: 狙点 [m]
+    remaining: float                       #: 開いた経路の終点までの残り [m]（閉じた経路は inf）
+    speed: float                           #: 目標速度 [m/s]
+
+
+def track(path: RaceLine, pose: tuple[float, float, float], v_now: float,
+          steer_now: float, cfg: PursuitConfig, *, hint: int = -1) -> Track:
+    """`follow()` の舵以外（添字・横偏差・狙点・速度）。引数は `follow()` と同じ。
+
+    MPC（`mpc.MPCFollower.follow`）は添字・横偏差・速度を Pure Pursuit と同じ定義で返す（比べられるように）
+    が、舵は自分で決める。以前は毎回 `follow()` を丸ごと回していた（2026-12-08 のレビュー P-5）。
     """
     sm = cfg.steer_map
     px, py, pyaw = _predict(*pose, v_now, sm.effective(steer_now, v_now), cfg.wheelbase, cfg.delay_s)
@@ -262,22 +288,42 @@ def follow(path: RaceLine, pose: tuple[float, float, float], v_now: float,
             t = t / max(float(np.hypot(*t)), 1e-9)
             goal = path.xy[-1] + t * over
 
-    dx, dy = goal[0] - px, goal[1] - py
-    eta = math.atan2(dy, dx) - pyaw
-    eta = (eta + math.pi) % (2.0 * math.pi) - math.pi
-    dist = math.hypot(dx, dy)
-    if cfg.ff_gain > 0.0 and n >= 5:
-        kap = 2.0 * math.sin(eta) / max(dist, 1e-3)
-        kap += cfg.ff_gain * _ff_correction(path, i, goal, step, cfg.ff_chord)
-        delta = math.atan(cfg.wheelbase * kap)
-    else:
-        delta = steer_for_target(eta, dist, cfg.wheelbase, math.pi / 2.0)
-    steer = sm.command(delta, cfg.max_steer, v_now)
-
     kv = k
     if cfg.speed_preview_s is not None:
         m = int(round(max(0.0, v_now) * cfg.speed_preview_s / max(step, 1e-6)))
         kv = (i + m) % n if path.closed else min(n - 1, i + m)
-    return Pursuit(steer=steer, speed=float(path.v[kv]), index=i,
-                   cross_track=cross, target=(float(goal[0]), float(goal[1])),
-                   lookahead=ld, remaining=remaining)
+    return Track(px=px, py=py, pyaw=pyaw, index=i, cross_track=cross, lookahead=ld, step=step,
+                 goal=(float(goal[0]), float(goal[1])), remaining=remaining, speed=float(path.v[kv]))
+
+
+def steer_of(path: RaceLine, tr: Track, v_now: float, cfg: PursuitConfig) -> float:
+    """`track()` の結果から Pure Pursuit の舵 [rad]（指令舵角）。"""
+    dx, dy = tr.goal[0] - tr.px, tr.goal[1] - tr.py
+    eta = math.atan2(dy, dx) - tr.pyaw
+    eta = (eta + math.pi) % (2.0 * math.pi) - math.pi
+    dist = math.hypot(dx, dy)
+    if cfg.ff_gain > 0.0 and len(path) >= 5:
+        kap = 2.0 * math.sin(eta) / max(dist, 1e-3)
+        kap += cfg.ff_gain * _ff_correction(path, tr.index, tr.goal, tr.step, cfg.ff_chord)
+        delta = math.atan(cfg.wheelbase * kap)
+    else:
+        delta = steer_for_target(eta, dist, cfg.wheelbase, math.pi / 2.0)
+    return cfg.steer_map.command(delta, cfg.max_steer, v_now)
+
+
+def pursuit_of(tr: Track, steer: float) -> Pursuit:
+    """`track()` の結果と舵から `Pursuit`。"""
+    return Pursuit(steer=steer, speed=tr.speed, index=tr.index, cross_track=tr.cross_track,
+                   target=tr.goal, lookahead=tr.lookahead, remaining=tr.remaining)
+
+
+def follow(path: RaceLine, pose: tuple[float, float, float], v_now: float,
+           steer_now: float, cfg: PursuitConfig, *, hint: int = -1) -> Pursuit:
+    """1周期ぶんの追従。
+
+    :param pose: 現在の base_link 姿勢（map フレーム）
+    :param v_now: 現在の車速 [m/s]。lookahead と遅延補償に使う
+    :param steer_now: 現在の**実**舵角 [rad]（指令値ではない）
+    """
+    tr = track(path, pose, v_now, steer_now, cfg, hint=hint)
+    return pursuit_of(tr, steer_of(path, tr, v_now, cfg))

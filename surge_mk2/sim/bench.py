@@ -420,11 +420,11 @@ class Bench:
         if self.planner is None:
             raise SystemExit(f"知らないモード: {mode!r}（候補 {', '.join(PLANNERS)}）")
         if model:
-            reload_fn = getattr(self.planner, "reload_if_changed", None)
-            if reload_fn is None:
+            # 基底の Planner が何もしない既定実装を持つので、上書きしているかで「対応しているか」を見る
+            if not type(self.planner).overrides("reload_if_changed"):
                 raise SystemExit(f"{mode!r} はモデル選択に対応していない"
-                                 f"（reload_if_changedを持たない）")
-            reload_fn(model)
+                                 f"（reload_if_changedを上書きしていない）")
+            self.planner.reload_if_changed(model)
         if assume:
             # `--assume`: **planner が信じている車**の諸元だけ変える（真値の車はそのまま）。
             # 「真値を知っている固定設定」の基準を作るのに使う
@@ -504,7 +504,7 @@ class Bench:
         routes = o.routes
         self._routes_world = routes
         if routes is not None:
-            if getattr(self.planner, "request_routes", None) is None:
+            if not type(self.planner).overrides("request_routes"):
                 raise SystemExit(f"{mode!r} は経路の設定（--routes）に対応していない")
             if not o.map_name:
                 self.planner.request_routes(json.dumps(self._to_map_frame(routes)))

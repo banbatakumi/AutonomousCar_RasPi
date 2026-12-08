@@ -49,10 +49,9 @@ class BenchEvents:
             self.planner.request_load(name)
         while self.events and self.events[0][0] <= t:
             _, kind, value = self.events.pop(0)
-            fn = getattr(self.planner, "request_route" if kind == "route" else "request_signal",
-                         None)
-            if fn is not None:
-                fn(value, "bench")
+            name = "request_route" if kind == "route" else "request_signal"
+            if type(self.planner).overrides(name):
+                getattr(self.planner, name)(value, "bench")
                 self.notes.append(f"{t:5.1f}s {kind} → {value}")
                 if not self.quiet:
                     print(f"  {t:5.1f}s 切替要求 {kind}={value}", flush=True)

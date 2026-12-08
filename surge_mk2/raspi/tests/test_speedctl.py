@@ -11,8 +11,8 @@ from dataclasses import replace
 
 import numpy as np
 
-from raspi.auto.slam2d_raceline import (Slam2dRaceLine, kappa_limit, limits,
-                                        speed_kwargs, steer_delay)
+from raspi.auto.slam2d_raceline import Slam2dRaceLine, kappa_limit, limits, speed_kwargs
+from raspi.nav.delay import steer_delay
 from raspi.core.vehicle import GRAVITY, Vehicle
 from raspi.nav import raceline as rl
 from raspi.nav import speedctl
@@ -91,8 +91,8 @@ class TestVehicleEnvelope(unittest.TestCase):
         self.assertAlmostEqual(kw["a_grip"], veh.a_lat_max)
         self.assertLess(kappa_limit(p, veh), veh.kappa_max)       # 既定は限界より内側
         # 舵の遅延補償は同定値＋通信ぶん。姿勢の古さ（旧 0.15s）は含めない
-        self.assertLess(steer_delay(p, veh), 0.12)
-        self.assertGreater(steer_delay(p, veh), veh.steer_delay_s)
+        self.assertLess(steer_delay(veh), 0.12)
+        self.assertGreater(steer_delay(veh), veh.steer_delay_s)
 
 
 class TestPathHelpers(unittest.TestCase):

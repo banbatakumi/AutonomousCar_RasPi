@@ -100,10 +100,10 @@ def _poll_timeout_ms(wait_ns: int) -> int:
 
 #: `vehicle_state` の購読。SLAM 系の脱スキュー（`slam2d_raceline`・`_slam2d_nav`）と同定の
 #: `SensorGuard`・`DeadReckon` は `on_vehicle_state()` に**全サンプル**が来る前提。LATEST
-#: （CONFLATE、キュー長1）だと `plan()` が TELEMETRY の間隔（100Hz で10ms）より長い周では
-#: 途中のサンプルが捨てられる——地図作成の `plan()` は Mac で平均7ms・p99 28ms（Pi 5 は2〜3倍）
-#: なので、100Hz なので常に落ちる。キューは約10秒分
-#: （freeze の最大1.6秒のブロックでも溢れない）。`self.sub.latest` は最後に受けた1件のまま
+#: （CONFLATE、キュー長1）だと、`plan()` が TELEMETRY の間隔（100Hz で10ms）より長くかかった周に
+#: 途中のサンプルが捨てられる。地図作成の `plan()` は Mac で平均7ms・p99 28ms（Pi 5 は2〜3倍）
+#: なので、捨てられる周が常にある。キューは約10秒分（100Hz × 1000）で、freeze の最大1.6秒の
+#: ブロックでも溢れない。`self.sub.latest` は最後に受けた1件のまま
 VEHICLE_STATE_POLICY = Policy(conflate=False, hwm=1000)
 
 
@@ -137,10 +137,11 @@ def input_topics() -> set[str]:
 
 
 class PlanningNode:
-    """`docs/system_overview.md` §9 のうち、まだ「行動判断」だけを持つ骨。
+    """`docs/system_overview.md` §9 の配線。`auto/ctrl` の意思を planner へ渡し、判断を `auto/cmd` に出す。
 
-    自己位置推定・地図・経路生成は Phase 3 で足す。**足すときもこのノードの
-    外側（`raspi/auto/`）に置き、ここは配線のまま保つ。**
+    自己位置推定・地図・経路生成・追い抜きなどのアルゴリズムはすべて planner（`raspi/auto/`）が持つ。
+    **足すときもこのノードの外側に置き、ここは配線のまま保つ。** planner を呼ぶ口は
+    `raspi/auto/base.py` の `Planner` に全部宣言してある（ここで `getattr` で呼び分けない）。
     """
 
     def __init__(self, *, pub: Publisher, sub: Subscriber,
@@ -192,6 +193,8 @@ class PlanningNode:
         self._last_map_seq: object = -1
         #: `route/select` で最後に反映した `(value, event_id)`
         self._last_route_select: tuple[str, int] = ("", 0)
+        #: `route/select` を受けたことがあるか。最初の1通は起動前の出来事として読むだけ（`_apply_route_select`）
+        self._route_select_seen = False
         self._last_plan_ns = 0
         self._plan_dt = 0.0
         self._plans = 0
@@ -211,12 +214,15 @@ class PlanningNode:
 
     # ── 意思の受け取り ──
 
-    def _ask(self, what: str, fn, *args) -> bool:
+    def _ask(self, what: str, fn, *args, clear: bool = True) -> bool:
         """planner への要求（`request_*`・`close`・`reset` など）を呼ぶ。**例外でノードを落とさない。**
 
         ここで落ちると systemd が起動し直し、人が自動運転を入れ直すまで何も動かなくなる
         （`_engage_blocked`）。壊れた地図ファイルや経路の JSON 1つでそうなる理由は無いので、
         理由を `auto/state` に出して続ける。通ったら True。
+
+        :param clear: 通ったら前の失敗の表示を消すか。**毎周期の通知（`set_engaged`）は False。**
+            True だと「★地図の読み込みに失敗」が次の `plan()`（100ms 以内）で消え、人が読めなかった
         """
         try:
             fn(*args)
@@ -224,7 +230,8 @@ class PlanningNode:
             self._ctrl_error = f"{what}に失敗: {e}"
             _log.info(f"{what}で例外: {e}")
             return False
-        self._ctrl_error = ""
+        if clear:
+            self._ctrl_error = ""
         return True
 
     def _apply_ctrl(self, c: AutoCtrl) -> None:
@@ -255,11 +262,14 @@ class PlanningNode:
         released = self.ctrl.engaged and not c.engaged
         if changed or c.engaged != self.ctrl.engaged:
             self._last_steer = 0.0          # 前の走行・前のモードの舵を持ち越さない
-        # 「地図を確定」「地図を削除」は**回数が増えたときだけ**効かせる
-        # （`AutoCtrl.freeze_seq` / `clear_seq`）。モード変更（`changed`）と
-        # 同一メッセージに乗って来ても、意思としては両方とも有効——
-        # **切り替え前の（今の）plannerに対して**確定・削除してから、
-        # 下のmode変更分岐でplannerを作り直す（順序が重要）
+        # 要求は**回数が増えたときだけ**効かせる（`AutoCtrl.*_seq`）。モード変更（`changed`）と
+        # 同一メッセージに乗って来ても、意思としてはどれも有効。宛先が要求ごとに違う（順序が重要）:
+        # - 確定・削除・学習値の削除は**切り替え前の（今の）planner**へ。今の地図・学習値に対する操作で、
+        #   学習値は `close()` が保存するので、捨てる前に消しておかないと書き戻る
+        # - 読み込み・ヒント・駐車・経路は**作り直した後の planner**へ（`_apply_requests`）。★以前は
+        #   これも切替前に送っていて、GUI が mode と load_map を1通で送ると（`startSlam2dLocate`）
+        #   読み込みが FTG の何もしない `request_load` で消え、新しい slam2d は EXPLORE のまま残った
+        #   （2026-12-08 のレビュー B-5）
         freeze = c.freeze_seq > self.ctrl.freeze_seq
         clear = c.clear_seq > self.ctrl.clear_seq
         load = c.race_seq > self.ctrl.race_seq
@@ -278,11 +288,6 @@ class PlanningNode:
             self._ask("地図の確定", self.planner.request_freeze)
             if not self.quiet:
                 _log.info("地図を確定（GUI）")
-        if load and self.planner is not None:
-            self._ask("地図の読み込み", self.planner.request_load, c.race_map)
-            self._last_map_seq = -1
-            if not self.quiet:
-                _log.info(f"地図を読み込み（GUI）: {c.race_map}")
         if grip_clear and self.planner is not None:
             # telemetry_node も先にファイルを消しているが、planner は学習値を持ったまま
             # 走っているので、こちらでも同じ地図の持ち物を初期化する（次に学習を保存しても
@@ -290,25 +295,9 @@ class PlanningNode:
             self._ask("学習値の削除", self.planner.request_clear_grip, c.grip_clear_map)
             if not self.quiet:
                 _log.info(f"学習値を削除（GUI）: {c.grip_clear_map}")
-        if hint and self.planner is not None:
-            self._ask("自己位置のヒント", self.planner.request_locate_hint, c.loc_hint_x, c.loc_hint_y)
-        if park and self.planner is not None:
-            self._ask("駐車目標の設定", self.planner.request_park_target,
-                      c.park_x, c.park_y, c.park_yaw)
-        # 経由点エディタの保存・走行中の経路グループ切替（`slam2d_route`だけが持つ口。
-        # `on_vehicle_state`と同じダックタイピングで「持っていれば渡す」）
-        if routes:
-            fn = getattr(self.planner, "request_routes", None)
-            if fn is not None:
-                self._ask("経路の設定の保存", fn, c.routes_json)
-        if route:
-            fn = getattr(self.planner, "request_route", None)
-            if fn is not None:
-                self._ask("経路の切替", fn, c.route_group, "gui")
         if changed:
-            close = getattr(self.planner, "close", None)
-            if close is not None:
-                self._ask("planner の終了", close)   # 経路計算のワーカーを残さない
+            if self.planner is not None:
+                self._ask("planner の終了", self.planner.close)   # 経路計算のワーカーを残さない
             self.planner = None
             self._ctrl_error = ""
             # 作れなければ「モードなし」と同じ（走らない）。理由は `_ctrl_error` に残る
@@ -326,25 +315,47 @@ class PlanningNode:
             if m is not None:
                 self._apply_e2e_model(m)
         if self.planner is not None:
-            # 解除だけなら、持っていれば `on_disengage`（slam2d 系は地図作成中の地図を残す）
-            on_disengage = getattr(self.planner, "on_disengage", None)
+            # 解除だけなら `on_disengage`（slam2d 系は地図作成中の地図を残す。既定は `reset()`）。
+            # 上書きしている planner だけ、走行中の解除で後処理を止まるまで遅らせる
             if c.engaged and self._release_pending and not changed:
                 # 止まりきる前に入れ直した。後処理（地図の読み直し）をせず、そのまま走り続ける
                 self._end_release(run_disengage=False)
-            elif released and not changed and on_disengage is not None:
+            elif released and not changed and type(self.planner).overrides("on_disengage"):
                 if not self._begin_release(c):
-                    self._ask("解除の処理", on_disengage)
+                    self._ask("解除の処理", self.planner.on_disengage)
             elif changed or released:
                 self._end_release(run_disengage=False)
                 self._ask("planner の初期化", self.planner.reset)
         else:
             self._end_release(run_disengage=False)
+        # 作り直し・初期化（`reset()`）の**後**に送る（reset で読み込んだ地図が消えないように）
+        if self.planner is not None:
+            self._apply_requests(c, load=load, hint=hint, park=park, routes=routes, route=route)
         self._params = merged_params(c.mode, c.params)
+
+    def _apply_requests(self, c: AutoCtrl, *, load: bool, hint: bool, park: bool,
+                        routes: bool, route: bool) -> None:
+        """モード切替の後の planner に送る要求（`_apply_ctrl` の B-5 のコメント）。"""
+        pl = self.planner
+        if load:
+            self._ask("地図の読み込み", pl.request_load, c.race_map)
+            self._last_map_seq = -1
+            if not self.quiet:
+                _log.info(f"地図を読み込み（GUI）: {c.race_map}")
+        if hint:
+            self._ask("自己位置のヒント", pl.request_locate_hint, c.loc_hint_x, c.loc_hint_y)
+        if park:
+            self._ask("駐車目標の設定", pl.request_park_target, c.park_x, c.park_y, c.park_yaw)
+        # 経由点エディタの保存・走行中の経路グループ切替（`slam2d_route` だけが実装している）
+        if routes:
+            self._ask("経路の設定の保存", pl.request_routes, c.routes_json)
+        if route:
+            self._ask("経路の切替", pl.request_route, c.route_group, "gui")
 
     def _begin_release(self, c: AutoCtrl) -> bool:
         """走行中の解除なら、後処理（`on_disengage`）を止まるまで遅らせる。遅らせたら True。
 
-        planner が `release_stop_decel(params)` を持ち、値を返せば（slam2d 系の RACE で経路を追っている）、
+        planner の `release_stop_decel(params)` が値を返せば（slam2d 系の RACE で経路を追っている）、
         待つ間は経路に沿って舵を取りながら、その減速度で止める（`_cmd_from`）。★解除の受け渡しが舵を固定した
         まま最大制動すると、後輪だけの制動で 3.8〜4.0m/s からスピンして壁に当たった（2026-11-08 の試走、
         5 本中 3 本。ヨーレート −1.5rad/s）。
@@ -356,10 +367,9 @@ class PlanningNode:
         self._release_pending = True
         self._release_t0_ns = time.monotonic_ns()
         self._release_decel = 0.0
-        fn = getattr(self.planner, "release_stop_decel", None)
-        if fn is not None and speed >= RELEASE_STOP_MIN_M_S and self.state.ready:
+        if speed >= RELEASE_STOP_MIN_M_S and self.state.ready:
             try:
-                d = fn(merged_params(c.mode, c.params))
+                d = self.planner.release_stop_decel(merged_params(c.mode, c.params))
             except Exception as e:                  # noqa: BLE001  使えなければ従来の受け渡し
                 _log.info(f"{self.planner.name} の release_stop_decel() が例外: {e}")
                 d = None
@@ -373,9 +383,7 @@ class PlanningNode:
         self._release_pending = False
         self._release_decel = 0.0
         if run_disengage and self.planner is not None:
-            fn = getattr(self.planner, "on_disengage", None)
-            if fn is not None:
-                self._ask("解除の処理", fn)
+            self._ask("解除の処理", self.planner.on_disengage)
 
     def _update_release(self, now_ns: int) -> None:
         """解除の後処理を待っている間、止まった・待ちすぎたら後処理する。"""
@@ -396,32 +404,38 @@ class PlanningNode:
     def _apply_route_select(self, m) -> None:
         """信号認識（`route/select`）の切替要求。**`(value, event_id)` が変わったときだけ**
         （`RouteSelect` の docstring 参照。同じ値を繰り返し流されても1回だけ効かせる）。
+
+        **起動後の最初の1通は起動前の出来事**として読むだけにする（`auto/ctrl` の `_ctrl_seen` と同じ作法）。
+        走行中にこのノードが起動し直すと、`route/select` は最後の値を流し続けているので、そのまま
+        受けると古い信号で経路をもう一度切り替える。
         """
         key = (m.value, m.event_id)
+        if not self._route_select_seen:
+            self._route_select_seen = True
+            self._last_route_select = key
+            return
         if not m.value or key == self._last_route_select:
             return
         self._last_route_select = key
-        fn = getattr(self.planner, "request_signal", None)
-        if fn is not None:
-            try:
-                fn(m.value, m.source or "signal")
-            except Exception as e:                  # noqa: BLE001  信号1つでノードを落とさない
-                _log.info(f"経路の切替（信号）で例外: {e}")
-                return
-            if not self.quiet:
-                _log.info(f"経路の切替要求（{m.source or 'signal'}）: {m.value}")
+        if self.planner is None:
+            return
+        try:
+            self.planner.request_signal(m.value, m.source or "signal")
+        except Exception as e:                      # noqa: BLE001  信号1つでノードを落とさない
+            _log.info(f"経路の切替（信号）で例外: {e}")
+            return
+        if not self.quiet:
+            _log.info(f"経路の切替要求（{m.source or 'signal'}）: {m.value}")
 
     def _apply_e2e_model(self, m) -> None:
-        """`e2e/model`（GUIが選んだモデル名）を、対応できる planner にだけ伝える。
+        """`e2e/model`（GUIが選んだモデル名）を planner に伝える（`Planner.reload_if_changed`）。
 
         `raspi/auto/` は「新しい planner を足してもこのファイルは触らない」設計
-        なので、`E2ELidar` をここで import して特別扱いしない。**`reload_if_changed`
-        という名前のメソッドを持っていれば使う**ダックタイピングで済ませる
-        （今のところ実装しているのは `E2ELidar` だけ）。
+        なので、`E2ELidar` をここで import して特別扱いしない。モデルを持たない planner は
+        基底の何もしない実装（今のところ実装しているのは `E2ELidar` だけ）。
         """
-        reload_fn = getattr(self.planner, "reload_if_changed", None)
-        if reload_fn is not None:
-            self._ask("モデルの切替", reload_fn, m.name)
+        if self.planner is not None:
+            self._ask("モデルの切替", self.planner.reload_if_changed, m.name)
 
     # ── 計画 ──
 
@@ -449,15 +463,12 @@ class PlanningNode:
             # 孤立して前の周にも無い点・強度の低い点（日光・反射のノイズ）を捨てる。★障害物の判定は、近い物を
             # 2 周期の確認を待たずに扱うので、車のすぐ脇に出たノイズで止まった（2026-11-08 の試走、ヘアピン）
             scan = self._scan_filter.apply(scan, vs)
-        # **`plan()` は engaged を知らない**（`Planner` の共通契約に含めていない
-        # ——全 planner に影響するので変えない）。時間で進むステップ列を持つ
-        # システム同定 planner（`raspi/auto/sysid_*.py`）だけがこれを必要とする
-        # ので、`_apply_e2e_model` の `reload_if_changed` と同じダックタイピング
-        # で「持っていれば呼ぶ」形にする（試験開始前に勝手に進む・
-        # 中止しても止まらないという不具合の修正）
-        set_engaged_fn = getattr(self.planner, "set_engaged", None)
-        if set_engaged_fn is not None:
-            self._ask("engage の通知", set_engaged_fn, self.ctrl.engaged or self._release_stop)
+        # **`plan()` は engaged を知らない**（`plan()` の引数に含めていない——全 planner に影響する
+        # ので変えない）。時間で進む試験（`raspi/auto/calib_*.py`）などは直前の `set_engaged` で知る
+        # （試験開始前に勝手に進む・中止しても止まらないという不具合の修正）。
+        # **毎周期の通知なので、通っても要求の失敗表示は消さない**（clear=False。レビュー B-7）
+        self._ask("engage の通知", self.planner.set_engaged, self.ctrl.engaged or self._release_stop,
+                  clear=False)
         t_plan = time.perf_counter()
         try:
             st = self.planner.plan(scan, vs, self._params, dt)
@@ -490,25 +501,30 @@ class PlanningNode:
         return True
 
     def _tick(self) -> None:
-        """点群の合間に、planner が持っていれば追従だけを計算し直す（`tick`、ダックタイピング）。
+        """点群の合間に、追従だけを計算し直す（`Planner.tick`。既定は None で何もしない）。
 
         `plan()` は新しい周が来たとき（10Hz）しか走らない。その間も 50Hz で `auto/cmd` を
         送っているが、中身は同じ値の繰り返しだった——3m/s では次の周までに 30cm 進む。
         planner が「経路を追っているだけ」と判断した周期に限り、舵と速度を今の車両状態で
         更新する（判断そのもの——止まる・避ける——は `plan()` のまま）。
         """
-        fn = getattr(self.planner, "tick", None)
         st = self.state
-        if fn is None or not st.ready or st.brake:
+        if self.planner is None or not st.ready or st.brake:
             return
         try:
-            out = fn(self.sub.latest.get(TOPIC_VEHICLE_STATE))
+            out = self.planner.tick(self.sub.latest.get(TOPIC_VEHICLE_STATE))
         except Exception as e:                      # noqa: BLE001  直前の判断のまま送る
             _log.info(f"{self.planner.name} の tick() が例外: {e}")
             return
         if out is None:
             return
         steer, speed, ramp = out
+        # 有限でない値が1つでもあれば、この周期は直前の `plan()` の判断のまま送る（レビュー B-9。
+        # 舵・速度は `_cmd_from` が制動に読み替えるが、ランプ（`accel_limit`）は見ていなかった）
+        vals = [v for v in (steer, speed) if v is not None] + ([ramp] if speed is not None else [])
+        if not all(math.isfinite(float(v)) for v in vals):
+            _log.info(f"{self.planner.name} の tick() が有限でない値を返した: {out}")
+            return
         if steer is not None:
             st.target_steer = st.heading = float(steer)
         if speed is not None:
@@ -585,8 +601,10 @@ class PlanningNode:
         # **NaN/Inf を出す planner がいたら「分からない」と同じ扱いにする**（issue #1）。
         # `e2e_lidar` 以外の planner は出力の isfinite チェックを持たない。
         # `command_from_cmd`/`_merge_auto` にも同じ検査があるが（多層防御）、
-        # ここで落とせば `st.reason` に理由を残せる
-        if not (math.isfinite(st.target_speed) and math.isfinite(st.target_steer)):
+        # ここで落とせば `st.reason` に理由を残せる。速度のランプ（`accel_limit`）・制動トルクも
+        # 指令に載るので同じに見る（レビュー B-9）
+        if not all(math.isfinite(v) for v in (st.target_speed, st.target_steer,
+                                              st.accel_limit, st.brake_torque)):
             st.ready = False
             # `self.state` を書き換えるので、毎周期付け足して伸び続けないように一度だけ付ける
             if "出力がNaN/Inf" not in st.reason:
@@ -645,8 +663,8 @@ class PlanningNode:
         保つ（`_cmd_from`）ので、ここで一括して戻す。**システム同定の planner は対象外**（止まった
         まま舵を掛ける試験がある）。発進の指令（制動でも目標速度 0 でもない）は触らない。
         """
-        if (not self.ctrl.engaged or getattr(self.planner, "category", "drive") != "drive"
-                or getattr(self.planner, "handles_standstill_steer", False)):
+        if (not self.ctrl.engaged or self.planner is None or self.planner.category != "drive"
+                or self.planner.handles_standstill_steer):
             self._still.reset()
             self._still_t_ns = 0
             return cmd
@@ -710,13 +728,11 @@ class PlanningNode:
                     self._apply_route_select(msg)
                 elif topic == TOPIC_VEHICLE_STATE:
                     # SLAM 系の planner は、点ごとの脱スキューのために
-                    # **`plan()`の周期(10Hz)ではなく届いた順の全サンプル**が要る。
-                    # `set_engaged`/`reload_if_changed`と同じダックタイピングで
-                    # 「持っていれば渡す」（持たない planner には無関係）
-                    fn = getattr(self.planner, "on_vehicle_state", None)
-                    if fn is not None:
+                    # **`plan()`の周期(10Hz)ではなく届いた順の全サンプル**が要る
+                    # （使わない planner は基底の何もしない実装）
+                    if self.planner is not None:
                         try:
-                            fn(msg)
+                            self.planner.on_vehicle_state(msg)
                         except Exception as e:      # noqa: BLE001  planner のバグでノードを落とさない
                             _log.info(f"{self.planner.name} の on_vehicle_state() が例外: {e}")
 
@@ -763,6 +779,20 @@ class PlanningNode:
         self.pub.close()
 
 
+def _preload_onnxruntime() -> None:
+    """`onnxruntime` を起動時に読んでおく（入っていなければ何もしない）。
+
+    `raspi/core/onnx_session.py` は呼ばれたときに import する。そのままだと GUI で `e2e_lidar` のモデルを
+    初めて選んだ瞬間に、このノードの単一スレッドのループの中で import が走る。Mac で約 100ms
+    （2回目以降のモデルの読み込みは約 4ms）で、Pi 5 では 2〜3 倍になり、`auto/cmd`・hb の途絶を
+    受け側が最大制動に読み替える 200ms（`auto_cmd_stale_ms`）を超えうる（2026-12-08 のレビュー P-1）。
+    """
+    try:
+        import onnxruntime  # noqa: F401
+    except ImportError:
+        pass
+
+
 def main() -> int:
     setup_logging("planning")
     ap = argparse.ArgumentParser(description=__doc__,
@@ -778,6 +808,7 @@ def main() -> int:
               file=sys.stderr)
         return 2
 
+    _preload_onnxruntime()
     pub = Publisher("planning")
     topics = {TOPIC_AUTO_CTRL: LATEST, TOPIC_E2E_MODEL: LATEST, TOPIC_ROUTE_SELECT: LATEST}
     topics.update({t: LATEST for t in input_topics()})

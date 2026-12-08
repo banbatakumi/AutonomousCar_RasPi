@@ -243,3 +243,133 @@ class TestDisturbanceObserver(unittest.TestCase):
             mpc.follow(path, (1.0, 0.0, 0.0), 2.0, 0.0, cfg, now=k * 0.02)
             del path, xy
         self.assertEqual((mpc.slip, mpc.dkappa), (0.0, 0.0))
+
+
+class TestDisturbanceObserverNaN(unittest.TestCase):
+    """B-6: 外乱オブザーバに NaN が1回入っても、推定が上限値（`max(-M, min(M, nan))` は +M）に張り付かない。"""
+
+    def _run(self, bad_at, field):
+        path = straight(30.0)
+        cfg = MPCConfig()
+        mpc = MPCFollower()
+        x, y, yaw, steer, v, dt = 0.0, 0.02, 0.0, 0.0, 2.0, 0.02
+        for k in range(int(3.0 / dt)):
+            s_in, v_in, pose = steer, v, (x, y, yaw)
+            if k == bad_at:
+                if field == "steer":
+                    s_in = float("nan")
+                elif field == "speed":
+                    v_in = float("nan")
+                else:
+                    pose = (x, float("nan"), yaw)
+            try:
+                pp = mpc.follow(path, pose, v_in, s_in, cfg, now=k * dt)
+            except ValueError:
+                pp = None                           # 車速の NaN は注視点の計算で例外（planner が制動に読み替える）
+            if pp is not None and math.isfinite(pp.steer):
+                steer = pp.steer
+            x += v * math.cos(yaw) * dt
+            y += v * math.sin(yaw) * dt
+            yaw += v / L * math.tan(steer) * dt
+        return mpc
+
+    def test_nan_input_does_not_pin_the_estimate(self):
+        from raspi.nav.mpc import DKAPPA_MAX, SLIP_MAX
+        for field in ("steer", "speed", "pose"):
+            mpc = self._run(50, field)
+            self.assertTrue(math.isfinite(mpc.slip) and math.isfinite(mpc.dkappa), field)
+            self.assertLess(abs(mpc.dkappa), 0.5 * DKAPPA_MAX, field)
+            self.assertLess(abs(mpc.slip), 0.5 * SLIP_MAX, field)
+
+    def test_one_nan_does_not_keep_the_car_turning(self):
+        """★舵・姿勢の NaN 1回で、指令の履歴が NaN に汚れて舵の上限を出し続けていた（調査で見つけた）。
+        NaN の周期は NaN（planning_node が制動に読み替える）か有限の舵で、その後は経路に戻る。"""
+        for field in ("steer", "pose"):
+            path = straight(30.0)
+            cfg = MPCConfig()
+            mpc = MPCFollower()
+            x, y, yaw, steer, v, dt = 0.0, 0.02, 0.0, 0.0, 2.0, 0.02
+            for k in range(int(3.0 / dt)):
+                s_in, pose = steer, (x, y, yaw)
+                if k == 50:
+                    s_in, pose = (float("nan"), pose) if field == "steer" else (s_in, (x, float("nan"), yaw))
+                pp = mpc.follow(path, pose, v, s_in, cfg, now=k * dt)
+                if k == 50:
+                    self.assertFalse(math.isfinite(pp.steer) and abs(pp.steer) > 0.3, field)
+                if math.isfinite(pp.steer):
+                    steer = pp.steer
+                x += v * math.cos(yaw) * dt
+                y += v * math.sin(yaw) * dt
+                yaw += v / L * math.tan(steer) * dt
+            self.assertLess(abs(y), 0.02, field)
+
+    def test_non_finite_estimate_is_reset_to_zero(self):
+        mpc = MPCFollower()
+        mpc.slip, mpc.dkappa = float("nan"), float("inf")
+        path = straight(30.0)
+        with self.assertLogs("surge.nav", level="WARNING"):
+            mpc.follow(path, (1.0, 0.0, 0.0), 2.0, 0.0, MPCConfig(), now=0.0)
+        self.assertEqual((mpc.slip, mpc.dkappa), (0.0, 0.0))
+
+
+class TestTrackMatchesFollow(unittest.TestCase):
+    """P-5: MPC は Pure Pursuit を丸ごと回さず `track()` だけを使う。添字・横偏差・速度・残りは
+    `follow()` と同じ値、MPC が解けないときの舵は `follow()` の舵と同じであること。"""
+
+    def test_track_and_steer_reproduce_follow(self):
+        import random
+
+        from raspi.nav.purepursuit import PursuitConfig, follow, pursuit_of, steer_of, track
+        rng = random.Random(0)
+        for path in (_line(stadium(r=1.0, straight=4.0)), straight(10.0)):
+            for ff, prev in ((0.0, None), (0.7, 0.4)):
+                cfg = PursuitConfig(ff_gain=ff, speed_preview_s=prev,
+                                    steer_map=SteerMap(gain=1.03, cubic=-0.2, understeer=0.002))
+                for _ in range(200):
+                    j = rng.randrange(len(path))
+                    pose = (path.xy[j, 0] + rng.uniform(-0.3, 0.3), path.xy[j, 1] + rng.uniform(-0.3, 0.3),
+                            rng.uniform(-math.pi, math.pi))
+                    v, st, hint = rng.uniform(0, 4), rng.uniform(-0.4, 0.4), rng.choice([-1, j])
+                    tr = track(path, pose, v, st, cfg, hint=hint)
+                    self.assertEqual(pursuit_of(tr, steer_of(path, tr, v, cfg)),
+                                     follow(path, pose, v, st, cfg, hint=hint))
+
+    def test_mpc_reports_the_pure_pursuit_index_and_speed(self):
+        from raspi.nav.purepursuit import PursuitConfig, follow
+        path = _line(stadium(r=1.0, straight=4.0), v=1.7)
+        cfg = MPCConfig(speed_preview_s=0.3)
+        pcfg = PursuitConfig(wheelbase=cfg.wheelbase, max_steer=cfg.max_steer, delay_s=cfg.delay_s,
+                             speed_preview_s=cfg.speed_preview_s, steer_map=cfg.steer_map)
+        mpc = MPCFollower()
+        for k, yaw in enumerate((0.05, 0.1, 1.5)):          # 最後は向きのずれが範囲外 → Pure Pursuit の舵
+            pose = (1.0, -0.95, yaw)
+            got = mpc.follow(path, pose, 2.0, 0.02, cfg, hint=10, now=k * 0.02)
+            pp = follow(path, pose, 2.0, 0.02, pcfg, hint=10)
+            self.assertEqual((got.index, got.cross_track, got.speed, got.remaining),
+                             (pp.index, pp.cross_track, pp.speed, pp.remaining))
+        self.assertTrue(mpc.fallback)
+        self.assertEqual(got, pp)
+
+
+class TestDisturbanceObserverScanCorrection(unittest.TestCase):
+    """横すべりは、点群で直した姿勢の跳びにしか現れない（推測航法は車体の向きに進む）。`plan()` と `tick()` が
+    同じ時刻に呼ぶと、以前はその跳びが「時間差 0」で毎回捨てられ、推定が 0 のまま動かなかった
+    （toyota2・slam2d_route の sim.bench、2026-12-08。直してラップ平均 9.8 → 8.0s）。"""
+
+    def test_slip_seen_only_through_scan_corrections_is_estimated(self):
+        beta, v, dt = 0.04, 2.0, 0.02
+        path = straight(40.0)
+        cfg = MPCConfig()
+        mpc = MPCFollower()
+        x_true = y_true = 0.0
+        x_dr, y_dr = 0.0, 0.0                       # 推測航法（向きに進むだけ。横すべりを知らない）
+        for k in range(int(6.0 / dt)):
+            now = k * dt
+            x_true += v * dt
+            y_true += v * beta * dt
+            x_dr += v * dt
+            mpc._observe(path, (x_dr, y_dr, 0.0), v, 0.0, cfg, now, -1)        # tick（推測航法）
+            if k % 5 == 0:                                                      # 点群が来た: 姿勢を直す
+                x_dr, y_dr = x_true, y_true
+                mpc._observe(path, (x_dr, y_dr, 0.0), v, 0.0, cfg, now, -1)    # plan（同じ時刻）
+        self.assertAlmostEqual(mpc.slip, beta, delta=0.01)

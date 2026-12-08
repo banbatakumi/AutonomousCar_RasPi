@@ -85,8 +85,8 @@ def catalog() -> list[dict]:
             "stats": list(cls.stats),
             #: 地図パネル・地図ライブラリを出すか（SLAM 地図を持つ planner）、
             #: 経由点エディタと経路切替ボタンを出すか（`slam2d_route`）
-            "map_ui": bool(getattr(cls, "map_ui", False)),
-            "routes_ui": bool(getattr(cls, "routes_ui", False)),
+            "map_ui": bool(cls.map_ui),
+            "routes_ui": bool(cls.routes_ui),
         }
         for cls in PLANNERS.values() if cls.listed
     ]

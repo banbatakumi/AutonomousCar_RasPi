@@ -36,6 +36,7 @@ from slam2d.core.localize import GlobalLocalizer, LocalizeConfig
 from slam2d.core.locscore import LocateScorer
 from slam2d.core.types import Pose2D
 
+from ..core.log import get_logger
 from ..core.vehicle import Vehicle
 from ..msgs.types import AutoMap, AutoState, Scan, VehicleState
 from ..nav import avoid as av_mod
@@ -46,6 +47,7 @@ from ..nav import obstacles as obs_mod
 from ..nav import overtake as ot_mod
 from ..nav import raceline as rl_mod
 from ..nav.grid import pack_trinary
+from ..nav.delay import cmd_delay, cmd_latency, ref_lead, steer_delay
 from ..nav.mpc import MPCConfig, MPCFollower, steer_rate_for
 from ..nav.purepursuit import PursuitConfig, follow, nearest_index
 from ..nav import speedctl
@@ -532,7 +534,12 @@ def fixed_defaults(vehicle) -> tuple[float, float, float]:
 
 def _manual(p: dict[str, float], key: str, fallback: float, i: int) -> float:
     """手で決めた上限。無い・既定値のまま（GUI で動かしていない）なら、この車の同定値から出した `fallback`
-    （既定値は読み込んだ時点の `config/vehicle.toml` から作るので、シムやテストの別の車では同定値の方が正しい）。"""
+    （既定値は読み込んだ時点の `config/vehicle.toml` から作るので、シムやテストの別の車では同定値の方が正しい）。
+
+    ★ **暗黙の規則: 「手で選んだ」かどうかを、値が項目の既定値（`_FIXED_DEFAULTS[i]`）と一致するかで見分けて
+    いる。** そのため既定値と同じ値（＝この起動時の同定値 × 割合）を手で選ぶことはできない（選んでも
+    「動かしていない」と読まれ、別の車・同定値を変えた後では `fallback` になる）。0 以下も「無い」と同じ。
+    明示の印（「手で決める」の切替）を足すと GUI の設定が1つ増えるので、今はこの規則のままにしている。"""
     v = p.get(key)
     if v is None or v <= 0.0 or abs(float(v) - _FIXED_DEFAULTS[i]) < 1e-9:
         return fallback
@@ -549,11 +556,6 @@ def wall_margins(p: dict[str, float]) -> tuple[float, float]:
     """壁からの余裕 `(カーブの内側, 外側)` [m]（`line_margin`・`line_margin_out`。外側が無ければ内側と同じ）。"""
     m_in = float(p.get("line_margin", _LINE_MARGIN_DEFAULT))
     return m_in, float(p.get("line_margin_out", m_in))
-
-
-def cmd_latency(vehicle) -> float:
-    """指令を決めてから STM32 が受理するまでの遅れ [s]（同定の遅延試験の値。未同定なら 0.02）。"""
-    return vehicle.control_latency_s if vehicle.control_latency_s > 1e-4 else 0.02
 
 
 def speed_key(p: dict[str, float]) -> tuple:
@@ -671,26 +673,17 @@ _SPEED_PREVIEW_S = 0.1
 def pursuit_config(p: dict[str, float], vehicle) -> PursuitConfig:
     return PursuitConfig(
         wheelbase=vehicle.wheelbase, max_steer=vehicle.max_steer,
-        lookahead_k=_LOOK_K, lookahead_min=_LOOK_MIN, delay_s=steer_delay(p, vehicle),
+        lookahead_k=_LOOK_K, lookahead_min=_LOOK_MIN, delay_s=steer_delay(vehicle),
         speed_preview_s=_SPEED_PREVIEW_S, ff_gain=_STEER_FF,
         steer_map=vehicle.steer_map)
 
 
-def steer_delay(p: dict[str, float], vehicle) -> float:
-    """舵の遅延補償の時間 [s] = 同定した舵・ヨーの遅れ ＋ 指令が届くまで（どれも同定値）。
-
-    追従に使う姿勢は車速とジャイロで「今」へ進めてある（`Slam2dNav.pose_now`）ので、
-    姿勢の古さの手当ては要らず、指令を出してから曲率に効くまでの遅れだけを見込む。
-    """
-    return max(0.0, vehicle.steer_delay_s + cmd_latency(vehicle))
-
-
 def mpc_config(p: dict[str, float], vehicle) -> MPCConfig:
-    """遅延補償は Pure Pursuit と同じ `steer_delay`（どちらも「今」へ進めた姿勢を使うので、見込む遅れは同じ）。"""
+    """遅延補償は Pure Pursuit と同じ `nav.delay.steer_delay`（どちらも「今」へ進めた姿勢を使うので、見込む遅れは同じ）。"""
     return MPCConfig(
         wheelbase=vehicle.wheelbase, max_steer=vehicle.max_steer,
         steer_rate=steer_rate_for(vehicle.cmd_steer_rate_limit_rad_s),
-        delay_s=steer_delay(p, vehicle),
+        delay_s=steer_delay(vehicle),
         steer_map=vehicle.steer_map, servo_gain=vehicle.steer_servo_gain,
         speed_preview_s=_SPEED_PREVIEW_S)
 
@@ -710,6 +703,8 @@ def mpc_config(p: dict[str, float], vehicle) -> MPCConfig:
 #     並び、止まれる速度まで減速しながら待つ羽目になる（`submit_job(urgent=True)`）
 _WORKERS: dict[bool, Executor] = {}
 
+_log = get_logger("slam2d_raceline")
+
 
 def _worker_init() -> None:
     try:
@@ -725,17 +720,30 @@ def _shutdown_worker(urgent: bool | None = None) -> None:
             w.shutdown(wait=False, cancel_futures=True)
 
 
-def kill_worker(urgent: bool) -> None:
-    """ワーカーを走っている計算ごと止める（次に投げたときに作り直す）。
+def kill_worker(urgent: bool) -> bool:
+    """ワーカーを走っている計算ごと止める（次に投げたときに作り直す）。止められたら True。
 
     `Future.cancel()` は始まっていない計算しか取り消せない。走っている計算を捨てただけだとワーカーは
     それを最後まで回し続け、次に投げた計算がその後ろに並ぶ（実機で地図を読み直すたびに、経路が
     できるまで 36〜48 秒待った。`surge_20261031_062217`）。
+
+    同じワーカーの列に並んでいた別の計算も取り消される（結果を待っている側には `CancelledError`。
+    どの持ち主も `result()` の例外を「作れなかった」として扱う）。
+
+    プロセスを止める公開の口は 3.14 の `ProcessPoolExecutor.terminate_workers` から。それより前は
+    私的属性 `_processes` を見て止める。どちらも無い（スレッドのワーカー・内部の形が変わった）なら
+    止められないので、計算は最後まで回る（ログに出す）。
     """
     w = _WORKERS.pop(urgent, None)
     if w is None:
-        return
-    # ★ 公開の API でプロセスを止める口は 3.14 の `terminate_workers` まで無い
+        return True
+    terminate = getattr(w, "terminate_workers", None)
+    if terminate is not None:
+        try:
+            terminate()
+            return True
+        except Exception as e:                      # noqa: BLE001  下の方法で試す
+            _log.warning(f"terminate_workers が失敗（{e}）。プロセスを直接止める")
     procs = list((getattr(w, "_processes", None) or {}).values())
     w.shutdown(wait=False, cancel_futures=True)
     for pr in procs:
@@ -743,6 +751,11 @@ def kill_worker(urgent: bool) -> None:
             pr.terminate()
         except Exception:                           # noqa: BLE001  既に終わっている
             pass
+    if isinstance(w, ProcessPoolExecutor) and not hasattr(w, "_processes"):
+        _log.warning("ワーカーのプロセスを止める口が見つからない（Python の内部が変わった）。"
+                     "走っている計算は最後まで回る")
+        return False
+    return not isinstance(w, ThreadPoolExecutor)
 
 
 def worker_pool(urgent: bool = False) -> Executor:
@@ -773,6 +786,13 @@ def submit_job(fn, *args, urgent: bool = False, **kwargs):
         _shutdown_worker(urgent)
         return worker_pool(urgent).submit(fn, *args, **kwargs)
 
+
+#: 学習の門（`_grip_gate`）を `plan()` が最後に決めてからこれ以上経ったら、計画が止まっている（点群が来ない・
+#: 計画が詰まっている）とみなして学習に標本を入れない [ns]。点群 10Hz の 3 周期ぶん（`_grip_observe`）
+_GRIP_GATE_STALE_NS = 300_000_000
+
+#: 急ぎのワーカー（`submit_job(urgent=True)`）に投げる計算の属性名（`_drop_job` が止めるワーカーを選ぶ）
+_URGENT_JOBS = frozenset({"_stop_job"})
 
 #: 自己位置のヒント（地図のクリック）を有効とみなす時間 [s]
 _LOC_HINT_TTL_S = 120.0
@@ -1455,12 +1475,15 @@ class Slam2dRaceLine(Planner):
         return self.phase not in MOVING_PHASES
 
     def _drop_job(self, name: str) -> None:
-        """ワーカーの計算の結果を捨てる。まだ始まっていなければ取り消す（ワーカーは1本なので、
-        古い計算が列に残っていると新しい計算がそのぶん待たされる）。"""
+        """ワーカーの計算の結果を捨てる。まだ始まっていなければ取り消し、**走っていればワーカーごと止める**
+        （`kill_worker`）。ワーカーは1本なので、古い計算が列に残っていても走り続けていても、新しい計算が
+        そのぶん待たされる（2026-12-08 のレビュー B-8: 以前は `cancel()` だけで、ライン計算中に地図を
+        読み直すと古い計算が十数秒ワーカーをふさいだ。止めていたのは `Slam2dRoute._abort_job` だけ）。"""
         job = getattr(self, name, None)
-        if job is not None:
-            job.cancel()
         setattr(self, name, None)
+        if job is not None and not job.done() and not job.cancel():
+            if not kill_worker(name in _URGENT_JOBS):
+                _log.info(f"走っている計算（{name}）を止められない。終わるまでワーカーが使われる")
 
     def _poll_line(self) -> None:
         """地図の読み込みで引き直したラインができていれば差し替える（`request_load`）。"""
@@ -1750,15 +1773,12 @@ class Slam2dRaceLine(Planner):
                          vs.speed, a_room)
 
     def _cmd_delay(self) -> float:
-        """指令を決めてから STM32 が受理するまでの時間 [s]: 次の指令までの半周期（`CMD_HZ`）＋
-        通信（同定の遅延試験）。"""
-        return 0.5 / CMD_HZ + cmd_latency(self.vehicle)
+        """指令を決めてから STM32 が受理するまでの時間 [s]（`nav.delay.cmd_delay`）。"""
+        return cmd_delay(self.vehicle, CMD_HZ)
 
     def _ref_lead(self) -> float:
-        """指令を決めてからフィードフォワードのトルクに効くまでの時間 [s]: `_cmd_delay` ＋STM32 が
-        目標車速の傾きに掛けるローパスの時定数（`Vehicle.speed_ff_filter_s`）。どれも実測か既知の
-        定数で、合わせ込む係数は無い。"""
-        return self._cmd_delay() + self.vehicle.speed_ff_filter_s
+        """指令を決めてからフィードフォワードのトルクに効くまでの時間 [s]（`nav.delay.ref_lead`）。"""
+        return ref_lead(self.vehicle, CMD_HZ)
 
     # ── EXPLORE ──
 
@@ -3795,7 +3815,7 @@ class Slam2dRaceLine(Planner):
         """車両状態 1 つぶんを学習へ渡す（100Hz）。姿勢は車速とジャイロで今へ進めたもの。"""
         t = int(vs.t_capture)
         gate = self._grip_gate
-        if not gate and t - self._grip_gate_t > 300_000_000:
+        if not gate and t - self._grip_gate_t > _GRIP_GATE_STALE_NS:
             gate = "計画が止まっている"
         g = self._grip
         x, y, _ = self.slam.pose_now(vs)
@@ -3933,7 +3953,8 @@ class Slam2dRaceLine(Planner):
         return False
 
     def close(self) -> None:
-        """この planner が投げた計算を捨てる（プロセスは使い回すので止めない）。"""
+        """この planner が投げた計算を捨てる。走っている計算はワーカーごと止める（`_drop_job`。
+        止めなければプロセスは使い回す）。"""
         # `_job`・`_stop_job` は `slam2d_route`
         for name in ("_line_job", "_build_job", "_job", "_stop_job"):
             self._drop_job(name)

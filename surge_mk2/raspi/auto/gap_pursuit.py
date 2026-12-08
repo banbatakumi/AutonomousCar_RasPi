@@ -81,8 +81,7 @@ import math
 from ..core.vehicle import Vehicle
 from ..msgs.types import AutoState, Scan, VehicleState
 from ..nav.purepursuit import steer_for_target
-from .base import (ParamSpec, Planner, blind_reason, extend_disparity, min_filter,
-                   scan_window)
+from .base import ParamSpec, Planner, best_band, extend_disparity, gap_input
 
 __all__ = ["DisparityPursuit"]
 
@@ -171,38 +170,11 @@ class DisparityPursuit(Planner):
         # `extend_disparity` の安全半幅にも使うので、狙点を決める前に確定させる
         v_now = vs.speed if vs is not None else 0.0
 
-        max_range = p["max_range"]
-
-        # ── 視野の切り出しと前処理（`base.scan_window`）──
-        w = scan_window(scan, p["fov_deg"], max_range)
-        degs, measured = w.degs, w.measured
-        st.valid_ratio = w.valid_ratio
-
-        if w.seen_ratio < MIN_SEEN_RATIO:
-            st.reason = (f"点群の欠測が多すぎる（視野の {w.seen_ratio * 100:.0f}% しか"
-                         f"受信できていない）")
+        # ── 視野の切り出しと前処理・最近傍・正面の余裕（`base.gap_input`）──
+        g = gap_input(scan, p, st, MIN_SEEN_RATIO)
+        if g is None:
             return st                      # ready=False のまま返す ＝ 制動
-        blind = blind_reason(w)
-        if blind:
-            st.reason = blind
-            return st                      # 測距不能を「空き」と読んで走らない（`base.blind_reason`）
-
-        # **最近傍はフィルタを掛ける前の実測点から探す**（GUI の表示用）
-        nearest = max_range
-        nearest_j = -1
-        for j, ok in enumerate(measured):
-            if ok and w.dist[j] < nearest:
-                nearest = w.dist[j]
-                nearest_j = j
-        st.nearest = nearest
-        st.nearest_deg = float(degs[nearest_j]) if nearest_j >= 0 else 0.0
-
-        usable = min_filter(list(w.dist), int(p["min_filter_deg"]))
-
-        # 正面の余裕。**段差を塗る前に測る**（事実であって進路選択の加工ではない）
-        fw = int(p["front_deg"])
-        front = [usable[j] for j, d in enumerate(degs) if abs(d) <= fw]
-        st.free_ahead = min(front) if front else 0.0
+        degs, usable, nearest = g.w.degs, g.usable, st.nearest
 
         # ── 段差を埋める（安全マージン。DEと同じ処理＋速度で半幅を伸ばす）──
         half_width = p["safety_half_width"] + p["safety_width_k"] * v_now
@@ -217,7 +189,7 @@ class DisparityPursuit(Planner):
                          f"最近傍 {nearest * 100:.0f}cm）")
             return st                      # ready=False ＝ 制動
 
-        a, b = _best_band(ext, best - TIE_M, degs, self._heading_deg)
+        a, b = best_band(ext, best - TIE_M, degs, self._heading_deg)
         j_best = (a + b) // 2
         st.ready = True
         st.gap_start_deg = float(degs[a])
@@ -260,34 +232,3 @@ class DisparityPursuit(Planner):
         st.reason = (f"{degs[j_best]:+d}° の見通し {lookahead_cap:.2f}m へ・"
                      f"曲率制限 {min(v_curve, v_max):.2f}m/s・正面 {st.free_ahead:.2f}m")
         return st
-
-
-# ── 小道具 ────────────────────────────────────────────────────────────
-
-def _best_band(r: list[float], threshold: float, degs: list[int],
-                prev_heading_deg: float = 0.0) -> tuple[int, int]:
-    """`threshold` 以上が続く区間のうち**いちばん広いもの**を返す（両端含む）。
-
-    `DisparityExtender._best_band()` の一般化。同じ広さが並んだら
-    **前回向いていた方位に一番近い方**を採る（①ヒステリシス）。
-    `prev_heading_deg=0.0`（直進中の既定）なら DisparityExtender と
-    まったく同じ「正面に近い方」に一致する。
-    """
-    best = (0, 0)
-    best_len = -1
-    best_off = 1e9
-    j = 0
-    n = len(r)
-    while j < n:
-        if r[j] < threshold:
-            j += 1
-            continue
-        k = j
-        while k + 1 < n and r[k + 1] >= threshold:
-            k += 1
-        length = k - j + 1
-        off = abs(degs[(j + k) // 2] - prev_heading_deg)
-        if length > best_len or (length == best_len and off < best_off):
-            best, best_len, best_off = (j, k), length, off
-        j = k + 1
-    return best

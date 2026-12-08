@@ -69,7 +69,7 @@ from .route_config import AUTO_KEY, ROUTE_KEYS, RouteConfig, Stop, paint_avoid
 from .slam2d_raceline import (DETOUR, DONE, GROUP_LINE, LINE_KEYS, LOCATED, PATH_STEP,
                               UNKNOWN_SHORT_NOTE,
                               Slam2dRaceLine,
-                              forward_traj, limits, line_kwargs, kill_worker, submit_job)
+                              forward_traj, limits, line_kwargs, submit_job)
 
 __all__ = ["Slam2dRoute"]
 
@@ -798,11 +798,8 @@ class Slam2dRoute(Slam2dRaceLine):
             auto_fallback=list(self._auto_wps) if self._auto_start is not None else None)
 
     def _abort_job(self) -> None:
-        """経路の計算を止めて結果を捨てる。走っていればワーカーごと止める（`kill_worker`）。"""
-        job = getattr(self, "_job", None)
-        self._job = None
-        if job is not None and not job.done() and not job.cancel():
-            kill_worker(False)
+        """経路の計算を止めて結果を捨てる。走っていればワーカーごと止める（共通の `_drop_job`）。"""
+        self._drop_job("_job")
 
     def _plan_trinary(self) -> np.ndarray:
         """経路を作るための3値地図の写し（避ける範囲を壁として塗ったもの）。"""

@@ -254,3 +254,35 @@ class TestLockSpeedCap(unittest.TestCase):
     def test_slow_enough_or_unknown_is_not_capped(self):
         self.assertIsNone(self._cap(0.56, 1.4)[1])               # もう √(a_lock/(κ+余裕)) より遅い
         self.assertIsNone(self._cap(0.56, 1.8, a_lock=None)[1])  # 学んでいない
+
+
+class TestLearnerNaN(unittest.TestCase):
+    """B-6: NaN が1回入っても K が `k_max` に張り付かない（`max(-M, min(M, nan))` は +M）。"""
+
+    def test_nan_sample_is_ignored(self):
+        """学習の途中（標本が連続している所）に NaN が1つ入っても、K は学んだ値のまま。"""
+        for field in ("steer_actual", "yaw_rate", "v", "a_x"):
+            us = _drive(0.002)
+            t = 120.0
+            for _ in range(30):                     # 履歴を今の時刻まで埋める（舵の遅れぶん）
+                us.observe(t, 2.5, 2.5 * math.tan(0.1) / (L + 0.002 * 6.25), 0.1, a_x=0.0)
+                t += 0.01
+            args = dict(t=t, v=2.5, yaw_rate=1.0, steer_actual=0.1, a_x=0.0)
+            args[field] = float("nan")
+            us.observe(**args)
+            for i in range(1, 10):                  # 舵の遅れの後にその標本が使われる所まで進める
+                us.observe(t + 0.01 * i, 2.5, 1.0, 0.1, a_x=0.0)
+            self.assertTrue(math.isfinite(us.k), field)
+            # 和が NaN に汚れると、推定がその場で凍って reset まで二度と学ばない
+            self.assertTrue(all(math.isfinite(v) for v in us._s), field)
+            self.assertAlmostEqual(us.k, 0.002, delta=0.0004, msg=field)
+
+    def test_non_finite_estimate_falls_back_to_the_prior(self):
+        us = _drive(0.002)
+        us.estimate = float("nan")
+        self.assertEqual(us.k, us.prior)
+
+    def test_nan_prior_is_zero(self):
+        us = UndersteerLearner(SteerMap(wheelbase=L))
+        us.reset(prior=float("nan"), lock_prior=float("nan"))
+        self.assertEqual((us.k, us.a_lock), (0.0, None))

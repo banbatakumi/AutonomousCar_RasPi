@@ -28,7 +28,8 @@ from raspi.auto.cam_e2e import CamE2E
 from raspi.auto.disparity_extender import DisparityExtender
 from raspi.auto.e2e_lidar import E2ELidar
 from raspi.auto.follow_the_gap import FollowTheGap
-from raspi.auto.gap_pursuit import DisparityPursuit, _best_band
+from raspi.auto.base import best_band as _best_band
+from raspi.auto.gap_pursuit import DisparityPursuit
 from raspi.auto.line_trace import LineTrace
 from raspi.auto.registry import PLANNERS, catalog, make_planner
 from raspi.msgs import AutoState, CamE2ECmd, DriveCmd, LineScan, Scan, VehicleState
@@ -697,10 +698,29 @@ class TestDisparityPursuit(unittest.TestCase):
 
     # ── ①狙点のヒステリシス ──
 
+    def test_gap_planners_share_the_same_preprocessing(self):
+        """FTG・DE・DisparityPursuit の前処理（`base.gap_input`）は共通。同じ点群・同じ設定なら
+        最近傍・正面の余裕・実測の割合が一致し、欠測の多い点群ではどれも同じ理由で止まる（VC-4）。"""
+        dist = [2.0 + math.sin(math.radians(i)) for i in range(360)]
+        dist[5] = 0.4
+        scan = Scan(dist=dist, sector_seen=[True] * 12, seq=1)
+        shared = {"fov_deg": 180, "max_range": 4.0, "min_filter_deg": 2, "front_deg": 20}
+        out = []
+        for cls in (FollowTheGap, DisparityExtender, DisparityPursuit):
+            st = cls().plan(scan, None, cls.merged(shared), 0.1)
+            out.append((st.nearest, st.nearest_deg, st.free_ahead, st.valid_ratio))
+        self.assertEqual(len(set(out)), 1, out)
+        self.assertEqual(out[0][:2], (0.4, 5.0))
+        blind = Scan(dist=[2.0] * 360, sector_seen=[False] * 10 + [True] * 2, seq=2)
+        reasons = {cls().plan(blind, None, cls.merged(shared), 0.1).reason
+                   for cls in (FollowTheGap, DisparityExtender, DisparityPursuit)}
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("欠測", reasons.pop())
+
     def test_best_band_ties_follow_the_previous_heading(self):
         """同じ広さ・同じ遠さの帯が2つ並ぶ同着は、**前回ヘディングに近い方**を採る。
 
-        `DisparityExtender._best_band()` は常に「正面に近い方」を採るが、
+        DE（`prev_heading_deg` の既定 0）は常に「正面に近い方」を採るが、
         ここでは前回どちらを向いていたかで結果が変わることを確認する
         （前回ヘディングが 0 付近なら DE と同じ挙動に自然収束する）。
         """

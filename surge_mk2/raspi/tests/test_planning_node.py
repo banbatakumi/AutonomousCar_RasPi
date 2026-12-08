@@ -7,11 +7,13 @@
 （`raspi/tests/test_auto.py` の `FakeSub` と同じ流儀）。
 """
 
+import math
 import time
 import unittest
 from unittest import mock
 
 
+from raspi.auto.base import Planner
 from raspi.auto.e2e_lidar import E2ELidar
 from raspi.auto.follow_the_gap import FollowTheGap
 from raspi.auto.registry import PLANNERS, make_planner
@@ -347,7 +349,7 @@ class TestSeqAfterTelemetryRestart(unittest.TestCase):
         self.assertEqual((node.planner.freeze_calls, node.planner.clear_calls), (2, 1))
 
 
-class _FakeRaisingRequests:
+class _FakeRaisingRequests(Planner):
     """`auto/ctrl` の要求で例外を投げる planner の身代わり。"""
 
     name = "raising"
@@ -400,7 +402,7 @@ class TestCtrlRequestSurvivesPlannerException(unittest.TestCase):
         self.assertIn("依存が無い", node._current(1).reason)
 
 
-class _FakeReloadablePlanner:
+class _FakeReloadablePlanner(Planner):
     """`reload_if_changed`を持つplannerの身代わり。呼ばれた名前を記録するだけ。"""
 
     def __init__(self) -> None:
@@ -410,7 +412,7 @@ class _FakeReloadablePlanner:
         self.calls.append(name)
 
 
-class _FakeCrashingPlanner:
+class _FakeCrashingPlanner(Planner):
     """`plan()` が常に例外を投げる身代わり（B3）。"""
 
     name = "crashing"
@@ -448,7 +450,7 @@ class TestReplanSurvivesPlannerException(unittest.TestCase):
         self.assertTrue(node.state.ready, node.state.reason)
 
 
-class _FakeFreezeClearPlanner:
+class _FakeFreezeClearPlanner(Planner):
     """`request_freeze`/`request_clear` の呼び出し記録（B4）。"""
 
     name = "freeze_clear"
@@ -681,7 +683,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class _FakeReleasePlanner:
+class _FakeReleasePlanner(Planner):
     """解除の後処理と release stop を記録する身代わり。"""
 
     name = "fake"
@@ -760,3 +762,152 @@ class TestReleaseStop(unittest.TestCase):
         node._apply_ctrl(AutoCtrl(mode="ftg", engaged=True))
         self.assertFalse(node._release_pending)
         self.assertEqual(node.planner.disengaged, 0)
+
+
+class _RecordingPlanner(Planner):
+    """要求の宛先を記録する planner（B-5）。`tag` で古い planner と新しい planner を見分ける。"""
+
+    id = "recording"
+    name = "recording"
+
+    def __init__(self, tag: str = "", log: list | None = None) -> None:
+        self.tag = tag
+        self.log = log if log is not None else []
+
+    def plan(self, scan, vs, p, dt):
+        return AutoState(ready=True, reason="走行中")
+
+    def reset(self) -> None:
+        self.log.append((self.tag, "reset"))
+
+    def request_freeze(self) -> None:
+        self.log.append((self.tag, "freeze"))
+
+    def request_clear(self) -> None:
+        self.log.append((self.tag, "clear"))
+
+    def request_clear_grip(self, name: str) -> None:
+        self.log.append((self.tag, "grip_clear"))
+
+    def request_load(self, name: str) -> None:
+        self.log.append((self.tag, "load"))
+
+    def request_locate_hint(self, x: float, y: float) -> None:
+        self.log.append((self.tag, "hint"))
+
+    def request_park_target(self, x: float, y: float, yaw: float) -> None:
+        self.log.append((self.tag, "park"))
+
+    def request_routes(self, routes_json: str) -> None:
+        self.log.append((self.tag, "routes"))
+
+    def request_route(self, group: str, source: str = "gui") -> None:
+        self.log.append((self.tag, "route"))
+
+    def close(self) -> None:
+        self.log.append((self.tag, "close"))
+
+
+class TestRequestsGoToThePlannerAfterTheSwitch(unittest.TestCase):
+    """B-5: モード切替と同じ1通の要求のうち、確定・削除は切替前、それ以外は作り直した後の planner へ。
+
+    GUI の `startSlam2dLocate` は mode と load_map を1通で送る。以前は読み込みが古い planner
+    （FTG の何もしない `request_load`）へ渡って消え、新しい slam2d は EXPLORE のまま残った。
+    """
+
+    def test_load_and_friends_reach_the_new_planner(self):
+        log: list = []
+        node = PlanningNode(pub=FakePub(), sub=FakeSub(), mode="ftg", quiet=True)
+        node.planner = _RecordingPlanner("old", log)
+        node._apply_ctrl(AutoCtrl(mode="ftg"))                    # 起動後の最初の1通
+        with mock.patch("raspi.nodes.planning_node.make_planner",
+                        side_effect=lambda m: _RecordingPlanner("new", log)):
+            node._apply_ctrl(AutoCtrl(mode="slam2d_route", freeze_seq=1, clear_seq=1,
+                                      grip_clear_seq=1, race_seq=1, race_map="m",
+                                      loc_hint_seq=1, park_seq=1, routes_seq=1, route_seq=1))
+        old = [what for tag, what in log if tag == "old"]
+        new = [what for tag, what in log if tag == "new"]
+        self.assertEqual(old, ["clear", "freeze", "grip_clear", "close"])
+        # 作り直した planner の初期化（reset）の後に要求が届く（reset で読み込みが消えない）
+        self.assertEqual(new, ["reset", "load", "hint", "park", "routes", "route"])
+
+    def test_without_mode_change_requests_still_reach_the_planner(self):
+        log: list = []
+        node = PlanningNode(pub=FakePub(), sub=FakeSub(), mode="ftg", quiet=True)
+        node.planner = _RecordingPlanner("p", log)
+        node._apply_ctrl(AutoCtrl(mode="ftg"))
+        node._apply_ctrl(AutoCtrl(mode="ftg", race_seq=1, race_map="m", route_seq=1))
+        self.assertEqual([w for _, w in log], ["load", "route"])
+
+
+class _NotifyFailsPlanner(_RecordingPlanner):
+    def set_engaged(self, engaged: bool) -> None:
+        pass
+
+
+class TestNotificationsKeepTheError(unittest.TestCase):
+    """B-7: 毎周期の通知（`set_engaged`）が通っても、要求の失敗表示を消さない。"""
+
+    def test_failed_request_survives_the_next_plans(self):
+        sub = FakeSub({TOPIC_SCAN: _scan()})
+        node = PlanningNode(pub=FakePub(), sub=sub, mode="ftg", quiet=True)
+        pl = _NotifyFailsPlanner("p")
+        pl.request_load = mock.Mock(side_effect=ValueError("壊れた地図"))
+        node.planner = pl
+        node._apply_ctrl(AutoCtrl(mode="ftg"))
+        node._apply_ctrl(AutoCtrl(mode="ftg", race_seq=1, race_map="broken"))
+        for seq in range(2, 6):                                    # 何周期回っても残る
+            sub.latest[TOPIC_SCAN] = Scan(dist=[3.0] * 360, sector_seen=[True] * 12, seq=seq)
+            node._replan(seq)
+        self.assertIn("地図の読み込みに失敗", node._current(6).reason)
+
+
+class TestFirstRouteSelectIsHistory(unittest.TestCase):
+    """B-9: `route/select` の起動後の最初の1通は起動前の出来事（`auto/ctrl` と同じ作法）。"""
+
+    def test_first_message_only_syncs(self):
+        from raspi.msgs.types import RouteSelect
+        node = PlanningNode(pub=FakePub(), sub=FakeSub(), mode="ftg", quiet=True)
+        calls = []
+        node.planner = _RecordingPlanner("p")
+        node.planner.request_signal = lambda v, s: calls.append(v)
+        node._apply_route_select(RouteSelect(value="left", event_id=7))      # 再起動前の信号
+        self.assertEqual(calls, [])
+        node._apply_route_select(RouteSelect(value="left", event_id=7))      # 同じものの再送
+        self.assertEqual(calls, [])
+        node._apply_route_select(RouteSelect(value="right", event_id=8))     # 新しい信号
+        self.assertEqual(calls, ["right"])
+
+
+class TestNonFiniteAuxOutputs(unittest.TestCase):
+    """B-9: `accel_limit`・`brake_torque` の NaN/Inf も「分からない」扱いにする。"""
+
+    def _engaged(self):
+        node = PlanningNode(pub=FakePub(), sub=FakeSub(), mode="ftg", quiet=True)
+        node._apply_ctrl(AutoCtrl(mode="ftg"))
+        node._apply_ctrl(AutoCtrl(mode="ftg", engaged=True))
+        return node
+
+    def test_nan_accel_limit_brakes(self):
+        node = self._engaged()
+        st = AutoState(ready=True, target_speed=1.0, accel_limit=float("nan"))
+        cmd = node._cmd_from(st)
+        self.assertTrue(cmd.brake)
+        self.assertFalse(st.ready)
+        self.assertTrue(math.isfinite(cmd.accel_limit))
+
+    def test_inf_brake_torque_is_not_sent(self):
+        node = self._engaged()
+        cmd = node._cmd_from(AutoState(ready=True, brake=True, brake_torque=float("inf")))
+        self.assertTrue(cmd.brake)
+        self.assertEqual(cmd.brake_torque, 0.0)            # 0 ＝ 中継側の GUI の値
+
+    def test_tick_with_nan_ramp_keeps_the_plan(self):
+        node = self._engaged()
+        pl = _RecordingPlanner("p")
+        pl.tick = lambda vs: (0.1, 1.0, float("nan"))
+        node.planner = pl
+        node.state = AutoState(ready=True, target_speed=2.0, target_steer=0.05, accel_limit=3.0)
+        node._tick()
+        self.assertEqual((node.state.target_speed, node.state.target_steer, node.state.accel_limit),
+                         (2.0, 0.05, 3.0))

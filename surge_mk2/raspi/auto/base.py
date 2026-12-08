@@ -31,8 +31,8 @@ import msgspec
 
 from ..msgs.types import TOPIC_SCAN, AutoMap, AutoState, Scan, VehicleState
 
-__all__ = ["CMD_HZ", "ParamSpec", "Planner", "ScanWindow", "StandstillSteer", "blind_reason", "min_filter", "scan_window",
-           "sector_of_deg", "wrap_deg"]
+__all__ = ["CMD_HZ", "GapInput", "ParamSpec", "Planner", "ScanWindow", "StandstillSteer", "best_band", "blind_reason",
+           "gap_input", "min_filter", "scan_window", "sector_of_deg", "wrap_deg"]
 
 #: planner の指令（`auto/cmd`）の周期 [Hz]。**ここが唯一の定義**で、planning_node が発行し、
 #: telemetry_node が STM32 への COMMAND をこの周期で中継する（ファームの `drive.h` の
@@ -97,9 +97,30 @@ def choice_param(*, choices: tuple[str, ...], **kw) -> ParamSpec:
 
 
 class Planner:
-    """自動運転アルゴリズムの基底。**サブクラスは4つの属性と2つのメソッドだけ。**
+    """自動運転アルゴリズムの基底。**最低限書くのは `id`・`name`・`params` と `plan()`・`reset()`。**
 
     登録は `raspi/auto/registry.py` の `PLANNERS` に1行足すだけでよい。
+
+    planning_node が planner を呼ぶ口は**すべてこのクラスに宣言してある**（何もしない既定実装付き）。
+    必要なものだけ上書きする。以前は planning_node が `getattr(planner, "set_engaged", None)` のように
+    「持っていれば呼ぶ」で約12個の口を呼び分けていて、名前を1文字打ち間違えるとエラーも出ずに
+    安全機能（解除時に経路に沿って止める、など）が働かなくなった（2026-12-08 のレビュー VC-3）。
+    今は基底に無い public メソッドをサブクラスが持つとテストが落ちる
+    （`raspi/tests/test_planner_interface.py`）。
+
+    | 口 | いつ呼ばれるか |
+    |---|---|
+    | `plan()` | 入力の新しい周が来たとき（必須） |
+    | `reset()` | モード切替・解除（`on_disengage` を上書きしていなければ解除でも） |
+    | `on_disengage()` | 解除だけのとき（既定は `reset()`） |
+    | `set_engaged()` | `plan()` の直前に毎回 |
+    | `on_vehicle_state()` | `vehicle_state` の全サンプル |
+    | `tick()` | 点群の合間（50Hz）。追従だけ計算し直す |
+    | `release_stop_decel()` | 走行中の解除で、経路に沿って止めるか |
+    | `request_*()` | GUI・信号認識からの要求 |
+    | `reload_if_changed()` | `e2e/model`（GUI が選んだモデル名） |
+    | `close()` | モード切替で捨てるとき |
+    | `snapshot()` | `auto/map` に出す地図と経路（表示専用） |
     """
 
     #: バス・GUI・設定ファイルを貫く識別子。**変えると保存済みの設定が外れる**
@@ -122,17 +143,21 @@ class Planner:
     #: （`planning_node.py` の `_current()`）。**LiDAR の 10Hz を前提にした値が
     #: 既定なので、ケイデンスが違うセンサの planner は上書きすること**
     stale_ms: int = 300
+    #: GUI のモード選択に出すか。False でも planner としては作れる（`sim.bench`・派生クラスの土台）
+    listed: bool = True
     #: GUI の「判断」欄（`auto-stats`）にどの `AutoState` フィールドを出すか。
     #: `"free_ahead"`/`"nearest"`/`"gap"`/`"valid_ratio"` の部分集合。
     #: **既定はギャップ探索系（FTG/DE/gap_pursuit/raceline）が使う全部**——
     #: `plan()` で書かないフィールドは `AutoState` の既定値（0.0）のまま残り、
-    #: GUI のモード選択に出すか。False でも planner としては作れる（`sim.bench`・派生クラスの土台）
-    listed: bool = True
     #: 意味の無い数値（例: gapを持たない planner で「0〜0° ギャップ」）が
     #: GUI に出てしまうため、書くフィールドだけをここで宣言する
     #: （`LineTrace`/`E2ELidar` が上書きしている）。`target_speed`/
     #: `target_steer`/`plan_hz` は全 planner が必ず書くので対象外
     stats: tuple[str, ...] = ("free_ahead", "nearest", "gap", "valid_ratio")
+    #: GUI に地図パネル・地図ライブラリを出すか（SLAM 地図を持つ planner）
+    map_ui: bool = False
+    #: GUI に経由点エディタと経路切替ボタンを出すか（`slam2d_route`）
+    routes_ui: bool = False
     #: 停車中の据え切り（ステア MD の過熱）を planner 自身が避けるか。False なら `planning_node` が停車の長さを
     #: 見て舵を 0 へ戻す（`_relax_standstill_steer`）。自前の `StandstillSteer` を持つ planner は True にする
     handles_standstill_steer: bool = False
@@ -146,10 +171,6 @@ class Planner:
         `on_disengage()` を実装し、捨てる状態だけをそこで捨てる。モード切替では必ず `reset()`。
         `on_disengage()` が何もしなければ、解除で状態は全て残る（次の engage は続きから動く）ので、
         舵の平滑化など「前回の走行の続き」になる状態は自分で捨てること。
-
-        ほかにダックタイピングで呼ばれる任意のメソッド（持っていれば `planning_node` が呼ぶ）:
-        `on_vehicle_state(vs)`（全サンプル）、`set_engaged(engaged)`（`plan()` の直前）、
-        `on_disengage()`（上記）、`close()`（モード切替で捨てるとき）。
         """
 
     def plan(self, scan: Scan, vs: VehicleState | None,
@@ -166,7 +187,7 @@ class Planner:
     def snapshot(self) -> AutoMap | None:
         """表示専用の重い状態（地図・経路）。**既定は None。**
 
-        **これは上の「4つの約束」に入らない。** 判断ではなく表示だからで、
+        **これはモジュール先頭の「4つの約束」に入らない。** 判断ではなく表示だからで、
         指令には一切影響しない。地図は 400×400 = 160KB あって `AutoState`
         （10Hz）には載せられないので、別トピック `auto/map` へ逃がすための口。
 
@@ -218,6 +239,60 @@ class Planner:
 
         対応する planner（`park_to_point.py`）だけ実装する。既定は何もしない。
         """
+
+    def request_routes(self, text: str) -> None:
+        """経由点エディタの保存（経路の設定の JSON）。対応する planner（`slam2d_route`）だけ実装する。"""
+
+    def request_route(self, group: str, source: str = "gui") -> None:
+        """走行中の経路グループの切替（GUI のボタン）。対応する planner（`slam2d_route`）だけ実装する。"""
+
+    def request_signal(self, value: str, source: str = "signal") -> None:
+        """信号認識（`route/select`）の切替要求。対応する planner（`slam2d_route`）だけ実装する。"""
+
+    def reload_if_changed(self, name: str) -> bool:
+        """GUI が選んだモデル名（`e2e/model`）。モデルを読む planner だけ実装する。読み直したら True。"""
+        return False
+
+    # ── 走行の流れに合わせて呼ばれる口（既定は何もしない） ──
+
+    def on_vehicle_state(self, vs: VehicleState) -> None:
+        """`vehicle_state` の**全サンプル**（100Hz、`plan()` の周期ではない）。脱スキュー・同定の監視用。"""
+
+    def set_engaged(self, engaged: bool) -> None:
+        """`plan()` の直前に毎回、engage されているか（`plan()` は engaged を知らない）。
+
+        時間で進む試験（`calib_*`）が engage 前に勝手に進まない・中止で止まるために使う。
+        """
+
+    def on_disengage(self) -> None:
+        """解除だけのとき（モードは同じ）に `reset()` の代わりに呼ばれる。**既定は `reset()`。**
+
+        上書きした planner だけ、走行中の解除で後処理を車が止まるまで遅らせる
+        （`planning_node._begin_release`。止まるまでの間も `plan()` は回る）。
+        """
+        self.reset()
+
+    def release_stop_decel(self, p: dict[str, float]) -> float | None:
+        """走行中に解除されたとき、経路に沿って止める減速度 [m/s²]。None なら使わない（既定）。
+
+        None のときは telemetry_node の解除の受け渡しが舵を固定して最大制動する。
+        """
+        return None
+
+    def tick(self, vs: VehicleState | None) -> tuple[float | None, float | None, float] | None:
+        """点群の合間（`auto/cmd` の周期）に追従だけを計算し直す。`(舵, 速度, 速度のランプ)` か None。
+
+        None（既定）なら直前の `plan()` の判断をそのまま送る。舵・速度の None はその値を変えない。
+        """
+        return None
+
+    def close(self) -> None:
+        """モード切替で捨てられる前に呼ばれる。投げた計算・ワーカーを残さないこと。"""
+
+    @classmethod
+    def overrides(cls, name: str) -> bool:
+        """`name` の口を基底の既定実装から上書きしているか（`on_disengage` を遅らせるかの判断など）。"""
+        return getattr(cls, name, None) is not getattr(Planner, name, None)
 
     # ── ヘルパ ──
 
@@ -407,6 +482,94 @@ def blind_reason(w: ScanWindow) -> str:
     if w.known_ratio < MIN_KNOWN_RATIO:
         return f"点群が測距できていない（視野の {w.known_ratio * 100:.0f}% しか距離が分からない）"
     return ""
+
+
+class GapInput(NamedTuple):
+    """ギャップ探索系（FTG・DE・DisparityPursuit）の共通の前処理の結果（`gap_input()` が返す）。"""
+
+    w: ScanWindow
+    #: 最小値フィルタ（`min_filter`）を掛けた「進んでよい距離」。バブル・段差を塗る前
+    usable: list[float]
+    #: 最近傍の実測点の添字（無ければ -1）。**フィルタ前の実測点から探す**
+    nearest_j: int
+
+
+def gap_input(scan: Scan, p: dict[str, float], st: AutoState, min_seen_ratio: float) -> GapInput | None:
+    """ギャップ探索系の前処理の流れ（視野の切り出し → 欠測・測距不能の検査 → 最近傍 → 最小値フィルタ →
+    正面の余裕）。`st` の `valid_ratio`・`nearest`・`nearest_deg`・`free_ahead` を書く。
+
+    走ってはいけない（欠測が多い・測距できていない）なら `st.reason` を書いて None（`ready=False` のまま
+    返せば制動）。`p` は `fov_deg`・`max_range`・`min_filter_deg`・`front_deg` を持つこと。
+
+    ★ FTG・DE・DisparityPursuit の3つに同じ流れが書き写されていた（2026-12-08 のレビュー VC-4）。
+    **片方だけ直すともう片方が古い読み方のまま走る**ので、ここ1か所に置く（`scan_window` と同じ理由）。
+    """
+    max_range = p["max_range"]
+    w = scan_window(scan, p["fov_deg"], max_range)
+    st.valid_ratio = w.valid_ratio
+    if w.seen_ratio < min_seen_ratio:
+        st.reason = (f"点群の欠測が多すぎる（視野の {w.seen_ratio * 100:.0f}% しか"
+                     f"受信できていない）")
+        return None
+    blind = blind_reason(w)
+    if blind:
+        st.reason = blind                  # 測距不能を「空き」と読んで走らない（`blind_reason`）
+        return None
+
+    # **最近傍はフィルタを掛ける前の実測点から探す。** 最小値フィルタは欠測区間の 0.0 を隣へ
+    # 広げるので、フィルタ後の配列で探すと「欠測の隣にある壁」が距離 0 の実測点に化ける
+    # （FTG ではバブルが 90°（＝半面）に開いて全部塞いでしまう）
+    nearest = max_range
+    nearest_j = -1
+    for j, ok in enumerate(w.measured):
+        if ok and w.dist[j] < nearest:
+            nearest = w.dist[j]
+            nearest_j = j
+    st.nearest = nearest
+    st.nearest_deg = float(w.degs[nearest_j]) if nearest_j >= 0 else 0.0
+
+    usable = min_filter(list(w.dist), int(p["min_filter_deg"]))
+
+    # 正面の余裕。**バブル・段差を塗る前の値で測る**（塗るのは進路選択のための加工であって、
+    # 正面に何 m あるかという事実ではない）。欠測が正面に掛かれば 0 になる ＝ 前が見えないなら止まる
+    fw = int(p["front_deg"])
+    front = [usable[j] for j, d in enumerate(w.degs) if abs(d) <= fw]
+    st.free_ahead = min(front) if front else 0.0
+    return GapInput(w, usable, nearest_j)
+
+
+def best_band(r: list[float], threshold: float, degs: list[int],
+              prev_heading_deg: float = 0.0) -> tuple[int, int]:
+    """`threshold` 以上が続く区間のうち**いちばん広いもの**を返す（両端含む）。DE・DisparityPursuit の共通実装。
+
+    ★ **「一番遠い点」ではなく「一番遠い帯の真ん中」を狙う。** 段差を塗ったあとの
+    配列は、抜けている方向が同じ距離で平らに並ぶ（`max_range` で頭打ちになる
+    ため）。そこで素直に `argmax` を採ると平らな帯の**端**が選ばれ、
+    コーナーで内側の壁を舐める線になる。実測（circuit・180秒）で
+    **ラップ 48.7s → 端を狙った場合**、真ん中を狙うと大きく縮む。
+
+    同じ広さが並んだら **`prev_heading_deg` に一番近い方**。既定の 0.0 は「正面に近い方」で、
+    開けた場所で理由もなく片側へ曲がっていくのを防ぐ（DE）。DisparityPursuit は前回向いていた
+    方位を渡す（ヒステリシス）。
+    """
+    best = (0, 0)
+    best_len = -1
+    best_off = 1e9
+    j = 0
+    n = len(r)
+    while j < n:
+        if r[j] < threshold:
+            j += 1
+            continue
+        k = j
+        while k + 1 < n and r[k + 1] >= threshold:
+            k += 1
+        length = k - j + 1
+        off = abs(degs[(j + k) // 2] - prev_heading_deg)
+        if length > best_len or (length == best_len and off < best_off):
+            best, best_len, best_off = (j, k), length, off
+        j = k + 1
+    return best
 
 
 def min_filter(r: list[float], half_width: int) -> list[float]:
