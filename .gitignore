@@ -36,6 +36,8 @@ surge_mk2/config/stereo_e2e_model.json
 surge_mk2/config/drive_settings.json
 # シミュレータのチューニング値（TUNABLESパネル）。auto.json と同じ理由
 surge_mk2/config/sim_params.json
+# 矢印信号の HSV 閾値と選んだ YOLO（telemetry_node が GUI の操作を保存する）。auto.json と同じ理由
+surge_mk2/config/signal.json
 logs/*.jsonl
 # 生フレームログ（大きい・実行ごとに増える）
 *.sfl
@@ -86,6 +88,9 @@ Thumbs.db
 surge_mk2/docs/setup_credentials.md
 # telemetry_node の操縦権トークン（`--token` 省略時の読み先）
 surge_mk2/config/secret.txt
+
+# tools/deploy.sh が Pi に書く「配ったコードの版」（raspi/core/deploy_version.py）
+surge_mk2/DEPLOYED_VERSION.json
 
 # sim.park_bench --plot の出力（デバッグ用の生成物）
 surge_mk2/park_bench_result.png

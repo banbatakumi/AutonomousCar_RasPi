@@ -4,7 +4,9 @@
 #   tools/deploy.sh                  # GUI をビルドして rsync（これが既定・いちばん安全）
 #   tools/deploy.sh --no-gui         # Python だけ直したとき（npm を回さない）
 #   tools/deploy.sh --test           # 反映後に Pi 上でユニットテストを回す
-#   tools/deploy.sh --no-prune       # Mac に無くなった .py を Pi から消さない（既定は消す）
+#   tools/deploy.sh --no-prune       # Mac に無い物を Pi から消さない（既定は消す。消える物は先に一覧を出す）
+#   tools/deploy.sh --no-check       # 反映前の生成物の照合（tools/check.sh --fast）を飛ばす
+#   tools/deploy.sh --force          # ARM 中でも再起動する・消す数の上限を無視する
 #   tools/deploy.sh --services       # ★ systemd unit を入れ直す（--max-speed 等を変えたとき）
 #   tools/deploy.sh --restart        # io 以外のノードを再起動する（E-Stop には影響しない。対象は下の表）
 #   tools/deploy.sh --restart-io     # ★★ surge-io を再起動する（E-Stop がラッチする）
@@ -41,9 +43,11 @@ DO_SERVICES=0
 DO_RESTART_IO=0
 DO_RESTART=0
 PRUNE=1
+PRECHECK=1
+FORCE=0
 #: `--restart` で再起動する unit（io 以外。`raspi/setup/install_services.sh` の UNITS から io・mdns を除いたもの）
 RESTART_UNITS="surge-telemetry surge-camera surge-planning surge-cam-track surge-cam-e2e surge-e2e-fusion surge-line-perception surge-stereo surge-stereo-e2e surge-arrow-signal"
-#: 一度に消してよい古い .py の数の上限（環境変数で変える）。超えたら消さずに止める
+#: 一度に消してよい物の数の上限（環境変数で変える）。超えたら消さずに止める
 PRUNE_MAX=${SURGE_PRUNE_MAX:-30}
 
 while [ $# -gt 0 ]; do
@@ -54,7 +58,9 @@ while [ $# -gt 0 ]; do
     --restart-io) DO_RESTART_IO=1 ;;
     --restart)    DO_RESTART=1 ;;
     --no-prune)   PRUNE=0 ;;
-    -h|--help)    sed -n '2,28p' "$0"; exit 0 ;;
+    --no-check)   PRECHECK=0 ;;
+    --force)      FORCE=1 ;;
+    -h|--help)    sed -n '2,30p' "$0"; exit 0 ;;
     *) echo "知らない引数: $1（--help）" >&2; exit 2 ;;
   esac
   shift
@@ -68,6 +74,14 @@ SSH_OPTS=()
 ssh_pi() { ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} "$HOST" "$@"; }
 #: GUI の案内に出す宛先。名前が引けず IP で繋いだときは IP にする
 GUI_HOST=surge-mk2.local
+
+# ── 0. 生成物の照合 ──
+# vehicle.toml・protocol.toml・msgs/types.py を直して生成を忘れると、Pi の Python と GUI の TS が食い違ったまま
+# 配られる（`--no-gui` だと GUI の古い vehicle.ts を実行時に検出する手段も無い。2026-12-08 のレビュー C-6）
+if [ "$PRECHECK" = 1 ]; then
+  echo "# 生成物の照合（tools/check.sh --only gen）"
+  ./tools/check.sh --only gen >/dev/null || { echo "!! 生成物が正と食い違っている（tools/check.sh --only gen で確認。飛ばすなら --no-check）" >&2; exit 1; }
+fi
 
 # ── 0. 疎通 ──
 echo "# $HOST へ接続を確認"
@@ -114,67 +128,47 @@ fi
 # `--info` を知らない。GNU rsync 前提のオプションを書かないこと
 # 学習の途中経過（`runs/`・`checkpoints/`）は Mac だけのもの（合わせて約2GB）。Pi が読むモデルは
 # 書き出した先の `models/` にある
-echo "# rsync → $HOST:$DEST"
-rsync -az --stats \
-  --exclude '.venv' \
-  --exclude 'node_modules' \
-  --exclude '__pycache__' \
-  --exclude '/raspi/core/_native_build/' \
-  --exclude '*.pyc' \
-  --exclude 'docs/setup_credentials.md' \
-  --exclude 'logs/' \
-  --exclude '.DS_Store' \
-  --exclude '*.mcap' \
-  --exclude '*.sfl' \
-  --exclude '/config/auto.json' \
-  --exclude '/config/auto_presets.json' \
-  --exclude '/config/drive_settings.json' \
-  --exclude '/config/camera.json' \
-  --exclude '/config/e2e_lidar_model.json' \
-  --exclude '/config/cam_e2e_model.json' \
-  --exclude '/ml_cam_e2e/runs/' \
-  --exclude '/ml_e2e/runs/' \
-  --exclude '/config/e2e_fusion_model.json' \
-  --exclude '/ml_stereo_e2e/runs/' \
-  --exclude '/config/stereo_e2e_model.json' \
-  --exclude '/ml_lidar/runs/' \
-  --exclude '/config/odometer.json' \
-  --exclude '/saved_maps/' \
-  -e "$RSYNC_SSH" \
-  "$ROOT/" "$HOST:$DEST" || exit 1
-
-# 全体には `--delete` を掛けない（Pi にだけある状態・記録を消さないため）。代わりに、Mac で消した・
-# 名前を変えた `.py` だけを Pi からも消す。残すと、古いテストが `unittest discover` を落とし、
-# 古いモジュールが import できてしまう。**消すのは `raspi sim slam2d tools config ml_*` 配下の `.py` だけ**
-# （設定の json・地図・モデル・記録は検出に入らない）。
-# 数が `PRUNE_MAX` を超えたら、別ブランチや空の作業ツリーから反映した事故を疑って消さずに止める。
-# `comm` は並びが揃っていないと別のファイルを「片側にだけある」と数える。macOS と Pi で `sort` の並びが
-# 違う（`_` の位置）ので、どちらも `LC_ALL=C` に固定する
-PRUNE_DIRS="raspi sim slam2d tools config $(ls -d ml_* 2>/dev/null | tr '\n' ' ')"
-STALE=$(LC_ALL=C comm -13 \
-  <(find $PRUNE_DIRS -name '*.py' -not -path '*/__pycache__/*' | LC_ALL=C sort) \
-  <(ssh_pi "cd $DEST && find $PRUNE_DIRS -name '*.py' -not -path '*/__pycache__/*' 2>/dev/null | LC_ALL=C sort"))
-if [ -n "$STALE" ]; then
-  N_STALE=$(printf '%s\n' "$STALE" | wc -l | tr -d ' ')
-  echo
-  if [ "$PRUNE" != 1 ]; then
-    echo "!! Mac に無い .py が Pi に残っている（--no-prune のため消していない）: ${N_STALE} 個"
-    printf '%s\n' "$STALE" | sed 's/^/     /'
-  elif [ "$N_STALE" -gt "$PRUNE_MAX" ]; then
-    echo "!! Mac に無い .py が Pi に ${N_STALE} 個ある（上限 ${PRUNE_MAX} を超えたので消さない）。" >&2
-    echo "   別のブランチ・古い作業ツリーから反映していないか確かめること。本当に不要なら SURGE_PRUNE_MAX を上げて再実行。" >&2
-    printf '%s\n' "$STALE" | head -10 | sed 's/^/     /' >&2
-    exit 1
-  elif printf '%s\n' "$STALE" | grep -qvE '^(raspi|sim|slam2d|tools|config|ml_[A-Za-z0-9_]+)/[A-Za-z0-9_./-]+\.py$' || \
-       printf '%s\n' "$STALE" | grep -qF '..'; then
-    echo "!! 想定外のパスが含まれているので消さない:" >&2
-    printf '%s\n' "$STALE" | sed 's/^/     /' >&2
-    exit 1
-  else
-    echo "# Mac に無くなった .py を Pi から消す（${N_STALE} 個）"
-    printf '%s\n' "$STALE" | ssh_pi "cd $DEST && xargs -d '\n' rm -v --" | sed 's/^/     /' || exit 1
+# 除外は tools/deploy_exclude.txt にだけ書く（.gitignore との突き合わせは tools/tests/test_deploy_excludes.py）。
+#
+# ## Mac に無い物は Pi から消す（`--delete`。`--no-prune` で消さない）
+#
+# 以前は `.py` だけを消していたので、古いディレクトリ（ml/・ml_cam/・site/）・旧文書・誤って作られた
+# ファイルが Pi に溜まっていた（2026-12-08 のレビュー C-4）。除外した物（記録・機械ごとの状態・地図・venv）は
+# rsync が保護するので消えない。`models/` は Mac から運びつつ、Pi にだけあるモデルも残す（P フィルタ）。
+# GUI をビルドしないときは Pi の `gui/dist` も保護する（Mac に無ければ丸ごと消えるため）。
+# 先に dry-run で消える物を数え、`PRUNE_MAX` を超えたら別ブランチ・空の作業ツリーから反映した事故を疑って止める。
+RSYNC_FILTERS=(--exclude-from="$ROOT/tools/deploy_exclude.txt" --filter='P /models/***')
+[ -d gui/dist ] || RSYNC_FILTERS+=(--filter='P /gui/dist/***')
+if [ "$PRUNE" = 1 ]; then
+  DELS=$(rsync -an --delete --itemize-changes "${RSYNC_FILTERS[@]}" -e "$RSYNC_SSH" "$ROOT/" "$HOST:$DEST" \
+    | sed -n 's/^\*deleting  *//p')
+  if [ -n "$DELS" ]; then
+    N_DEL=$(printf '%s\n' "$DELS" | wc -l | tr -d ' ')
+    echo "# Mac に無い物を Pi から消す（${N_DEL} 個）"
+    printf '%s\n' "$DELS" | head -40 | sed 's/^/     /'
+    [ "$N_DEL" -gt 40 ] && echo "     …ほか $((N_DEL - 40)) 個"
+    if [ "$N_DEL" -gt "$PRUNE_MAX" ] && [ "$FORCE" != 1 ]; then
+      echo "!! 消す物が ${N_DEL} 個（上限 ${PRUNE_MAX}）。別のブランチ・古い作業ツリーから反映していないか確かめること。" >&2
+      echo "   本当に不要なら --force か SURGE_PRUNE_MAX を上げて再実行。消さずに運ぶだけなら --no-prune" >&2
+      exit 1
+    fi
   fi
+  RSYNC_FILTERS+=(--delete)
 fi
+
+echo "# rsync → $HOST:$DEST"
+rsync -az --stats "${RSYNC_FILTERS[@]}" -e "$RSYNC_SSH" "$ROOT/" "$HOST:$DEST" || exit 1
+
+# 配ったコードの版を Pi に残す（記録の provenance と GUI の status が読む。raspi/core/deploy_version.py）。
+# 未コミットの変更があれば、その差分の短いハッシュを付ける（同じ差分なら同じ値）
+COMMIT=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+DIRTY=""
+if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+  DIRTY=$(git diff HEAD 2>/dev/null | shasum -a 256 | cut -c1-12)
+  echo "  ※ 未コミットの変更を含めて配った（版 ${COMMIT}+${DIRTY}）"
+fi
+printf '{"commit": "%s", "dirty": "%s", "deployed_at": "%s"}\n' "$COMMIT" "$DIRTY" "$(date +%Y-%m-%dT%H:%M:%S%z)" \
+  | ssh_pi "cat > ${DEST%/}/DEPLOYED_VERSION.json" || echo "!! 版のファイルを書けなかった" >&2
 
 # 経路の計算・SLAM のレイの行進・ステレオの後処理の C 版（`raspi/nav/_native.c`・`slam2d/core/_native.c`・
 # `raspi/core/stereo_native.c`）を組んでおく。組まないと各ノードの最初の import で組む（Pi で約1秒）。
@@ -217,6 +211,15 @@ if [ "$DO_SERVICES" = 1 ]; then
 fi
 
 # ── 5. 再起動 ──
+# ARM 中（走っている）に再起動すると、telemetry のデッドマンで急停止し、slam2d の確定前の地図も消える。
+# `--force` が無ければ止める（2026-12-08 のレビュー C-6）
+if { [ "$DO_RESTART" = 1 ] || [ "$DO_RESTART_IO" = 1 ]; } && [ "$FORCE" != 1 ]; then
+  ssh_pi "cd $DEST && .venv/bin/python -m raspi.tools.armed_check" >/dev/null
+  if [ $? = 3 ]; then
+    echo "!! 車が ARM 中なので再起動しない（反映だけした）。止めてから再実行するか --force" >&2
+    exit 1
+  fi
+fi
 if [ "$DO_RESTART" = 1 ]; then
   echo
   echo "# io 以外のノードを再起動（E-Stop には影響しない）: $RESTART_UNITS"

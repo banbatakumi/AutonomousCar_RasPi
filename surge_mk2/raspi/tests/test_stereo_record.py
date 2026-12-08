@@ -83,7 +83,7 @@ class TestStereoInfo(unittest.TestCase):
 class TestProvenance(unittest.TestCase):
     def test_collect(self):
         p = provenance.collect()
-        self.assertEqual(set(p), {"git", "protocol_version", "src_sha", "vehicle_toml"})
+        self.assertEqual(set(p), {"deployed", "git", "protocol_version", "src_sha", "vehicle_toml"})
         self.assertTrue(all(isinstance(v, str) for v in p.values()))
         cfg = tomllib.loads(p["vehicle_toml"])                       # 全文がそのまま読める
         self.assertIn("sensors", cfg)

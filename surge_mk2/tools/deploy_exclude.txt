@@ -1,0 +1,57 @@
+# tools/deploy.sh の rsync の除外（`--exclude-from`）。1行1パターン、`#` で始まる行は注釈。
+#
+# **ここに無い物は Pi へ運ばれ、Pi にだけある物は `--delete` で消える。** 除外した物は Pi 側で保護される
+# （rsync は `--delete-excluded` を付けない限り、除外した物を消さない）。
+# `tools/tests/test_deploy_excludes.py` が、.gitignore にある surge_mk2/ 配下の物と、コードが書く
+# 機械ごとの状態ファイル（`REPO_ROOT / "config" / "*.json"` 等）がここに全部あるかを突き合わせる
+# （2026-12-08 のレビュー C-3: signal.json・secret.txt・sim_params.json・ml_arrow_yolo/runs/ が漏れていた）。
+# 先頭の `/` は転送元の直下に固定する（無いと別の階層の同名ファイルまで外れる）。
+
+# ── 環境・生成物 ──
+# Pi の venv は `--system-site-packages` で作られていて中身が Mac と別物。上書きすると壊れる
+.venv
+node_modules
+__pycache__
+*.pyc
+.DS_Store
+.pytest_cache
+.ruff_cache
+/raspi/core/_native_build/
+/park_bench_result.png
+/slam2d/datasets/raw/
+
+# ── 機密 ──
+/docs/setup_credentials.md
+/docs/archive/exchange_qa.md
+/config/secret.txt
+
+# ── 記録（Pi が書く） ──
+logs/
+*.mcap
+*.sfl
+
+# ── 機械ごとの状態（動いている機械が書く。Mac＝シム、Pi＝実機で別々） ──
+/config/auto.json
+/config/auto_presets.json
+/config/drive_settings.json
+/config/camera.json
+/config/signal.json
+/config/odometer.json
+/config/sim_params.json
+/config/cam_model.json
+/config/e2e_lidar_model.json
+/config/cam_e2e_model.json
+/config/e2e_fusion_model.json
+/config/stereo_e2e_model.json
+/saved_maps/
+
+# ── 学習の途中経過・元の重み（Mac だけのもの。Pi が読むモデルは models/ にある） ──
+/ml_cam_e2e/runs/
+/ml_e2e/runs/
+/ml_stereo_e2e/runs/
+/ml_lidar/runs/
+/ml_arrow_yolo/runs/
+/yolo*.pt
+
+# ── deploy が Pi に書く版（raspi/core/deploy_version.py）。Pi にだけある ──
+/DEPLOYED_VERSION.json

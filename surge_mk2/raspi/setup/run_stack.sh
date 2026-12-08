@@ -54,6 +54,12 @@ start_one() {           # start_one <名前> <モジュール> [引数...]
 
 case "${1:-status}" in
   start)
+    # systemd の unit が入っている機体では拒否する（pkill が surge-io を止めて E-Stop をラッチさせる。
+    # 2026-12-08 のレビュー C-6）。どうしても使うなら先に `sudo systemctl stop 'surge-*'`
+    if systemctl cat surge-io >/dev/null 2>&1 && systemctl is-active --quiet surge-io; then
+      echo "!! surge-io（systemd）が動いている。run_stack.sh は使わない（unit 側で再起動する）" >&2
+      exit 1
+    fi
     mkdir -p "$LOGS"
     pkill -f "$PATTERN" 2>/dev/null && sleep 1     # pkill は自分自身にはマッチしない
     echo "起動中…"

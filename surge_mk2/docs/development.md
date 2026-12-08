@@ -111,7 +111,8 @@ npm run build                                     # -> gui/dist（Pi に node �
 # ── Pi へ ──
 tools/deploy.sh                                   # GUI ビルド + rsync（既定・いちばん安全）
 tools/deploy.sh --no-gui                          # Python だけ直したとき
-tools/deploy.sh --no-prune                        # Mac に無くなった .py を Pi から消さない（既定は消す）
+tools/deploy.sh --no-prune                        # Mac に無い物を Pi から消さない（既定は消す。先に一覧を出す）
+tools/deploy.sh --force                           # ARM 中でも再起動する・消す数の上限を無視する
 tools/deploy.sh --test                            # 反映後に Pi 上でテスト
 tools/deploy.sh --restart                         # telemetry / camera / cam-perception / cam-e2e / line-perception / planning を再起動
 tools/deploy.sh --services --restart-io           # unit を入れ直して io を再起動（★E-Stop）
@@ -229,10 +230,17 @@ tools/deploy.sh --test                    # ふだんはこれ（GUI ビルド +
 
 `deploy.sh` がやること:
 
+0. 生成物の照合（`tools/check.sh --only gen`。食い違っていれば止める。`--no-check` で飛ばす）
 1. `surge-mk2` への疎通確認（名前で繋がらなければ IP に切り替える。だめなら直し方を出す）
 2. `npm run build`（`--no-gui` で省略）
-3. `rsync`（**`.venv` `node_modules` `logs/` `*.mcap` `*.sfl` `docs/setup_credentials.md`・機械ごとの状態（§2）・`ml_*/runs/` は運ばない**）。
-   全体には `--delete` を掛けず、Mac で消した `.py` だけ Pi からも消す（`--no-prune` で止める）
+3. `rsync`。**運ばない物は [`tools/deploy_exclude.txt`](../tools/deploy_exclude.txt) にだけ書く**（`.venv`・記録・機械ごとの状態（§2）・
+   `ml_*/runs/`・秘密。.gitignore との突き合わせは `tools/tests/test_deploy_excludes.py`）。
+   **Mac に無い物は Pi から消す**（`--delete`。除外した物と Pi にだけある `models/` は保護される）。消える物は先に一覧を出し、
+   `SURGE_PRUNE_MAX`（既定 30）を超えたら止める。`--no-prune` で消さない
+4. Pi に `DEPLOYED_VERSION.json`（commit・未コミットの差分のハッシュ・時刻）を書く。記録の provenance と GUI が読む
+5. `gui/dist` だけは `--delete` 付き（ビルドごとにハッシュが変わり、古い `index-*.js` が溜まるため）
+6. 指定に応じて test / services / restart（**ARM 中は再起動しない**。`--force` で強行）
+7. 最後に各サービスの `is-active` を表示
 4. `gui/dist` だけは `--delete` 付き（ビルドごとにハッシュが変わり、古い `index-*.js` が溜まるため）
 5. 指定に応じて test / services / restart
 6. 最後に各サービスの `is-active` を表示

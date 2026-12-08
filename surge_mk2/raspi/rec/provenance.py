@@ -8,6 +8,7 @@
 - `git` … `git describe --always --dirty`。**Pi は rsync で配るので `.git` が無い**ことが多く、その場合は `unknown`
 - `src_sha` … 主要ファイルの内容の短いハッシュ。git が無い Pi でも「Mac のどのコードと同じか」を突き合わせられる
 - `protocol_version` … UART プロトコルの版
+- `deployed` … deploy が書いた版（`raspi/core/deploy_version.py`。commit・未コミットの差分のハッシュ・配った時刻）
 """
 
 from __future__ import annotations
@@ -20,7 +21,8 @@ __all__ = ["collect", "SRC_FILES"]
 
 ROOT = Path(__file__).resolve().parents[2]
 
-#: 内容のハッシュを残すファイル（ROOT からの相対）。ステレオと、その入力・出力に関わるもの
+#: 内容のハッシュを残すファイル（ROOT からの相対）。ステレオ・SLAM・自動運転と、その入力・出力に関わるもの。
+#: 2026-12-08 のレビューまではステレオだけで、slam_replay の結果の差を記録時のコードと突き合わせられなかった
 SRC_FILES = (
     "config/vehicle.toml",
     "raspi/proto/protocol.toml",
@@ -30,6 +32,15 @@ SRC_FILES = (
     "raspi/core/stereo_obs.py",
     "raspi/nodes/stereo_node.py",
     "raspi/nodes/camera_node.py",
+    "slam2d/core/frontend.py",
+    "slam2d/core/grid.py",
+    "slam2d/core/_native.c",
+    "raspi/auto/_slam2d_nav.py",
+    "raspi/auto/slam2d_raceline.py",
+    "raspi/auto/slam2d_route.py",
+    "raspi/nav/mpc.py",
+    "raspi/nodes/planning_node.py",
+    "raspi/nodes/io_node.py",
 )
 
 
@@ -61,7 +72,11 @@ def collect(root: Path = ROOT) -> dict[str, str]:
         proto = f"{PROTOCOL_VERSION:#06x}"
     except ImportError:
         proto = "unknown"
+    from raspi.core.deploy_version import read as _deployed
+
+    dv = _deployed(root)
     return {
+        "deployed": f"{dv['commit']}{'+' + dv['dirty'] if dv['dirty'] else ''} {dv['deployed_at']}".strip(),
         "git": _git(),
         "protocol_version": proto,
         "src_sha": ",".join(f"{rel}={_sha(root / rel)}" for rel in SRC_FILES),
