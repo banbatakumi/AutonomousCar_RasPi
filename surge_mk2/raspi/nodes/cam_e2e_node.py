@@ -86,6 +86,7 @@ from raspi.core.control_params import steer_relink
 from raspi.core.frame_reader import FrameReader
 from raspi.core.onnx_session import make_session
 from raspi.core.vehicle import Vehicle
+from raspi.nodes.e2e_base import model_file_key
 from raspi.msgs import CamE2ECmd, ImageRef
 from raspi.msgs import Heartbeat as HbMsg
 from raspi.msgs.types import (
@@ -246,14 +247,9 @@ class CamE2ENode:
         if not desired_name or desired_name == self._loaded_model_name:
             return False
         onnx_path = self.models_dir / f"{desired_name}.onnx"
-
-        def mtime(path: Path):
-            try:
-                return path.stat().st_mtime_ns
-            except OSError:
-                return None
-
-        key = (desired_name, mtime(onnx_path), mtime(onnx_path.with_suffix(".json")))
+        # 再試行しない鍵は `E2ENodeBase` と同じもの（`model_file_key`）。このノードは `E2ENodeBase` を継承しない
+        # （1枚の画像の到着で回すループ・`process_frame` の形が違う）ので、読み込みは同期のまま
+        key = model_file_key(self.models_dir, desired_name)
         if key == self._failed_model_key:
             return False                  # 前回と同じファイルで失敗済み（再試行しない）
         try:

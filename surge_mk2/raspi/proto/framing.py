@@ -218,6 +218,16 @@ class FrameParser:
 
         total = FRAME_OVERHEAD + plen
         if len(buf) < total:
+            # 型と LEN がたまたま正しい偽の SYNC（壊れたフレームの残り・ペイロード中の 0xAA 0x55）だと、
+            # LEN ぶん溜まるまで後ろの本物のフレームが出てこない（TELEMETRY の LEN なら 109 バイトぶん。
+            # 上りの流量で数ms〜十数ms、受け取りと受信時刻が遅れる）。待っている間に、後ろに CRC まで
+            # 揃った別のフレームが見えたら、こちらは偽物とみなして捨てる。本物のフレームのペイロードの中に
+            # 「型・LEN・CRC が全部合うフレーム」が丸ごと埋まっている確率は 2^-16 未満（CRC）なので、
+            # 本物を捨てる側の誤りは実質起きない。待つ間に CRC を取り直すのは、新しいバイトが届いた時だけ
+            if self._complete_frame_after(buf):
+                # 待っていれば CRC で落ちたはずのフレーム。数え方も CRC エラーに揃える
+                self.stats.crc_error += 1
+                return self._discard_sync()
             return _NEED_MORE
 
         if crc16_ccitt(buf[2:HEADER_SIZE + plen]) != (buf[5 + plen] | buf[6 + plen] << 8):
@@ -257,6 +267,28 @@ class FrameParser:
 
         self.stats.frame_ok += 1
         return Frame(pkt_type, seq, payload)
+
+    @staticmethod
+    def _complete_frame_after(buf: bytearray) -> bool:
+        """`buf` の先頭（SYNC）より後ろに、CRC まで揃った正しいフレームが始まっているか。"""
+        j = buf.find(SYNC, len(SYNC))
+        while j >= 0:
+            if len(buf) - j < HEADER_SIZE:
+                return False
+            pkt_type, plen = buf[j + 2], buf[j + 4]
+            end = j + FRAME_OVERHEAD + plen
+            if pkt_type in EXPECTED_LEN and len(buf) >= end:
+                expected = EXPECTED_LEN[pkt_type]
+                ok_len = (plen == expected if expected is not None
+                          else plen >= _MIN_VARIABLE_LEN[pkt_type])
+            else:
+                ok_len = False
+            if ok_len:
+                crc = buf[end - 2] | buf[end - 1] << 8
+                if crc16_ccitt(buf[j + 2:j + HEADER_SIZE + plen]) == crc:
+                    return True
+            j = buf.find(SYNC, j + 1)
+        return False
 
     def _discard_sync(self):
         """壊れたフレームの SYNC を捨てる。

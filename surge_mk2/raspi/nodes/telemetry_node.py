@@ -138,6 +138,7 @@ import os
 import secrets
 import signal
 import socket
+import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -178,7 +179,12 @@ from raspi.msgs import (
 )
 from raspi.msgs.convert import MAX_BRAKE_TORQUE_NM, MAX_TARGET_TORQUE_NM
 from raspi.msgs.schema import schema_version
+from raspi.core import deploy_version
 from raspi.msgs.types import (
+    CMD_SOURCE_DEADMAN,
+    CMD_SOURCE_ESTOP_HOLD,
+    CMD_SOURCE_SHUTDOWN,
+    CMD_SOURCE_VS_STALE,
     TOPIC_AUTO_CMD,
     TOPIC_AUTO_CTRL,
     TOPIC_AUTO_MAP,
@@ -416,6 +422,26 @@ DEFAULT_MCAP_IMAGE_HZ = 10.0
 VIDEO_FPS = CAM_FPS_MAX
 #: `GET /logs/<name>` の `.mp4` の上限 [B]（全量をメモリに載せて返すので `.mcap` より大きく取れない）
 MAX_INLINE_VIDEO_BYTES = 256 * 1024 * 1024
+#: GUI の制御 JSON（`{"type": "cmd", ...}`）から `_decode_cmd` が読むキー。**GUI の `CmdOut`（`gui/src/types.ts`）と
+#: 一致していることを `raspi/tests/test_cmd_json_keys.py` が突き合わせる**（VC-8）。キーを改名すると
+#: `m.get()` の既定値に落ち、黙って制動力が 0（＝STM32 の最大）・トグルが OFF になるので、手書きの両側を照合する。
+#: 足すときは `_decode_cmd`・ここ・`CmdOut` の3か所
+CMD_JSON_KEYS = frozenset({
+    "mode", "arm", "brake", "horn", "light_mode", "passing", "speed", "steer", "accel_limit",
+    "steer_rate_limit", "brake_torque", "torque_mode", "target_torque", "auto_stop", "side_brake",
+    "launch", "winker_left", "winker_right", "winker_mode",
+})
+#: `CmdOut` に無く、送る側（`gui/src/ws/control.ts` の `cmd()`）が足す封筒のキー（`t` は送った時刻。`_cmd_lateness_ms`）
+CMD_JSON_ENVELOPE = frozenset({"type", "t"})
+#: `vehicle_state` の `t_pub` がこれより古ければ「古い」（io_node が止まった・バスが詰まった）。
+#: io_node は `TELEMETRY` が届くたび（100Hz）に出す。`TELEMETRY` の途絶は io_node 自身が 200ms で FAULT にして
+#: 止めるので、それより長く取り、io_node より先には効かせない。古い間は GUI の操縦の ARM を落として中継する
+#: （`_publish_cmd`。状態の見えない車を走らせない）・`/ws/telemetry` に古さを載せる（`_snapshot`。A-3）
+VS_STALE_NS = 500_000_000
+#: `GET /logs/<name>` で `MAX_INLINE_LOG_BYTES` を超えるもの（録画の `.mp4`。最大 `MAX_INLINE_VIDEO_BYTES`）を
+#: 同時に読み込む数。全量を `bytes` にして返す作り（websockets の HTTP 応答は本文を丸ごと持つ）なので、
+#: 何本も同時に叩かれると 256MB ずつ積まれて Pi（4GB）が OOM で落ちる。超えた要求には 503 を返す
+LARGE_DOWNLOAD_SLOTS = 1
 #: `GET /logs/<name>` でメモリに載せてよい上限。これを超えたら 413 を返して
 #: `scp` 運用に倒す。**全量を一度に `read_bytes()` すると Pi のメモリが尽きる**
 #: （`image_hz=5` × カメラ2台で `.mcap` は毎時 1GB 近く育つ）。読むのは別スレッドだが、
@@ -553,6 +579,10 @@ class TelemetryServer:
     #: その間は ARM 付きの指令を通さない（`_publish_cmd`）。止めた直後に、ARM を保持したままの
     #: GUI が操縦権を取り直しただけで走り出すのを防ぐ（人が ARM を入れ直すことを求める）
     _estop_hold = False
+    #: 配ったコードの版（`_deploy_version`）。プロセスの間は変わらないので最初の1回だけ読む
+    _deploy_version_cache: dict[str, str] | None = None
+    #: 大きいダウンロードの同時数（`LARGE_DOWNLOAD_SLOTS`。1プロセスに1つのサーバなのでクラスで持つ）
+    _large_downloads = threading.BoundedSemaphore(LARGE_DOWNLOAD_SLOTS)
     #: 直前に見た `diag/link.estop_active`（立ち上がりで engage を落とす。`_on_estop_change`）
     _last_estop_active = False
     #: 直前に送った `/cmd` が自律の指令だったか（`_publish_cmd`。解除の瞬間を見つける）
@@ -846,8 +876,18 @@ class TelemetryServer:
                              f"（上限 {limit >> 20}MB）。"
                              f"scp で取得してください: "
                              f"scp pi@surge.local:~/surge_mk2/logs/{target.name} .".encode())
+        big = size > MAX_INLINE_LOG_BYTES
+        if big and not self._large_downloads.acquire(blocking=False):
+            # 大きいもの（録画）を同時に何本も全量メモリへ載せない（`LARGE_DOWNLOAD_SLOTS`）
+            return _response(503, "text/plain; charset=utf-8",
+                             "別の大きいファイルを読み込み中です。少し待ってから取り直してください".encode())
+        try:
+            body = target.read_bytes()
+        finally:
+            if big:
+                self._large_downloads.release()
         return _response(200, "video/mp4" if target.suffix == ".mp4" else "application/octet-stream",
-                         target.read_bytes(),
+                         body,
                          extra={"Content-Disposition": f'attachment; filename="{target.name}"'})
 
     def _serve_snapshot(self, path: str) -> Response:
@@ -1191,6 +1231,9 @@ class TelemetryServer:
         self._last_cmd_ns = 0
         # 次の操縦者が ARM を入れ直す（`arm=False` を一度送る）まで ARM を通さない
         self._estop_hold = True
+        # 同じ「入れ直すまで通さない」を io_node のラッチにも載せる。`_estop_hold` はこのプロセスのメモリにしか
+        # 無く、telemetry_node が再起動すると消える（A-2）。io_node は再起動をまたいで覚え、人の `arm=False` で外す
+        self.pub.send(TOPIC_UI_EVENT, UiEvent(kind="estop"))
         self._release_control("E-Stop 要求")
         self._relay_now()
         self._status_soon()
@@ -2177,6 +2220,9 @@ class TelemetryServer:
             # `/ws/telemetry` と同じ型定義の札。GUI が Pi と版の合わない画面のまま
             # 動いていることを、こちらのチャンネルでも見分けられるようにする
             "schema": SCHEMA_VERSION,
+            # Pi に配ったコードの版（`tools/deploy.sh` の `DEPLOYED_VERSION.json`。無ければ git。C-2）。
+            # `{"commit", "dirty", "deployed_at", "source"}`。接続時の1通目で GUI に届く
+            "version": self._deploy_version(),
             "has_controller": self.controller is not None,
             "controller": self.controller_name,
             # 直前に操縦権が外れた理由（E-Stop・切断・遅れが続いた など）。GUI が人に見せる
@@ -2732,8 +2778,25 @@ class TelemetryServer:
                 return_exceptions=True)
             self.frames_sent += sum(1 for r in results if r is True)
 
+    def _deploy_version(self) -> dict[str, str]:
+        """`deploy_version.read()` を1回だけ（Mac では git を呼ぶので status のたびには読まない）。"""
+        if self._deploy_version_cache is None:
+            self._deploy_version_cache = deploy_version.read()
+        return self._deploy_version_cache
+
+    def _vs_age_ns(self, now_ns: int) -> int:
+        """最後に受けた `vehicle_state` の古さ [ns]（`t_pub` は同じ Pi の単調時刻）。来ていなければ -1。
+
+        `t_pub == 0` は `Publisher` を通っていない写し（テストの偽物）なので古さを測らない（-1）。"""
+        vs = self.sub.latest.get(TOPIC_VEHICLE_STATE)
+        if vs is None or not vs.t_pub:
+            return -1
+        return max(0, now_ns - vs.t_pub)
+
     def _snapshot(self) -> bytes:
         vs = self.sub.latest.get(TOPIC_VEHICLE_STATE)
+        now_ns = time.monotonic_ns()
+        vs_age_ns = self._vs_age_ns(now_ns)
         # 10Hz 以下でしか変わらないもの（点群・診断・planner の判断・カメラ系の認識結果）は、
         # 50Hz の配信では大半が同じもの。**同じ版を2回送らない**（`SNAPSHOT_ON_CHANGE`）。
         # 発行元が止まれば載らなくなるので、GUI は古さ（`lastAutoMs` 等）を正しく数えられる
@@ -2754,8 +2817,13 @@ class TelemetryServer:
             # 消えたフィールドを静かに `undefined` として読んで
             # 空欄や NaN を出したまま動き続けるのを止める（レビュー 🟠3）
             "schema": SCHEMA_VERSION,
-            "t_server": time.monotonic_ns(),
+            "t_server": now_ns,
+            # **最後の `vehicle_state` を毎回送り直している**（io_node が止まっても `vs` は残る）。古さを載せる
+            # （A-3）: `vs_age_ms` は受けてからの経過 [ms]（来ていなければ null）、`vs_stale` は
+            # `VS_STALE_NS` を超えたか（来ていない間も true）。古い間は GUI の操縦の ARM を落として中継している
             "vs": vs,
+            "vs_age_ms": None if vs_age_ns < 0 else round(vs_age_ns / 1e6),
+            "vs_stale": vs is None or vs_age_ns > VS_STALE_NS,
             "link": fresh["link"],
             "scan": fresh["scan"],
             # 自律走行の「判断の根拠」。**engage していなくても流れる**ので、
@@ -2804,12 +2872,18 @@ class TelemetryServer:
                        and self._auto_engaged and bool(self._auto_mode))
         limit = AUTO_LINK_GRACE_NS if riding_auto else CMD_DEADMAN_NS
         live = last is not None and (now - self._last_cmd_ns) <= limit
-        if live and self._estop_hold and last.arm:
+        if live and last.arm and self._vs_age_ns(now) > VS_STALE_NS:
+            # `vehicle_state` が古い（io_node が止まった等）。車の状態が見えないまま走らせない。
+            # ARM を落として中継する（`estop_hold` と同じ形。io_node はこれを「人が外した」に数えない）
+            cmd = msgspec.structs.replace(
+                last, arm=False, target_speed=0.0, target_torque=0.0, launch=False,
+                source=CMD_SOURCE_VS_STALE)
+        elif live and self._estop_hold and last.arm:
             # E-Stop のあと、人が ARM を入れ直していない。**ARM を落として中継する**
             # （灯火などはそのまま通す。自律の指令も混ぜない）
             cmd = msgspec.structs.replace(
                 last, arm=False, target_speed=0.0, target_torque=0.0, launch=False,
-                source="estop_hold")
+                source=CMD_SOURCE_ESTOP_HOLD)
         elif live:
             cmd = self._last_cmd
             if cmd.mode == 2 and self._auto_engaged and self._auto_mode:
@@ -2832,7 +2906,7 @@ class TelemetryServer:
                     self._auto_engaged = False
                     self._publish_auto_ctrl()
                 self._status_soon()
-            cmd = DriveCmd(mode=0, source="deadman")
+            cmd = DriveCmd(mode=0, source=CMD_SOURCE_DEADMAN)
         self._cmd_was_live = live
         self._relayed_auto = cmd.source.startswith("auto:")
         if not cmd.source.startswith("handover") and self._handover_steer is not None:
@@ -3190,7 +3264,7 @@ class TelemetryServer:
         with quiet_close("終了時の DISARM / engage 解除 / ファン自動化"):
             self._auto_engaged = False
             self._publish_auto_ctrl()
-            self.pub.send(TOPIC_CMD, DriveCmd(mode=0, source="shutdown"))
+            self.pub.send(TOPIC_CMD, DriveCmd(mode=0, source=CMD_SOURCE_SHUTDOWN))
             self._fan.set_auto()   # プロセスが消えても手動固定を残さない
             self._cpufreq.restore()   # 上限を絞ったまま残さない
         # mcap 中継のサブプロセスも道連れにする（ベストエフォート。

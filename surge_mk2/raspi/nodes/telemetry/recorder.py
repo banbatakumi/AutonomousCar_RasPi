@@ -183,7 +183,11 @@ class Recorder:
                 *cmd, cwd=str(self.repo_root),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         except OSError as e:
+            self.mcap_starting = False
             self.mcap_error = f"logger_node を起動できない: {e}"
+            # 記録のために起こしたカメラを元へ戻す（`mcap_busy` が偽に戻った後で呼ぶ）。呼ばないと、
+            # 次の周期の再送（`_resend_cam_config`）まで DISARM 中もカメラが回り続ける
+            self._on_cameras_change()
             return
         finally:
             self.mcap_starting = False

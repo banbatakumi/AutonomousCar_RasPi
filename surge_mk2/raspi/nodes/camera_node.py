@@ -413,6 +413,9 @@ class CamStats:
 class CameraWorker(threading.Thread):
     """カメラ1台ぶんの取得ループ。**1台につき1スレッド。**"""
 
+    #: `stop()` が呼ばれたか。クラスで既定を持つ（`__init__` を通らない作り方でも `getattr` の防御を要らなくする。VC-6）
+    _stop_requested = False
+
     def __init__(self, idx: int, size: tuple[int, int], fmt: str, fps: float | None,
                  n_slots: int, on_frame=None, device: int | None = None) -> None:
         super().__init__(name=f"cam{idx}", daemon=True)
@@ -540,7 +543,7 @@ class CameraWorker(threading.Thread):
 
     def run(self) -> None:
         # `run()` が始まる前に `stop()` が呼ばれていたら（起動直後の SIGTERM）そのまま終わる
-        self._running = not getattr(self, "_stop_requested", False)
+        self._running = not self._stop_requested
         consecutive_failures = 0
         try:
             while self._running:
@@ -701,6 +704,9 @@ def _contig(arr):
 
 
 class CameraNode:
+    #: `stop()` が呼ばれたか。クラスで既定を持つ（`__init__` を通らない作り方でも `getattr` の防御を要らなくする。VC-6）
+    _stop_requested = False
+
     def __init__(self, indices: list[int], size, fmt: str, fps, n_slots: int,
                  on_frame=None, cfg_sub=None,
                  devices: dict[int, int] | None = None) -> None:
@@ -749,7 +755,7 @@ class CameraNode:
         for w in self.workers:
             w.start_camera()
         time.sleep(0.5)                     # AE/AWB が落ち着くまで
-        if getattr(self, "_stop_requested", False):
+        if self._stop_requested:
             return                          # 起動中に SIGTERM が来た（下の finally は通らないので何も起動していない）
         start_ns = time.monotonic_ns()
         for w in self.workers:
@@ -775,7 +781,7 @@ class CameraNode:
                 # `capture_request()` がブロックしたまま戻らないハングは
                 # スレッドが `is_alive()` のままなので、`last_grab_ns` の
                 # 停滞で別途検出する
-                if getattr(self, "_stop_requested", False):
+                if self._stop_requested:
                     break
                 dead = [w for w in self.workers if not w.is_alive()]
                 if dead:

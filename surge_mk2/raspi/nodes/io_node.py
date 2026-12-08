@@ -27,15 +27,18 @@
    **STM32 と話が合っていない間も同じく DISARM 固定**（`_arm_block_reason`）:
    `protocol_version` が一致しない・未確認、`vehicle.toml` の `[control]`（ステアのリンクの
    換算を含む）が STM32 に入っていない
-   **E-Stop・駆動電源ラッチ・STM32 の再起動の後は、人が ARM を入れ直すまで DISARM 固定**
-   （`_update_rearm_latch`）。STM32 は E-Stop を解除した次の周期から指令をそのまま実行するので、
-   ARM 付きの指令を流し続けていると、車のそばでボタン2を押した瞬間に走り出す
+   **E-Stop・駆動電源ラッチ・STM32 の再起動・GUI の E-Stop（`ui/event`）の後は、人が ARM を
+   入れ直すまで DISARM 固定**（`_update_rearm_latch`）。STM32 は E-Stop を解除した次の周期から
+   指令をそのまま実行するので、ARM 付きの指令を流し続けていると、車のそばでボタン2を押した瞬間に
+   走り出す。「入れ直した」に数えるのは人の `arm=False` だけ（デッドマンなど `SYSTEM_CMD_SOURCES` は数えない）。
+   **GPIO6 を開けずハートビートを出せていない間も DISARM 固定**（`--no-heartbeat` を明示したときを除く）
 2. **`cmd` が 150ms 途絶したら止める。** publish 側（GUI や planning_node）が死んだ＝
    上位が落ちた。**走っていたなら、まず最大制動を送り、止まってから DISARM に落とす**
    （`_failsafe_packet`）。いきなり DISARM を送ると STM32 は駆動電源を切り、モータドライバごと
    落ちて制動できずに惰行する（v0.19 の STM32 は自分でも止まるまで電源を切らないが、
    上位が壊れたときに下位だけが守る構造にしない）。`TELEMETRY` の途絶・telemetry_node の
-   デッドマンも同じ扱い
+   デッドマンも同じ扱い。**どれもラッチはしない**: 原因が収まれば、ARM のまま届いている `cmd` を
+   ARM の入れ直し無しでそのまま通して走行を再開する（仕様。`_command_packet` のコメント）
 3. **Pi 側でも速度・舵角を上限でクランプする。** STM32 にも上限はあるが、
    下位だけが守る構造にしない。上限は STM32 から取得した `LIMITS`（★v0.11・
    車両の物理的な上限）を使う。**`LIMITS` を受け取るまでは ARM を通さない**（`_arm_block_reason`。
@@ -88,6 +91,8 @@ from raspi.io.gpio import (
 from raspi.io.serial_link import SerialLink
 from raspi.msgs import SPEED_DEADBAND_MPS, DriveCmd, Heartbeat as HbMsg, command_from_cmd
 from raspi.msgs.types import (
+    CMD_SOURCE_DEADMAN,
+    SYSTEM_CMD_SOURCES,
     TOPIC_CMD,
     TOPIC_HB_PREFIX,
     TOPIC_LOG_CTRL,
@@ -127,7 +132,7 @@ FAILSAFE_BRAKE_DECEL_FALLBACK_M_S2 = 0.5
 #: 停止（|車速| < `SPEED_DEADBAND_MPS`）がこれだけ続いたら「止まった」とみなして DISARM に落とす
 FAILSAFE_STOPPED_NS = 300_000_000
 #: telemetry_node がデッドマン（GUI の指令の途絶）で流す `cmd` の発行元
-DEADMAN_SOURCE = "deadman"
+DEADMAN_SOURCE = CMD_SOURCE_DEADMAN
 
 #: STM32 が「ARM を入れ直して」と言ってきた `LOG` の書き出し（`_on_stm_log`）
 STM_LOG_ARM_IGNORED = "ARM ignored"
@@ -135,6 +140,14 @@ STM_LOG_ARM_IGNORED = "ARM ignored"
 REARM_STM_RESTART = "stm_restart"
 REARM_LINK_LOST = "stm_link_lost"
 REARM_STEER_STUCK = "steer_stuck"
+REARM_GUI_ESTOP = "gui_estop"
+#: ラッチを立てたとき、走っていたなら最大制動で止めてから DISARM に落とす理由（`_command_packet`）。
+#: **Pi が自分で決めて止めるもの**だけ。STM32 はまだ ARM のまま指令に従っているので、いきなり DISARM だけを
+#: 送ると、止めるのを STM32 の DISARM 時の制動（v0.19〜）に任せることになる——上位が決めた停止を下位だけに
+#: 守らせる構造にしない（docstring の 2. と同じ方針）。
+#: それ以外（E-Stop・駆動電源ラッチ・STM32 の再起動・"ARM ignored"）は **STM32 が先に止まっている**
+#: （ARM を受け付けない状態）ので、ARM 付きの制動を送っても効かない。そのまま DISARM を送る
+_REARM_BRAKE_FIRST = frozenset({REARM_STEER_STUCK, REARM_GUI_ESTOP})
 #: ラッチの原因が収まった後に `arm_inhibit_reason` へ出す文（GUI にそのまま出る）
 _REARM_MESSAGES = {
     "E-Stop": "E-Stop は解除されました。ARM を一度外してから入れ直してください",
@@ -143,7 +156,21 @@ _REARM_MESSAGES = {
     REARM_LINK_LOST: "STM32 が通信途絶から復帰しました。ARM を一度外してから入れ直してください",
     REARM_STEER_STUCK: ("舵が指令に追従しないまま直らなかったので止めました。ステアの機構と MD を点検してから"
                         "ARM を一度外して入れ直してください"),
+    REARM_GUI_ESTOP: "GUI の E-Stop で止めました。ARM を一度外してから入れ直してください",
 }
+#: GUI の設定（`ui/event` の `kind`）→ STM32 の `ConfigSet` の param_id（`_on_ui_event`）
+_UI_CONFIG_PARAMS: dict[str, int] = {
+    "tc_enable": packets.Param.TC_ENABLE,
+    "tv_enable": packets.Param.TV_ENABLE,
+    "wheel_lift_guard_enable": packets.Param.WHEEL_LIFT_GUARD_ENABLE,
+    "abs_enable": packets.Param.ABS_ENABLE,
+    "brake_hold_enable": packets.Param.BRAKE_HOLD_ENABLE,
+    "auto_stop_margin_cm": packets.Param.AUTO_STOP_MARGIN_CM,
+}
+#: 上のうち値が連続値（`UiEvent.float_value`）のもの。ほかは ON/OFF（`UiEvent.value`）
+_UI_FLOAT_KINDS = frozenset({"auto_stop_margin_cm"})
+#: GUI の E-Stop を io_node に伝える `ui/event` の `kind`（telemetry_node の `_ctl_estop` が出す）
+UI_EVENT_ESTOP = "estop"
 
 #: 自発の VERSION（STM32 の起動バースト。100ms 間隔×3回）を再起動の合図として数える窓。
 #: `VERSION_REQ` の応答は数えない（`_version_req_expect`）。バースト3回で1回だけ処理する
@@ -156,11 +183,12 @@ VERSION_REPLY_WINDOW_NS = 1_500_000_000
 #: `state.limits` が一度埋まれば以降は送らない（実行時に変化しない値のため）
 LIMITS_RETRY_S = 1.0
 
-#: `cmd` がこれだけ途絶したら DISARM に落とす。
+#: `CMD_TIMEOUT_NS`: `cmd` がこれだけ途絶したら DISARM に落とす。
 #: **値は `config/vehicle.toml` の `[safety]` が正**（`docs/system_overview.md` §8.2）。
 #: telemetry_node も同じ判定を独立に持つ（片方が死んでも成立させるための冗長）が、
 #: **数字そのものは1箇所**にしてある。
-CMD_TIMEOUT_NS = int(Vehicle.load().cmd_deadman_ms * 1_000_000)
+#: （import の時点では読まない。`IoNode.cmd_timeout_ns` が正で、このモジュール属性は表示・テスト用の
+#: 既定値。`__getattr__` が初めて引かれたときに1回だけ読む。A-5）
 
 #: Pi 側のクランプ既定値。**STM32 から `LIMITS`（★v0.11・車両の物理的な上限）を
 #: まだ受信していない間だけ使うフォールバック。** 受信済みならそちらを無条件に使う
@@ -168,9 +196,30 @@ CMD_TIMEOUT_NS = int(Vehicle.load().cmd_deadman_ms * 1_000_000)
 #: （`IoNode._send_command` 参照。GUI 側の `effectiveRange()` と方針統一）
 DEFAULT_MAX_SPEED = 1.0        # m/s
 DEFAULT_MAX_STEER = 0.35       # rad（約 20°）
-#: `--max-steer` に掛ける上限: `vehicle.toml` の最大路面舵角。`LIMITS` を受け取る前の
-#: フォールバックが、車の切れる角度より大きい値で丸めないように
-VEHICLE_MAX_STEER = Vehicle.load().max_steer
+#: `--max-steer` に掛ける上限は `vehicle.toml` の最大路面舵角（`main` が読んだ `Vehicle.max_steer`）。
+#: `LIMITS` を受け取る前のフォールバックが、車の切れる角度より大きい値で丸めないように
+
+
+_default_vehicle: Vehicle | None = None
+
+
+def _vehicle() -> Vehicle:
+    """`IoNode` に `vehicle` を渡さなかったとき（テスト）と、下のモジュール属性が使う `vehicle.toml`。
+    1プロセスで1回だけ読む。"""
+    global _default_vehicle
+    if _default_vehicle is None:
+        _default_vehicle = Vehicle.load()
+    return _default_vehicle
+
+
+def __getattr__(name: str):
+    """`CMD_TIMEOUT_NS`・`VEHICLE_MAX_STEER` を初めて引いたときに `vehicle.toml` から作る（PEP 562）。
+    import の時点で読まない（読むのは `main` の1回。A-5）が、`from io_node import CMD_TIMEOUT_NS` は今までどおり使える。"""
+    if name == "CMD_TIMEOUT_NS":
+        return int(_vehicle().cmd_deadman_ms * 1_000_000)
+    if name == "VEHICLE_MAX_STEER":
+        return _vehicle().max_steer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 #: 総走行距離（`odom_center` の起点）を永続化する場所。**`.gitignore` 済み**
 #: （機体ごとの実測値なのでコミットしない、`config/auto.json` 等と同じ理由）
@@ -299,8 +348,18 @@ class IoNode:
                  max_speed: float = DEFAULT_MAX_SPEED,
                  max_steer: float = DEFAULT_MAX_STEER,
                  control_params: dict[str, float] | None = None,
-                 control_params_error: str = "") -> None:
+                 control_params_error: str = "",
+                 heartbeat_error: str = "",
+                 vehicle: Vehicle | None = None) -> None:
         self.link = link
+        #: 車両の定数（`vehicle.toml`）。`main` が1回だけ読んで渡す。省略時（テスト）はモジュールの既定（A-5）
+        vehicle = vehicle if vehicle is not None else _vehicle()
+        #: `cmd` がこれだけ途絶したら止める（`CMD_TIMEOUT_NS` と同じ値の出どころ）
+        self.cmd_timeout_ns = int(vehicle.cmd_deadman_ms * 1_000_000)
+        #: E-Stop のハートビート（GPIO6）を出したかったのに開けなかった理由（空 = 開けた／`--no-heartbeat` で
+        #: 承知の上で出していない）。`heartbeat is None` だけでは「意図して無効」と「壊れて開けない」を
+        #: 見分けられないので別に持つ。空でなければ `--allow-arm` でも ARM を封印する（`_arm_block_reason`、B-2）
+        self.heartbeat_error = heartbeat_error
         #: 足回りの制御の調整パラメータ（`vehicle.toml` の `[control]`）を STM32 に入れて保つ
         self.control_sync = ControlParamSync(control_params or {}, link.send)
         self.failsafe_brake_max_ns = round(disarm_brake_timeout_s(
@@ -371,7 +430,7 @@ class IoNode:
         #: 直近に受けた GUI の設定（`ui/event`。`ConfigSet` の param_id → 値）。STM32 は Flash に
         #: 持たず再起動で既定へ戻るので、再起動を検出したら送り直す（`_on_time_reset`）
         self._ui_settings: dict[int, float] = {}
-        if Vehicle.load().lidar_intensity:
+        if vehicle.lidar_intensity:
             # LD06 の強度も送らせる（`[sensors.lidar] intensity`）。STM32 は Flash に持たないので、GUI の設定と
             # 同じく再起動のたびに送り直す（`_resend_ui_settings`）
             self._ui_settings[packets.Param.LIDAR_FORMAT] = 1.0
@@ -413,6 +472,8 @@ class IoNode:
         self._poller = None
         self._uart_fd = -1
         self._pollerr = 0
+        #: 直前の `_poll_link` で読めると分かったバスのソケット（None = 分からない。`_recv_cmd` が自分で覗く）
+        self._bus_ready: set | None = None
         link.on_tx = self._on_tx
 
     def _on_telemetry_chain(self, extra):
@@ -758,10 +819,12 @@ class IoNode:
             for rx in self.link.poll():
                 if self._log is not None:
                     self._log_rx(rx)
-                msg = rx.decode()
+                # 待っている間に届いた TELEMETRY・PONG・CONFIG_ACK・LOG も捨てずに通常の受信と同じ経路へ
+                # 通す（ラッチ・時刻同期・E-Stop の表示・`vehicle_state` の配信。B-9）。`VERSION`・`LIMITS` は
+                # `tracker.feed` が `state` に入れる
+                msg = self.tracker.feed(rx.rx_ns, rx.type, rx.seq, rx.payload)
                 if isinstance(msg, packets.Version):
                     version = msg
-                    self.state.version = msg
                     self._log_event("handshake", {
                         "protocol_version": msg.protocol_version,
                         "expected": PROTOCOL_VERSION,
@@ -769,7 +832,6 @@ class IoNode:
                         "fw_id": msg.fw_id,
                     })
                 elif isinstance(msg, packets.Limits):
-                    self.state.limits = msg
                     self._log_event("limits", {
                         "max_speed_m_s": msg.max_speed_m_s,
                         "max_accel_m_s2": msg.max_accel_m_s2,
@@ -799,9 +861,12 @@ class IoNode:
     def _disarm_command() -> packets.Command:
         """DISARM。mode=DISARM, arm=0, 速度・舵角ゼロ。
 
-        **走行中に送ると制動にならない**（STM32 は ARM が外れると駆動電源を切る。v0.19 からは
-        止まるまで自分で制動してから切る）。走っていたかもしれない異常系では、先に
-        `_failsafe_packet` の制動を通すこと。
+        STM32 は ARM が外れると駆動電源を切る（v0.19 からは止まるまで自分で制動してから切る）。
+        それでも、**Pi が自分の判断で止める異常系**（`cmd`・`TELEMETRY` の途絶、デッドマン、舵の不追従、
+        GUI の E-Stop）では、走っていたかもしれないので先に `_failsafe_packet` の制動を通す——止めるのを
+        STM32 の DISARM 時の制動だけに任せない（上位が決めた停止を下位だけに守らせない。モジュールの
+        docstring の 2.）。STM32 が自分で先に止まっている理由（E-Stop・駆動電源ラッチ・再起動・
+        "ARM ignored"）では ARM 付きの制動は効かないので、これをそのまま送る（`_REARM_BRAKE_FIRST`）。
         """
         return packets.Command(
             mode=packets.Mode.DISARM, flags=0,
@@ -816,14 +881,21 @@ class IoNode:
         ときは、片側だけ入れ替えると最大約 2.4° ずれた）。`[control]` が入っていなければ、ステアの
         リンクの換算・TC・ABS が STM32 の既定値のまま走ることになる。
 
-        E-Stop・駆動電源ラッチ・STM32 の再起動の後は、人が ARM を入れ直すまで通さない
-        （`_update_rearm_latch`）。
+        E-Stop・駆動電源ラッチ・STM32 の再起動・GUI の E-Stop の後は、人が ARM を入れ直すまで通さない
+        （`_update_rearm_latch`）。GPIO6 を開けずにハートビートを出せていなければ通さない（`heartbeat_error`）。
+
+        **副作用がある**（`_update_rearm_latch` がラッチを立て・外す）。1回の判断で1回だけ呼ぶ。
         """
         if not self.allow_arm:
             return "--allow-arm が付いていません"
         rearm = self._update_rearm_latch()
         if rearm:
             return rearm
+        if self.heartbeat_error:
+            # 出すつもりだったハートビートを出せていない（lgpio が壊れた・権限が変わった等）。STM32 は一度も
+            # ハートビートを見ていない間 E-Stop を出さないので、io_node が固まっても車は止まらない。
+            # 承知の上の `--no-heartbeat`（`heartbeat_error` は空）とは分けて、こちらは ARM を封印する（B-2）
+            return self.heartbeat_error
         ver = self.state.version
         if ver is None:
             return "STM32 の protocol_version を確認できていません"
@@ -848,12 +920,15 @@ class IoNode:
         return ""
 
     def _update_rearm_latch(self) -> str:
-        """E-Stop・駆動電源ラッチ・STM32 の再起動の後と、STM32 が ARM を受け付けなかったと言ってきた
-        （`LOG` "ARM ignored"）後は、ARM を入れ直すまで通さない。理由を返す。
+        """E-Stop・駆動電源ラッチ・STM32 の再起動・GUI の E-Stop（`ui/event`）の後と、STM32 が ARM を
+        受け付けなかったと言ってきた（`LOG` "ARM ignored"）後は、ARM を入れ直すまで通さない。理由を返す。
 
-        ラッチが立っている間はもちろん、**収まった後も `cmd.arm` が一度 False になるまで**続ける。
+        ラッチが立っている間はもちろん、**収まった後も人の `cmd.arm` が一度 False になるまで**続ける。
         収まる前に外した ARM は数えない（E-Stop 中に外して入れ直してあると、解除した瞬間に走る）。
         `cmd` が届いていない間（途絶）も外したことにはしない——誰も「外す」と言っていない。
+        **telemetry_node が自分の判断で流す `arm=False`（デッドマン・E-Stop 保持・終了時など
+        `SYSTEM_CMD_SOURCES`）も数えない**。デッドマンは stale にならずに届き続けるので、数えると
+        「GUI が切れていただけ」でラッチが外れ、ARM を保持した GUI が戻った瞬間に走る（B-1）。
         `cmd` 途絶のデッドマンそのものはここでラッチしない（指令が戻れば元どおり通る）。
         """
         if self.state.estop_active:
@@ -864,7 +939,8 @@ class IoNode:
             return "駆動電源がラッチ中です（電源を入れ直してください）"
         if not self._rearm_reason:
             return ""
-        if self.cmd is not None and not self.cmd_stale and not self.cmd.arm:
+        if (self.cmd is not None and not self.cmd_stale and not self.cmd.arm
+                and self.cmd.source not in SYSTEM_CMD_SOURCES):
             self._rearm_reason = ""
             return ""
         return _REARM_MESSAGES[self._rearm_reason]
@@ -901,7 +977,16 @@ class IoNode:
     def _recv_cmd(self, now_ns: int) -> None:
         """バスから走行指令・`.sfl` 記録の意思（`log/ctrl`）・GUI イベントを取り込む。"""
         if self.sub is not None:
-            for topic, msg in self.sub.poll(0):
+            # poller で待っていれば、どのソケットが読めるかは分かっている（`_poll_link`）。読めるものが無い周は
+            # 呼ばない。poller が無い構成（シム・テストの偽物）は今までどおりここで覗く
+            ready, self._bus_ready = self._bus_ready, None
+            if ready is None:
+                msgs = self.sub.poll(0)
+            elif ready:
+                msgs = self.sub.poll(0, ready=ready)
+            else:
+                msgs = []
+            for topic, msg in msgs:
                 if topic == TOPIC_CMD:
                     self.cmd = msg
                     self._cmd_ns = now_ns
@@ -912,7 +997,7 @@ class IoNode:
                     self._on_ui_event(msg)
                 elif topic == TOPIC_SCAN_STEREO:
                     self._forward_stereo(msg, now_ns)
-        stale = self.cmd is None or (now_ns - self._cmd_ns) > CMD_TIMEOUT_NS
+        stale = self.cmd is None or (now_ns - self._cmd_ns) > self.cmd_timeout_ns
         if stale and not self.cmd_stale and self.cmd is not None:
             self.cmd_timeouts += 1
             self._log_event("cmd_timeout", {"source": self.cmd.source})
@@ -940,24 +1025,26 @@ class IoNode:
         self._ui_event_t_pub = msg.t_pub
         if msg.kind == "gui_connect" and self.buzzer is not None:
             self.buzzer.play(MELODY_GUI_CONNECT)
-        elif msg.kind == "tc_enable":
-            self.control_sync.set_wanted("tc_enable", 1.0 if msg.value else 0.0)
-            self._send_ui_setting(packets.Param.TC_ENABLE, 1.0 if msg.value else 0.0)
-        elif msg.kind == "tv_enable":
-            self.control_sync.set_wanted("tv_enable", 1.0 if msg.value else 0.0)
-            self._send_ui_setting(packets.Param.TV_ENABLE, 1.0 if msg.value else 0.0)
-        elif msg.kind == "wheel_lift_guard_enable":
-            self.control_sync.set_wanted("wheel_lift_guard_enable", 1.0 if msg.value else 0.0)
-            self._send_ui_setting(packets.Param.WHEEL_LIFT_GUARD_ENABLE, 1.0 if msg.value else 0.0)
-        elif msg.kind == "abs_enable":
-            self.control_sync.set_wanted("abs_enable", 1.0 if msg.value else 0.0)
-            self._send_ui_setting(packets.Param.ABS_ENABLE, 1.0 if msg.value else 0.0)
-        elif msg.kind == "brake_hold_enable":
-            self.control_sync.set_wanted("brake_hold_enable", 1.0 if msg.value else 0.0)
-            self._send_ui_setting(packets.Param.BRAKE_HOLD_ENABLE, 1.0 if msg.value else 0.0)
-        elif msg.kind == "auto_stop_margin_cm":
-            self.control_sync.set_wanted("auto_stop_margin_cm", msg.float_value)
-            self._send_ui_setting(packets.Param.AUTO_STOP_MARGIN_CM, msg.float_value)
+        elif msg.kind == UI_EVENT_ESTOP:
+            self._on_gui_estop()
+        elif msg.kind in _UI_CONFIG_PARAMS:
+            value = msg.float_value if msg.kind in _UI_FLOAT_KINDS else (1.0 if msg.value else 0.0)
+            if self.control_sync.manages(msg.kind):
+                # `[control]` の同期が持つ項目: 望む値を差し替えれば `tick` が送って読み戻す。ここで直接も
+                # 送ると同じ ConfigSet が2回出る（VC-4）。再起動の後の送り直しも `ControlParamSync` に任せる
+                self.control_sync.set_wanted(msg.kind, value)
+            else:
+                self._send_ui_setting(_UI_CONFIG_PARAMS[msg.kind], value)
+
+    def _on_gui_estop(self) -> None:
+        """GUI の E-Stop（telemetry_node の `_ctl_estop` が `ui/event` で伝える）。人が ARM を外して入れ直すまで
+        ARM を通さない。telemetry_node の `_estop_hold` と同じ意味だが、あちらはメモリにしか無く
+        telemetry_node の再起動で消える。ラッチは io_node に集める（A-2）。走っていれば制動してから
+        DISARM（`_REARM_BRAKE_FIRST`）。"""
+        self._rearm_reason = REARM_GUI_ESTOP
+        self._log_event("gui_estop", {})
+        self._push_stm_log("W", "Pi: GUI の E-Stop。ARM の入れ直しまで止める")
+        print("\n!! GUI の E-Stop — ARM を一度外して入れ直すまで止める", file=sys.stderr, flush=True)
 
     def _send_command(self, pkt: packets.Command | None = None,
                        encoded: bytes | None = None) -> None:
@@ -996,9 +1083,11 @@ class IoNode:
         # `cmd_stale` と同じ「安全側へ倒す」判断なので、誤検知しても起きるのは早めの停止だけ
         # （危険側には振れない）
         if self._arm_block_reason():
-            if self._rearm_reason == REARM_STEER_STUCK and self._last_armed_pkt is not None:
-                # 舵が追従しない（`_check_steer`）。走っていたなら最大制動で止めてから DISARM に落とす
-                # （いきなり DISARM すると駆動電源が切れ、制動できずに惰行する）
+            if self._rearm_reason in _REARM_BRAKE_FIRST and self._last_armed_pkt is not None:
+                # 舵が追従しない（`_check_steer`）・GUI の E-Stop。Pi が自分で決めた停止で、STM32 はまだ ARM の
+                # まま。走っていたなら最大制動で止めてから DISARM に落とす（止めるのを STM32 の DISARM 時の
+                # 制動だけに任せない。`_REARM_BRAKE_FIRST`）。E-Stop など STM32 が先に止まっている理由は
+                # ARM 付きの制動が効かないので、下でそのまま DISARM
                 return self._failsafe_packet(time.monotonic_ns())
             self._last_armed_pkt = None
             self._failsafe_since_ns = None
@@ -1011,7 +1100,15 @@ class IoNode:
             return self._brake_packet(self._last_armed_pkt)
         # 同じ「安全側へ倒す」でも、走っていたかもしれないので DISARM の前に制動を通す。
         # telemetry_node のデッドマン（GUI の指令の途絶）は `cmd` 自体は届き続けるので、
-        # 発行元で見分ける
+        # 発行元で見分ける。
+        # **この3つはどれもラッチしない（仕様。B-3）**: 原因が収まれば（指令が戻る・`TELEMETRY` が戻る＝
+        # health が OK）、ARM のまま届いている `cmd` を ARM の入れ直し無しでそのまま通し、走行を再開する。
+        # `TELEMETRY` の途絶（FAULT）は「STM32→Pi の受信だけが切れた」場合を含み、STM32 はその間も
+        # こちらの COMMAND（制動→DISARM）を受けて ARM を保ったまま止まっている。人は GUI で ARM を
+        # 保持しており（GUI の途絶はデッドマンが別に止める）、本番で一瞬の受信の途切れのたびに人が
+        # ARM を入れ直さないと走れないのを避ける。両方向とも切れて STM32 が自分で COMMAND の途絶を
+        # 検出した場合は、STM32 が ARM を受け付けなくなり "ARM ignored" を返すので `REARM_LINK_LOST`
+        # でラッチする（`_on_stm_log`）。2026-12-08 バンビの判断で自動復帰を維持
         if (self.cmd_stale or self.state.health == "FAULT"
                 or self.cmd.source == DEADMAN_SOURCE):
             return self._failsafe_packet(time.monotonic_ns())
@@ -1105,7 +1202,7 @@ class IoNode:
         次の定期送信の時刻の早い方）待ってから、来ている分だけ読む。
 
         **フレームが揃うまではここで待ち続ける。** UART のドライバは1フレーム（TELEMETRY で
-        91バイト）を十数バイトずつに分けて渡すので、1フレームにつき約6回起こされる。起こされる
+        ペイロード 102＋枠 7 = 109バイト）を十数バイトずつに分けて渡すので、1フレームにつき数回起こされる。起こされる
         たびにループ1周（指令の判定・健全性・表示の更新）を回していた頃は、何も変わっていない
         周が全体の6割を占め、それだけで CPU を使っていた（実機 DISARM で毎秒約620周のうち、
         フレームの完成・指令の到着・定期送信は約250周）。途中までしか届いていない間は残りを
@@ -1123,8 +1220,11 @@ class IoNode:
             if any(sock == self._uart_fd and (ev & self._pollerr) for sock, ev in events):
                 raise OSError("UART の fd がエラー状態です（切断？）")
             frames = self.link.poll(block=False)
+            # 読めるバスのソケット。`_recv_cmd` がこれを `Subscriber.poll(ready=...)` に渡し、
+            # 同じ周で zmq の poll をもう一度呼ばない（P-6）
+            self._bus_ready = {sock for sock, _ in events if sock != self._uart_fd}
             # フレームが揃った・時間切れ・バス（`cmd` など）に届いた、のどれかなら1周回す
-            if frames or any(sock != self._uart_fd for sock, _ in events) or not events:
+            if frames or self._bus_ready or not events:
                 return frames
             now_ns = time.monotonic_ns()
             if now_ns >= deadline_ns:
@@ -1269,11 +1369,13 @@ class IoNode:
                 self._diag_loop_prev_ns = self._diag_loop_max_ns
                 self._diag_loop_max_ns = 0
                 self._diag_loop_window_end_ns = now + NS
+            # `_arm_block_reason` はラッチを立て・外す副作用を持つので1回だけ呼ぶ（B-9）
+            block = self._arm_block_reason()
             self.bridge.publish_diag(
                 self.state, self.sync, self.link.stats,
                 heartbeat=self.heartbeat,
-                arm_inhibited=bool(self._arm_block_reason()),
-                arm_inhibit_reason=self._arm_block_reason(),
+                arm_inhibited=bool(block),
+                arm_inhibit_reason=block,
                 stm_log=self.stm_log,
                 cmd_source=self.cmd.source if self.cmd else "",
                 cmd_stale=self.cmd_stale,
@@ -1408,8 +1510,13 @@ def _open_bus(args: argparse.Namespace):
 
 
 def _open_gpio(args: argparse.Namespace):
-    """`(heartbeat, indicator, buzzer)`。`--require-gpio` なのに開けなければ None。"""
+    """`(heartbeat, indicator, buzzer, heartbeat_error)`。`--require-gpio` なのに開けなければ None。
+
+    `heartbeat_error` は「出すつもりだったハートビートを開けなかった」理由（空 = 開けた／`--no-heartbeat`）。
+    io_node は起動し続けて監視・表示は続けるが、`--allow-arm` でも ARM を封印する（`IoNode.heartbeat_error`、B-2）。
+    """
     heartbeat = indicator = None
+    heartbeat_error = ""
     if not args.no_heartbeat:
         pin = open_output(PIN_HEARTBEAT)
         if pin is None:
@@ -1417,7 +1524,9 @@ def _open_gpio(args: argparse.Namespace):
             if args.require_gpio:
                 _log.warning(msg)
                 return None
-            _log.warning(f"{msg}。--require-gpio で起動を止められる")
+            heartbeat_error = (f"GPIO{PIN_HEARTBEAT}（E-Stop ハートビート）を開けませんでした。io_node のログを見て"
+                               "lgpio・権限を直し、io_node を再起動してください（承知の上で動かすなら --no-heartbeat）")
+            _log.warning(f"{msg}。ARM は封印する（監視は続ける）。--require-gpio なら起動を止める")
         else:
             heartbeat = Heartbeat(pin)
             _log.info(f"E-Stop ハートビート GPIO{PIN_HEARTBEAT} "
@@ -1443,7 +1552,7 @@ def _open_gpio(args: argparse.Namespace):
             buzzer.play(MELODY_BOOT)
             _log.info(f"起動音 GPIO{PIN_BUZZER}")
 
-    return heartbeat, indicator, buzzer
+    return heartbeat, indicator, buzzer, heartbeat_error
 
 
 def _print_stats(node: "IoNode", link, heartbeat, duration_s: float | None) -> None:
@@ -1521,7 +1630,7 @@ def main(argv: list[str] | None = None) -> int:
     if gpio is None:
         link.close()
         return 2
-    heartbeat, indicator, buzzer = gpio
+    heartbeat, indicator, buzzer, heartbeat_error = gpio
 
     # 足回りの制御の調整パラメータ。読めなくても io_node は止めない（STM32 の既定値で
     # 走れる）が、黙って無視もしない——`LinkDiag.control_params_status` が `invalid` になる
@@ -1533,11 +1642,14 @@ def main(argv: list[str] | None = None) -> int:
         control_params_error = f"vehicle.toml の [control] を読めません: {e}"
         _log.warning(f"{control_params_error}（STM32 の既定値のまま走ります）")
 
+    # `vehicle.toml` はここで1回だけ読んで渡す（import の時点では読まない。A-5）
+    vehicle = _vehicle()
     node = IoNode(link, log=log, log_meta=log_meta, heartbeat=heartbeat,
                   indicator=indicator, buzzer=buzzer, pub=pub, sub=sub, allow_arm=args.allow_arm,
                   max_speed=args.max_speed,
-                  max_steer=min(args.max_steer, VEHICLE_MAX_STEER),
-                  control_params=control_params, control_params_error=control_params_error)
+                  max_steer=min(args.max_steer, vehicle.max_steer),
+                  control_params=control_params, control_params_error=control_params_error,
+                  heartbeat_error=heartbeat_error, vehicle=vehicle)
 
     def _shutdown(*_):
         node.stop()
@@ -1579,7 +1691,7 @@ def main(argv: list[str] | None = None) -> int:
         source = "LIMITS" if lim else "未受信（受信するまで ARM は通らない）"
         print("#\n#  ★★ --allow-arm 指定。バスの cmd が STM32 に届く＝モータが回りうる。")
         _log.info(f"実効クランプ: 速度 ±{eff_speed:.3f} m/s / 舵角 ±{eff_steer:.3f} rad（出所: {source}）")
-        _log.info(f"cmd が {CMD_TIMEOUT_NS // 1_000_000}ms 途絶したら最大制動 → 停止後に DISARM")
+        _log.info(f"cmd が {node.cmd_timeout_ns // 1_000_000}ms 途絶したら最大制動 → 停止後に DISARM")
         _log.info("protocol_version の一致と [control] の同期が済むまで ARM は通らない")
         _log.info("車輪を浮かせるか、周囲に人と物が無いことを確認すること")
     else:

@@ -380,6 +380,28 @@ class TestFrameParser(unittest.TestCase):
         self.assertEqual(self.parser.stats.unknown_type, 1)
         self.assertEqual(self.parser.stats.crc_error, 0)
 
+    def test_false_sync_does_not_hold_back_the_next_frames(self):
+        """型と LEN が正しい偽の SYNC の後ろの本物のフレーム（LEN より短い PONG）を、LEN ぶん溜まるのを待たずに返す。"""
+        fake = b"\xaa\x55" + bytes((packets.Telemetry.TYPE, 0, packets.Telemetry.LEN)) + b"\x00" * 3
+        frames = self.parser.feed(fake + self.enc.encode(packets.Pong(ping_id=42)))
+        self.assertEqual([f.decode().ping_id for f in frames], [42])
+        self.assertEqual(self.parser.stats.crc_error, 1)
+
+    def test_false_sync_split_across_feeds(self):
+        """後ろのフレームが少しずつ届いても、揃った時点で返す（揃うまでは待つ）。"""
+        fake = b"\xaa\x55" + bytes((packets.Telemetry.TYPE, 0, packets.Telemetry.LEN))
+        real = self.enc.encode(packets.Pong(ping_id=43))
+        self.assertEqual(self.parser.feed(fake + real[:-1]), [])
+        frames = self.parser.feed(real[-1:])
+        self.assertEqual([f.decode().ping_id for f in frames], [43])
+
+    def test_partial_frame_with_an_incomplete_sync_inside_is_kept(self):
+        """待っている本物のフレームの中の 0xAA 0x55（CRC の揃わない偽物）では捨てない。"""
+        data = self._telemetry(speed=struct.unpack("<h", b"\xAA\x55")[0])
+        got = [f for b in data for f in self.parser.feed(bytes([b]))]
+        self.assertEqual(len(got), 1)
+        self.assertEqual(self.parser.stats.crc_error, 0)
+
     def test_log_shorter_than_its_fixed_part_is_a_len_error(self):
         """LEN=0 の LOG は severity が無く decode できない。フレームとして返さない。"""
         frames = self.parser.feed(build_frame(packets.Log.TYPE, 0, b"") + self._telemetry(speed=6))

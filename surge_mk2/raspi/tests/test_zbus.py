@@ -300,6 +300,22 @@ class TestPubSub(BusCase):
         self.assertEqual(got[-1][1].source, "test")
         self.assertAlmostEqual(got[-1][1].target_steer, 0.2)
 
+    def test_poll_with_known_ready_sockets_does_not_poll_again(self):
+        """呼び出し側が既に待って読めると分かっているなら、zmq の poll を呼び直さない（P-6）。"""
+        from unittest import mock
+
+        from raspi.bus import Publisher, Subscriber
+
+        pub = self.track(Publisher("control"))
+        sub = self.track(Subscriber([TOPIC_CMD]))
+        time.sleep(0.2)
+        pub.send(TOPIC_CMD, DriveCmd(mode=1, source="ready"))
+        time.sleep(0.05)
+        with mock.patch.object(sub.poller, "poll", side_effect=AssertionError("呼ばない")):
+            self.assertEqual(sub.poll(0, ready=set()), [])        # 読めると言われていないソケットは読まない
+            got = sub.poll(0, ready={sub.socks[TOPIC_CMD]})
+        self.assertEqual([m.source for _, m in got], ["ready"])
+
     def test_unknown_topic_cannot_be_subscribed(self):
         from raspi.bus import Subscriber
 

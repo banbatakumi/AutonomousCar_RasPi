@@ -87,6 +87,54 @@ class TestUiSettingsSurviveStmRestart(unittest.TestCase):
                         min(i for i, k in enumerate(kinds) if k == "ConfigSet"))
 
 
+class TestUiSettingIsSentOnce(unittest.TestCase):
+    """`[control]` が持つ ON/OFF は同期（`ControlParamSync`）だけが送る。io_node が直接も送ると同じ
+    ConfigSet が2回出ていた（VC-4）。`[control]` に無い項目（自動停止のマージン）は直接送る。"""
+
+    def _sets(self, link):
+        from raspi.proto import packets
+        from raspi.proto.framing import HEADER_SIZE
+        msgs = [packets.BY_TYPE[f[2]].decode(f[HEADER_SIZE:HEADER_SIZE + f[4]]) for f in link.sent]
+        return [(m.param_id, m.value) for m in msgs if isinstance(m, packets.ConfigSet)]
+
+    def test_a_control_managed_switch_is_sent_once(self):
+        from raspi.proto import packets
+        link = FakeLink()
+        node = IoNode(link, control_params={"abs_enable": 1.0})
+        node.control_sync.tick(0)
+        node.control_sync.on_ack(packets.ConfigAck(param_id=packets.Param.ABS_ENABLE, applied=1.0,
+                                                   result=packets.ConfigResult.OK))
+        link.sent.clear()
+        node._on_ui_event(UiEvent(kind="abs_enable", value=False, seq=1, t_pub=1))
+        node.control_sync.tick(10**9)
+        self.assertEqual(self._sets(link), [(packets.Param.ABS_ENABLE, 0.0)])
+
+    def test_a_setting_outside_control_is_sent_directly(self):
+        from raspi.proto import packets
+        link = FakeLink()
+        node = IoNode(link, control_params={"abs_enable": 1.0})
+        link.sent.clear()
+        node._on_ui_event(UiEvent(kind="auto_stop_margin_cm", float_value=25.0, seq=1, t_pub=1))
+        self.assertEqual(self._sets(link), [(packets.Param.AUTO_STOP_MARGIN_CM, 25.0)])
+
+
+class TestHandshakeKeepsOtherFrames(unittest.TestCase):
+    """`handshake()` の待ちの間に届いた TELEMETRY も通常の受信と同じ経路を通る（B-9）。"""
+
+    def test_telemetry_during_the_handshake_is_not_dropped(self):
+        from raspi.proto import packets
+        link = FakeLink()
+        node = IoNode(link)
+        link.reset_input = lambda: None          # 待ちの間に届いた、として先に積んでおく
+        link.feed(packets.Telemetry(speed=321, flags=packets.FLG_ESTOP_ACTIVE))
+        link.feed(packets.Version(protocol_version=packets.PROTOCOL_VERSION))
+        link.feed(packets.Limits(max_speed_m_s=5.0))
+        ver = node.handshake(timeout_s=0.2)
+        self.assertIsNotNone(ver)
+        self.assertIsNotNone(node.state.limits)
+        self.assertEqual(node.state.telemetry.speed, 321)
+        self.assertTrue(node.state.estop_active)
+
 class TestBootVersionMeansRestart(unittest.TestCase):
     """稼働1秒未満の再起動は `t_us` の後退で見えない。自発の VERSION（起動バースト）で検出する。"""
 

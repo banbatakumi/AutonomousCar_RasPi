@@ -431,3 +431,37 @@ class TestRunSurvivesProcessFrameException(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBandCentroidVectorized(unittest.TestCase):
+    """`_band_centroid` の numpy 化（P-8）が、行ごとに `_thin_runs` を回していた元の実装と同じ結果を返す。"""
+
+    @staticmethod
+    def _reference(mask, v0, v1, max_width_px):
+        from raspi.nodes.line_perception_node import _MIN_BAND_FRAC, _thin_runs
+        v0, v1 = max(0, v0), min(mask.shape[0], v1)
+        if v1 <= v0:
+            return None
+        us, vs = [], []
+        for r in range(v0, v1):
+            for u in _thin_runs(mask[r], max_width_px):
+                us.append(u)
+                vs.append(r)
+        if not vs:
+            return None
+        frac = len(set(vs)) / (v1 - v0)
+        if frac < _MIN_BAND_FRAC:
+            return None
+        return float(np.mean(us)), float(np.mean(vs)), frac
+
+    def test_same_as_the_row_loop(self):
+        from raspi.nodes.line_perception_node import _band_centroid
+        rng = np.random.default_rng(0)
+        for density in (0.0, 0.02, 0.1, 0.5, 0.95, 1.0):
+            for _ in range(20):
+                mask = rng.random((60, 80)) < density
+                v0 = int(rng.integers(-5, 50))
+                v1 = v0 + int(rng.integers(0, 30))
+                w = int(rng.integers(1, 12))
+                self.assertEqual(_band_centroid(mask, v0, v1, w), self._reference(mask, v0, v1, w),
+                                 (density, v0, v1, w))

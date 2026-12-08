@@ -1,6 +1,6 @@
 """`raspi/core/vehicle.py` の読み手のテスト。**読めない・おかしい `vehicle.toml` で落ちないこと。**
 
-io_node は import の時点で `Vehicle.load()` を呼ぶ（`CMD_TIMEOUT_NS`）。ここが例外を出すと
+io_node は起動時（`main`）に `Vehicle.load()` を呼ぶ。ここが例外を出すと
 io_node が起動できず、systemd が再起動を繰り返す。
 
     python3 -m unittest discover -s raspi/tests -t .

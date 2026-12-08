@@ -180,6 +180,22 @@ class TestSeqlock(RingCase):
         self.assertIsNone(r.latest())
 
 
+    def test_reader_fences_between_the_seq_and_the_pixels(self):
+        """読み手は `seq` を読んだ後、画素を読む前にバリアを通す（`latest`・`read`・`find` のどれでも）。
+
+        メモリ順序そのものは x86/Mac では再現できないので、バリアの呼び出しの位置を確かめる。
+        """
+        from unittest import mock
+
+        from raspi.bus import shm_ring
+        r = self.create(n_slots=4)
+        desc = r.write(frame(1), t_capture_ns=10)
+        for get in (r.latest, lambda: r.read(desc), lambda: r.find(10, 5)):
+            with mock.patch.object(shm_ring, "_fence") as fence:
+                ref = get()
+            self.assertIsNotNone(ref)
+            fence.assert_called_once_with()
+
 class TestReadByDesc(RingCase):
     """バス経由で説明だけ受け取った読み手の経路。"""
 

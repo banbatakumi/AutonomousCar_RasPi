@@ -1229,6 +1229,58 @@ class TestPumpSupervision(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(stop.done())
 
 
+class TestVehicleStateAge(unittest.TestCase):
+    """io_node が止まっても `vs` は最後の値のまま送られる。古さを載せる（A-3）。"""
+
+    def test_age_and_stale_flag_are_in_the_snapshot(self):
+        srv, link, auto, snap = TestSnapshotSendsSlowPartsOnlyOnChange._server(self)
+        vs = srv.sub.latest[tn.TOPIC_VEHICLE_STATE]
+        vs.t_pub = time.monotonic_ns()
+        s = snap()
+        self.assertLess(s["vs_age_ms"], tn.VS_STALE_NS / 1e6)
+        self.assertFalse(s["vs_stale"])
+        vs.t_pub = time.monotonic_ns() - tn.VS_STALE_NS - 10**8
+        s = snap()
+        self.assertGreater(s["vs_age_ms"], tn.VS_STALE_NS / 1e6)
+        self.assertTrue(s["vs_stale"])
+        del srv.sub.latest[tn.TOPIC_VEHICLE_STATE]
+        s = snap()
+        self.assertIsNone(s["vs_age_ms"])
+        self.assertTrue(s["vs_stale"])
+
+
+class TestStatusCarriesDeployVersion(unittest.TestCase):
+    """status（GUI が最初に受け取る）に配ったコードの版を載せる（C-2）。"""
+
+    def test_version_is_read_once(self):
+        from unittest import mock
+        srv = tn.TelemetryServer.__new__(tn.TelemetryServer)
+        v = {"commit": "abc", "dirty": "", "deployed_at": "", "source": "deploy"}
+        with mock.patch.object(tn.deploy_version, "read", return_value=v) as rd:
+            self.assertEqual(srv._deploy_version(), v)
+            self.assertEqual(srv._deploy_version(), v)
+        self.assertEqual(rd.call_count, 1)
+
+
+class TestLargeDownloadsAreSerialized(unittest.TestCase):
+    """録画（最大 256MB）を同時に何本も全量メモリへ載せない。"""
+
+    def test_a_second_large_download_is_refused_while_one_is_loading(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        srv = tn.TelemetryServer.__new__(tn.TelemetryServer)
+        srv.logs_dir = Path(td.name)
+        srv._large_downloads = __import__("threading").BoundedSemaphore(1)
+        p = srv.logs_dir / "a.mp4"
+        p.write_bytes(b"x")
+        from unittest import mock
+        with mock.patch.object(tn, "MAX_INLINE_LOG_BYTES", 0):
+            srv._large_downloads.acquire()                 # 1本読み込み中
+            self.assertEqual(srv._serve_log_file("/logs/a.mp4").status_code, 503)
+            srv._large_downloads.release()
+            self.assertEqual(srv._serve_log_file("/logs/a.mp4").status_code, 200)
+            self.assertEqual(srv._serve_log_file("/logs/a.mp4").status_code, 200)   # 読み終われば返す
+
 class TestLogsDeleteGuard(unittest.TestCase):
     """`logs_delete` は記録中のファイルを消さない（消すと書き手は消えた実体へ書き続ける）。"""
 

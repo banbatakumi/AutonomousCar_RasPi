@@ -348,6 +348,18 @@ class LineScan(MsgBase):
     reason: str = ""
 
 
+#: `DriveCmd.source` のうち、**人の操作ではなく** telemetry_node が自分の判断で流す指令の発行元。
+#: どれも `arm=False`（またはそれに準じる止める指令）で、io_node の再 ARM ラッチ
+#: （`io_node._update_rearm_latch`）は**これらを「人が ARM を外した」に数えない**。数えると、
+#: E-Stop の後に GUI が切れてデッドマンが流れただけでラッチが外れ、GUI が ARM のまま戻った瞬間に走る（レビュー B-1）
+CMD_SOURCE_DEADMAN = "deadman"            #: 操縦者の指令の途絶（`telemetry_node._publish_cmd`）
+CMD_SOURCE_ESTOP_HOLD = "estop_hold"      #: GUI の E-Stop の後、人が ARM を入れ直すまで ARM を落として中継
+CMD_SOURCE_SHUTDOWN = "shutdown"          #: telemetry_node の終了時
+CMD_SOURCE_VS_STALE = "vs_stale"          #: `vehicle_state` が古い（io_node が止まった等）ので ARM を落として中継
+SYSTEM_CMD_SOURCES = frozenset({CMD_SOURCE_DEADMAN, CMD_SOURCE_ESTOP_HOLD,
+                                CMD_SOURCE_SHUTDOWN, CMD_SOURCE_VS_STALE})
+
+
 class DriveCmd(MsgBase):
     """走行指令。GUI（MANUAL）または planning_node（AUTO）が publish する。
 
@@ -405,7 +417,7 @@ class DriveCmd(MsgBase):
     #: **この指令が届いている間だけ**入れ、届かなくなったら元へ戻す（`raspi/core/control_params.py`
     #: の `OVERRIDABLE`）。GUI からの指令では常に空
     fw_overrides: dict[str, float] = msgspec.field(default_factory=dict)
-    source: str = ""                       #: 誰が出したか（"gui" / "planning" / "safety"）
+    source: str = ""                       #: 誰が出したか（"gui:<名前>" / "auto:<モード>" / `SYSTEM_CMD_SOURCES` など）
 
 
 class LinkDiag(MsgBase):

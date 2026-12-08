@@ -194,6 +194,9 @@ class E2EFusionNode(E2ENodeBase[FusionOnnx]):
     MODEL_TOPIC = TOPIC_E2E_FUSION_MODEL
     PLAN_TOPIC = TOPIC_E2E_FUSION_PLAN
     MODEL_CONF = MODEL_CONF
+    #: 走行中に GUI でモデルを切り替えても、ONNX のセッションを作る間（数百ms〜秒）推論を止めない
+    #: （`StereoE2ENode` と同じ。レビュー P-2）
+    BACKGROUND_LOAD = True
 
     def __init__(self, *, model: FusionOnnx | None = None, models_dir: Path | None = None,
                  model_name: str = "", vehicle: Vehicle | None = None) -> None:

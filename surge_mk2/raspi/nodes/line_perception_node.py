@@ -151,15 +151,19 @@ def _band_centroid(mask: np.ndarray, v0: int, v1: int,
     v1 = min(mask.shape[0], v1)
     if v1 <= v0:
         return None
-    us: list[float] = []
-    vs: list[int] = []
-    for r in range(v0, v1):
-        for u in _thin_runs(mask[r], max_width_px):
-            us.append(u)
-            vs.append(r)
-    if not vs:
+    # 帯をまとめて差分で連続区間を取る（行ごとの `_thin_runs` を Python の二重ループで回していたのと同じ結果。
+    # P-8）。`np.nonzero` は行優先で返すので、各行の立ち上がりと立ち下がりは同じ順に並び、組にできる
+    band = mask[v0:v1].astype(np.int8)
+    pad = np.zeros((band.shape[0], 1), np.int8)
+    edges = np.diff(np.concatenate((pad, band, pad), axis=1), axis=1)
+    rows, starts = np.nonzero(edges == 1)
+    _, ends = np.nonzero(edges == -1)
+    thin = (ends - starts) <= max_width_px
+    if not thin.any():
         return None
-    frac = len(set(vs)) / (v1 - v0)
+    us = (starts[thin] + ends[thin]).astype(np.float64) / 2.0
+    vs = rows[thin] + v0
+    frac = len(np.unique(vs)) / (v1 - v0)
     if frac < _MIN_BAND_FRAC:
         return None
     return float(np.mean(us)), float(np.mean(vs)), frac

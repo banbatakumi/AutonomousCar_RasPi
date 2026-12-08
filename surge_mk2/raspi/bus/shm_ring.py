@@ -341,6 +341,10 @@ class FrameRing:
             return None                      # 書き込み中
         desc = FrameDesc(self.name, slot, seq, t_cap, fid,
                          self.width, self.height, self.fmt, self.stride, nbytes)
+        # seqlock の読み手の前段のバリア: 呼び出し側が画素を読むのが、いま読んだ `seq` より前に
+        # 繰り上がらないようにする（`still_valid()` の後段のバリアと対）。無いと、書き込み途中の画素を
+        # 先に読み、書き終わった後の同じ偶数の `seq` を前後2回見て「上書きされていない」と判定しうる
+        _fence()
         return FrameRef(self, desc, lock)
 
     def read(self, desc: FrameDesc) -> FrameRef | None:
@@ -358,6 +362,8 @@ class FrameRing:
         lock, t_cap, fid, nbytes = self._read_slot_meta(desc.slot)
         if lock % 2 == 1 or fid != desc.frame_id:
             return None
+        # seqlock の前段のバリア（`latest` と同じ）
+        _fence()
         return FrameRef(self, desc._replace(nbytes=nbytes, t_capture_ns=t_cap), lock)
 
     def find(self, t_capture_ns: int, tol_ns: int) -> FrameRef | None:
@@ -380,6 +386,8 @@ class FrameRing:
                 best_dt = dt
                 best = FrameRef(self, FrameDesc(self.name, slot, s, t_cap, fid, self.width,
                                                 self.height, self.fmt, self.stride, nbytes), lock)
+        if best is not None:
+            _fence()                         # seqlock の前段のバリア（`latest` と同じ）
         return best
 
     # ── 後始末 ──

@@ -74,11 +74,12 @@ PY="$ROOT/.venv/bin/python -u"
 UNITS=(surge-io surge-camera surge-telemetry surge-planning surge-cam-track surge-cam-e2e surge-e2e-fusion surge-line-perception surge-stereo surge-stereo-e2e surge-arrow-signal surge-mdns)
 WITH_LOGGER=0
 
-# `--max-speed` / `--max-steer` は **STM32 から `LIMITS`（車両の物理的な上限）を受け取るまでの
-# フォールバック**。受け取った後は io_node が `LIMITS` の値で丸める（`io_node._send_command`）ので、
-# 実車の上限を変えたいときはここではなく STM32 側の定数を直すこと。
-# `--max-steer` は路面舵角 [rad]。`vehicle.toml` の `max_steer`（ステアのリンクの換算を通した
-# 最大路面舵角）より大きい値を渡しても、io_node がそこで頭打ちにする。
+# 走行の上限（速度・舵角）は **STM32 から受け取る `LIMITS`（車両の物理的な上限）だけ**で決まる。
+# io_node は `LIMITS` を受け取るまで ARM を通さない（`io_node._arm_block_reason`）ので、io_node の
+# `--max-speed`/`--max-steer` は走行には一度も効かない（ARM していない間の表示用の既定。「LIMITS を受け取るまでの
+# フォールバック」ではない。レビュー VC-5・A-5）。値は Pi・GUI の仮の上限（`convert.FALLBACK_MAX_SPEED_M_S`）と
+# 揃えてあり、`raspi/tests/test_generated_limits.py` が突き合わせる。
+# 実車の上限を変えたいときは STM32 側の定数を直すこと。
 # 据え切りを続けるとステア MD が過熱するので `temp[2]` を見ておくこと。
 ARM="--allow-arm --max-speed 3.0 --max-steer 0.524"
 MODE="arm 有効"
@@ -88,7 +89,10 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-case "${1:-}" in
+# 引数は全部見る（`--safe --with-logger` のように並べられる。以前は先頭の1つしか見ず、2つ目以降を黙って捨てていた）。
+# 知らない引数は打ち間違いなので止める（`--saf` で黙って ARM 有効のまま入るのを避ける）
+for opt in "$@"; do
+case "$opt" in
   --safe)   ARM=""; MODE="arm 封印（DISARM 固定）" ;;
   --with-logger) WITH_LOGGER=1; UNITS+=(surge-logger) ;;
   --remove)
@@ -109,7 +113,11 @@ case "${1:-}" in
     systemctl enable --now bluetooth 2>/dev/null || true
     echo "削除した"
     exit 0 ;;
+  *)
+    echo "知らない引数: $opt（使えるのは --safe --with-logger --remove）" >&2
+    exit 2 ;;
 esac
+done
 
 write_unit() {          # write_unit <名前> <説明> <ExecStart の引数> [After...]
   local name=$1 desc=$2 args=$3 after=${4:-}
@@ -182,8 +190,10 @@ systemctl restart systemd-logind || true
 #
 # アイドルの固定消費（約2.5W）が大きいので、クロックを絞ると瞬時電力は
 # 下がるが**その分だけ時間が伸びて総エネルギーは変わらない**（race to idle）。
-# よって `scaling_max_freq` や governor はいじらない。**ondemand のままが正解。**
-# 下げる意味があるのはピーク電流・発熱・ファン回転を抑えたいときだけ。
+# よって governor はいじらない。**ondemand のままが正解。**
+# 下げる意味があるのはピーク電流・発熱・ファン回転を抑えたいときだけで、`scaling_max_freq` は
+# その目的で telemetry_node が ARM/DISARM に合わせて書き換えている（DISARM 中 1.5GHz・ARM 中 2.0GHz。
+# `raspi/io/cpufreq.py`、書き込み権限は下の surge-telemetry の drop-in）。このスクリプト自身は固定値を書かない
 #
 # ここで削るのは「仕事をしていないのに消えている分」だけにする。
 #
@@ -235,6 +245,9 @@ EOF
 
 # **`--log` は付けない。** `.sfl` の記録は GUI の「ログ」タブ（`log/ctrl`）で
 # セッション中に開始/停止する運用にしたため、既定では記録なしで起動する
+# `--require-gpio` は付けない: GPIO6 を開けなくても io_node は起動し続けて監視・表示を続け、その代わり
+# `--allow-arm` でも ARM を封印して理由を GUI に出す（`io_node._open_gpio` の `heartbeat_error`。B-2）。
+# 起動を止めると GUI から原因が見えず、E-Stop・電池などの監視も止まる
 IO_ARGS="raspi.nodes.io_node --quiet $ARM"
 write_unit surge-io        "UART/GPIO ノード" "$IO_ARGS"
 # io_node は GPIO6 のハートビート（5ms ごとのトグル）を自分で出している。カメラの推論・SLAM と

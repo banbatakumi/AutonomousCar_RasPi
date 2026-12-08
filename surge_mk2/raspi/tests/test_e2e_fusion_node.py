@@ -272,6 +272,13 @@ class TestModelChoiceInRun(_Tmp):
         self.assertEqual(self.node.model_name, "old")
 
 
+
+class TestBackgroundLoad(unittest.TestCase):
+    """走行中のモデル切り替えで推論を止めない（ONNX のセッションは別スレッドで作る。P-2）。"""
+
+    def test_models_are_loaded_in_the_background(self):
+        self.assertTrue(E2EFusionNode.BACKGROUND_LOAD)
+
 class TestMissingLeft(_Tmp):
     """左右の組が揃ったときだけ画像を使い、揃わなければ画像を伏せる。"""
 

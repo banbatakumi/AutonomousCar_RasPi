@@ -287,7 +287,6 @@ class Publisher:
                  thread_safe: bool = False) -> None:
         self.node = node
         self.endpoint = endpoint or endpoint_for_node(node)
-        self._own_ctx = ctx is None
         self.ctx = ctx or zmq.Context.instance()
         #: endpoint の排他ロックを持つファイル（開いている間だけ持ち主。`close()` で手放す）
         self._lock_file = _lock_endpoint(self.endpoint, node)
@@ -331,8 +330,7 @@ class Publisher:
         if self._lock_file is not None:
             self._lock_file.close()
             self._lock_file = None
-        if self._own_ctx:
-            pass          # Context.instance() は共有物なので term しない
+        # Context は term しない（既定の `Context.instance()` はプロセスの共有物。渡された物は渡した側が持つ）
 
 
 # ── Subscriber ───────────────────────────────────────────────────────
@@ -384,10 +382,16 @@ class Subscriber:
             for ep in endpoints_for_topic(topic):
                 s.connect(ep)
 
-    def poll(self, timeout_ms: int = 0) -> list[tuple[str, MsgBase]]:
-        """届いているものを全部返す。**`LATEST` のトピックは各1件まで。**"""
+    def poll(self, timeout_ms: int = 0, *, ready=None) -> list[tuple[str, MsgBase]]:
+        """届いているものを全部返す。**`LATEST` のトピックは各1件まで。**
+
+        :param ready: 呼び出し側が自分の poller で既に待ち、読めると分かっているソケットの集まり
+            （`in` で引ければよい）。渡せばここで `zmq.poll` を呼び直さない（io_node は UART と
+            バスを1つの poller で待つので、毎周2回呼んでいた。P-6）。None ならここで待つ
+        """
         out: list[tuple[str, MsgBase]] = []
-        ready = dict(self.poller.poll(timeout_ms))
+        if ready is None:
+            ready = dict(self.poller.poll(timeout_ms))
         for topic, s in self.socks.items():
             if s not in ready:
                 continue

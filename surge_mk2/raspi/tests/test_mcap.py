@@ -1182,3 +1182,19 @@ class TestLoggerNodeDiskCheck(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMcapStartFailureRestoresCameras(unittest.IsolatedAsyncioTestCase):
+    """logger_node を起動できなかったら、記録のために起こしたカメラを元へ戻す。"""
+
+    async def test_cameras_are_reevaluated_after_a_failed_start(self):
+        from unittest import mock
+
+        from raspi.tests.fakes import idle_recorder
+        rec = idle_recorder()
+        busy_seen = []
+        rec._on_cameras_change = lambda: busy_seen.append(rec.mcap_busy)
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=OSError("no python")):
+            await rec.mcap_start(image_hz=5.0)
+        self.assertIn("起動できない", rec.mcap_error)
+        self.assertEqual(busy_seen, [True, False])       # 起こした後、止める側で評価し直した

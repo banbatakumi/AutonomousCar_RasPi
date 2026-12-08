@@ -257,6 +257,12 @@ class ControlParamSync:
         self._last_tx.clear()
         self._restore.clear()
 
+    def manages(self, name: str) -> bool:
+        """`name` を STM32 へ入れて保つのがこの同期か（`[control]` にある項目）。io_node は GUI の設定のうち
+        これが True のものは `set_wanted` だけにし、自分では送らない（同じ ConfigSet を2回出さない）。"""
+        pid = OVERRIDABLE.get(name)
+        return pid is not None and pid in self._base
+
     def set_wanted(self, name: str, value: float) -> None:
         """送る値（`[control]` 由来）を差し替える。GUI の ON/OFF が変えた機能が、読み戻しで元へ戻らないように。
 

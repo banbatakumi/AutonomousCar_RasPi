@@ -963,6 +963,32 @@ class TestImmediateHumanRelay(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((m.mode, m.source), (0, "deadman"))
         self.assertIsNone(srv.controller)
 
+    async def test_estop_is_handed_to_io_node_latch(self):
+        """GUI の E-Stop は `ui/event` で io_node にも伝える（telemetry_node の再起動で消えないラッチ。A-2）。"""
+        srv = self._server()
+        await self._send(srv, object(), type="estop")
+        events = [m for t, m in srv.published if t == "ui/event"]
+        self.assertEqual([e.kind for e in events], ["estop"])
+        from raspi.nodes.io_node import UI_EVENT_ESTOP
+        self.assertEqual(events[0].kind, UI_EVENT_ESTOP)
+
+    async def test_a_stale_vehicle_state_drops_arm(self):
+        """`vehicle_state` が古い（io_node が止まった）間は、操縦の ARM を落として中継する（A-3）。"""
+        from raspi.msgs import VehicleState
+        from raspi.msgs.types import SYSTEM_CMD_SOURCES
+        from raspi.nodes.telemetry_node import VS_STALE_NS
+        srv = self._server()
+        now = time.monotonic_ns()
+        srv.sub.latest = {"vehicle_state": VehicleState(t_pub=now)}
+        await self._send(srv, srv.ws, type="cmd", mode=1, arm=True, speed=1.0)
+        self.assertTrue(srv.published[-1][1].arm)
+        srv.sub.latest = {"vehicle_state": VehicleState(t_pub=now - VS_STALE_NS - 1)}
+        srv._publish_cmd(time.monotonic_ns())
+        m = srv.published[-1][1]
+        self.assertFalse(m.arm)
+        self.assertEqual(m.target_speed, 0.0)
+        self.assertIn(m.source, SYSTEM_CMD_SOURCES)      # io_node は「人が外した」に数えない
+
     async def test_release_goes_out_at_once(self):
         srv = self._server()
         await self._send(srv, srv.ws, type="cmd", mode=1, arm=True, speed=1.0)
@@ -1647,6 +1673,127 @@ class TestIoNodeRearmAfterStop(unittest.TestCase):
         self.node._recv_cmd(time.monotonic_ns() + CMD_TIMEOUT_NS + 1)
         self.assertEqual(self.node._arm_block_reason(), "")
         self.assert_armed(self.packet(**self.ARMED))
+
+
+    # ── B-1: telemetry_node が自分で流す arm=False は「人が外した」に数えない ──
+
+    def test_the_deadman_cmd_does_not_release_the_latch(self):
+        """E-Stop の後、GUI が切れてデッドマンが流れただけではラッチは外れない（B-1）。"""
+        self.node.state.estop_active = True
+        self.packet(**self.ARMED)
+        self.node.state.estop_active = False
+        for source in ("deadman", "estop_hold", "shutdown", "vs_stale"):
+            self.assert_disarm(self.packet(mode=0, arm=False, source=source))
+            self.assertIn("入れ直", self.node._arm_block_reason(), source)
+        # GUI が ARM のまま戻っても走らない
+        self.assert_disarm(self.packet(**self.ARMED))
+        # 人が外して入れ直せば通る
+        self.packet(mode=0, arm=False, source="gui:bambi")
+        self.assert_armed(self.packet(**self.ARMED))
+
+    # ── A-2: GUI の E-Stop は io_node のラッチに載る（telemetry_node の再起動で消えない） ──
+
+    def gui_estop(self, seq=1, t_pub=1):
+        from raspi.msgs.types import UiEvent
+        from raspi.nodes.io_node import UI_EVENT_ESTOP
+        self.node._on_ui_event(UiEvent(kind=UI_EVENT_ESTOP, seq=seq, t_pub=t_pub))
+
+    def test_a_gui_estop_holds_until_arm_is_dropped_and_raised_again(self):
+        self.assert_armed(self.packet(**self.ARMED))
+        self.gui_estop()
+        self.assertIn("GUI の E-Stop", self.node._arm_block_reason())
+        # telemetry_node が再起動して ARM を保持した GUI が戻っても（デッドマン → ARM）通さない
+        self.packet(mode=0, arm=False, source="deadman")
+        for _ in range(3):
+            pkt = self.packet(**self.ARMED)
+            self.assertEqual(pkt.target_speed, 0)
+            self.assertTrue(pkt.mode == packets.Mode.DISARM or pkt.flags & packets.CMD_FLG_BRAKE)
+        self.assertIn("GUI の E-Stop", self.node._arm_block_reason())
+        self.packet(mode=0, arm=False, source="gui:bambi")
+        self.assert_armed(self.packet(**self.ARMED))
+
+    def test_a_gui_estop_while_running_brakes_before_disarming(self):
+        """走っていたら最大制動を通してから DISARM（デッドマンと同じ止め方。B-4 の `_REARM_BRAKE_FIRST`）。"""
+        self.node.state.telemetry = packets.Telemetry(speed=1500)      # 1.5 m/s
+        self.assert_armed(self.packet(**self.ARMED))
+        self.gui_estop()
+        pkt = self.packet(**self.ARMED)
+        self.assertTrue(pkt.flags & packets.CMD_FLG_ARM)
+        self.assertTrue(pkt.flags & packets.CMD_FLG_BRAKE)
+        self.assertEqual(pkt.target_speed, 0)
+
+    def test_a_stm32_estop_goes_straight_to_disarm(self):
+        """STM32 が先に止まっている理由（E-Stop）では ARM 付きの制動は効かないので、そのまま DISARM（B-4）。"""
+        self.node.state.telemetry = packets.Telemetry(speed=1500)
+        self.assert_armed(self.packet(**self.ARMED))
+        self.node.state.estop_active = True
+        self.assert_disarm(self.packet(**self.ARMED))
+
+    def test_the_steer_stuck_latch_brakes_before_disarming(self):
+        from raspi.nodes.io_node import REARM_STEER_STUCK
+        self.node.state.telemetry = packets.Telemetry(speed=1500)
+        self.assert_armed(self.packet(**self.ARMED))
+        self.node._rearm_reason = REARM_STEER_STUCK
+        self.assertTrue(self.packet(**self.ARMED).flags & packets.CMD_FLG_BRAKE)
+
+    # ── B-3: TELEMETRY 途絶（FAULT）は、戻れば ARM の入れ直し無しで再開する（仕様） ──
+
+    def test_recovering_from_a_telemetry_fault_resumes_without_rearming(self):
+        """FAULT の間は制動 → 止まれば DISARM。health が OK に戻れば、ARM のまま届いている指令をそのまま通す。
+
+        2026-12-08 の判断（今の自動復帰を維持）。STM32 が自分で COMMAND の途絶を検出した場合は
+        "ARM ignored" で `REARM_LINK_LOST` がラッチする（`test_the_stm32_refusing_arm_makes_us_ask_for_it_again`）。
+        """
+        self.node.state.telemetry = packets.Telemetry(speed=1500)
+        self.assert_armed(self.packet(**self.ARMED))
+        self.node.state.health = "FAULT"
+        pkt = self.packet(**self.ARMED)
+        self.assertTrue(pkt.flags & packets.CMD_FLG_BRAKE)
+        self.node._failsafe_since_ns -= self.node.failsafe_brake_max_ns + 1   # 時間切れ → DISARM
+        self.assert_disarm(self.packet(**self.ARMED))
+        self.assert_disarm(self.packet(**self.ARMED))
+        self.node.state.health = "OK"
+        self.assertEqual(self.node._arm_block_reason(), "")
+        self.assert_armed(self.packet(**self.ARMED))
+
+    # ── B-2: GPIO を開けなかったら ARM を封印（承知の上の --no-heartbeat とは別） ──
+
+    def test_a_heartbeat_that_could_not_be_opened_blocks_arm(self):
+        n = mark_handshaken(IoNode(self.link, sub=self.sub, allow_arm=True,
+                                   heartbeat_error="GPIO6（E-Stop ハートビート）を開けませんでした"))
+        n.state.health = "OK"
+        n._control_synced = True
+        self.sub.push(DriveCmd(**self.ARMED))
+        n._recv_cmd(time.monotonic_ns())
+        self.assert_disarm(n._command_packet())
+        self.assertIn("GPIO6", n._arm_block_reason())
+
+    def test_open_gpio_reports_a_failed_heartbeat_separately_from_no_heartbeat(self):
+        from unittest import mock
+
+        from raspi.nodes import io_node
+        with mock.patch.object(io_node, "open_output", return_value=None), \
+                mock.patch.object(io_node, "open_tone", return_value=None):
+            hb, _, _, err = io_node._open_gpio(io_node.parse_args(["--no-leds"]))
+            self.assertIsNone(hb)
+            self.assertIn("GPIO6", err)
+            hb, _, _, err = io_node._open_gpio(io_node.parse_args(["--no-leds", "--no-heartbeat"]))
+            self.assertIsNone(hb)
+            self.assertEqual(err, "")
+            self.assertIsNone(io_node._open_gpio(io_node.parse_args(["--no-leds", "--require-gpio"])))
+
+    # ── B-9: `_arm_block_reason` は副作用があるので1回の配信で1回だけ ──
+
+    def test_publish_status_asks_for_the_arm_block_reason_once(self):
+        from unittest import mock
+
+        from raspi.nodes.io_node import _Schedule
+        sch = _Schedule.starting_at(0)
+        with mock.patch.object(self.node, "_arm_block_reason", return_value="x") as f, \
+                mock.patch.object(self.node.bridge, "publish_diag") as diag:
+            self.node._publish_status(1, sch, None)
+        self.assertEqual(f.call_count, 1)
+        self.assertEqual(diag.call_args.kwargs["arm_inhibit_reason"], "x")
 
 
 if __name__ == "__main__":

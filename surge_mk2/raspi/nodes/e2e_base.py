@@ -37,6 +37,20 @@ MODEL_CHECK_S = 2.0
 M = TypeVar("M")
 
 
+def model_file_key(models_dir: Path, name: str) -> tuple:
+    """モデル `name` のファイルの組を表す鍵 `(名前, onnx の mtime, json の mtime)`。読み込みに失敗した鍵を覚えて、
+    同じファイルのままなら再試行しない（`E2ENodeBase`・`cam_e2e_node.CamE2ENode` が共有）。"""
+    path = models_dir / f"{name}.onnx"
+
+    def mtime(p: Path):
+        try:
+            return p.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    return (name, mtime(path), mtime(path.with_suffix(".json")))
+
+
 def pick_model_names(models_dir: Path, conf_path: Path) -> list[str]:
     """使うモデルの候補を優先順に。設定ファイルの指定（あれば）、続いて契約のある `.onnx` を新しい順。
 
@@ -141,15 +155,7 @@ class E2ENodeBase(Generic[M]):
         """モデルを差し替えた直後に呼ぶ（入力の履歴の消去など）。"""
 
     def _model_key(self, name: str) -> tuple:
-        path = self.models_dir / f"{name}.onnx"
-
-        def mtime(p: Path):
-            try:
-                return p.stat().st_mtime_ns
-            except OSError:
-                return None
-
-        return (name, mtime(path), mtime(path.with_suffix(".json")))
+        return model_file_key(self.models_dir, name)
 
     def _adopt(self, name: str, key: tuple, model: M | None, err: Exception | None) -> bool:
         if model is not None:
