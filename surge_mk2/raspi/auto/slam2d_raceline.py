@@ -140,6 +140,10 @@ _ADOPT_YAW = math.radians(6.0)
 #:   足りない（K の誤差・加速中の荷重移動）ずれも同じく壁へ向かう
 #: （学習の安全装置の `GripConfig.cross_thr` 0.12m は「線から外れた＝グリップの前兆」の絶対値で、別の量）
 _SAT_CROSS_FRAC = 0.8
+#: 学習の安全装置 2（線から外れた）のしきい値 = 壁からの余裕（内外の小さい方）× これ（`_grip_begin`）。
+#: 以前は `_SAT_CROSS_FRAC` と共通の 0.8 だった。実機 `surge_20261210_094912` で内側の余裕を 0.10 → 0.05 にすると
+#: しきい値が 8 → 4cm になり、横偏差 4.3〜5.7cm で 5 回中 4 回働いて横の上限が 3.74 → 3.37 に下がった（シムでも誤検出が続く）
+_GRIP_CROSS_FRAC = 0.9
 _SAT_SLOW = 0.8
 #: 一時経路の速度（`_avoid_timed`）を付け始める、車の居る点より後ろの点の数。開いた経路の速度の曲率は端の
 #: 2 点を内側の値で埋める（`raceline.speed_kappa`）ので、車の位置の曲率は延ばした後ろ（`overtake.BACK_TANGENT_M`）
@@ -3415,8 +3419,8 @@ class Slam2dRaceLine(Planner):
 
     def _grip_begin(self, vs: VehicleState, p: dict[str, float]) -> None:
         """周期の初めに学習の設定を渡す（`GripLink.begin`）。安全装置 2（線から外れた）のしきい値は壁からの余裕に
-        合わせる（`_cross_cap` と同じ割合。内外の小さい方）。"""
-        self.grip.begin(vs, p, self.vehicle, _SAT_CROSS_FRAC * min(wall_margins(p)), self.path, self._hint)
+        合わせる（`_GRIP_CROSS_FRAC` 倍。内外の小さい方）。"""
+        self.grip.begin(vs, p, self.vehicle, _GRIP_CROSS_FRAC * min(wall_margins(p)), self.path, self._hint)
 
     def _grip_end(self, st: AutoState, vs: VehicleState, p: dict[str, float],
                   path: rl_mod.RaceLine, pp, hit, coasting: bool, md_note: str) -> str:
