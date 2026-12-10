@@ -19,7 +19,7 @@
  */
 import { useNumbers } from '../bus/live'
 import { MODE_NAME, healthLevel, ms, rttLevel } from '../format'
-import { armBlockReason, useUi } from '../store/ui'
+import { armBlockReason, armBlockedOnlyByInhibit, useUi } from '../store/ui'
 import { GUI_VERSION, versionLabel, versionMismatch } from '../version'
 import { useShallow } from 'zustand/react/shallow'
 import { askConfirm } from './ConfirmDialog'
@@ -272,10 +272,14 @@ function ArmButton() {
     useShallow((s) => ({ armRequested: s.armRequested, telemetryOpen: s.telemetryOpen, schemaMismatch: s.schemaMismatch })),
   )
   // 入れてはいけない理由。**判定は `arm()` と同じ関数**（Enter・パッドの × も同じ。A-4）
-  const why = armBlockReason({ telemetryOpen, schemaMismatch, link: n.link, vsStale: n.vsStale })
+  const gate = { telemetryOpen, schemaMismatch, link: n.link, vsStale: n.vsStale }
+  const why = armBlockReason(gate)
   const left = n.armRemainingMs
+  // 封印だけが理由なら押せる。押すと ARM は入れずに DISARM を送り、io_node の封印を解かせる
+  // （`store/ui.ts` の `armBlockedOnlyByInhibit`。押せないと封印が永久に解けない）
+  const unlatch = !!why && !armRequested && armBlockedOnlyByInhibit(gate)
   // **解除はいつでも押せる。** 止めるのは「入れる」方だけ
-  const blocked = !!why && !armRequested
+  const blocked = !!why && !armRequested && !unlatch
 
   const toggle = () => {
     // 自分で押して解除したときは理由を出さない（見れば分かる。指示による）。
@@ -293,7 +297,9 @@ function ArmButton() {
       title={
         blocked
           ? `${why}。GUI からは解禁できない`
-          : n.link?.no_heartbeat
+          : unlatch
+            ? `${why}。押すと DISARM を送って封印を解く（ARM は入らない。解けたらもう一度押す）。Enter キーでも同じ`
+            : n.link?.no_heartbeat
             ? '⚠ STM32 がハートビートを検出していない（E-Stop が効かない）。Enter キーでも同じ'
             : n.link?.auto_stop_blind
               ? '⚠ 自動停止のセンサが使えない（障害物で止まらない）。Enter キーでも同じ'
@@ -303,7 +309,7 @@ function ArmButton() {
       {/* 残り 10秒を切ったら 0.1秒刻みにする。長いうちは秒刻みの方が落ち着いて読める */}
       {armRequested
         ? `ARM 保持中 ${left >= 10_000 ? Math.ceil(left / 1000) : (left / 1000).toFixed(1)}s`
-        : 'ARM'}
+        : unlatch ? 'ARM 封印を解く' : 'ARM'}
     </button>
   )
 }
