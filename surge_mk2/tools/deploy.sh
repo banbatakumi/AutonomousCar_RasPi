@@ -9,7 +9,7 @@
 #   tools/deploy.sh --force          # ARM 中でも再起動する・消す数の上限を無視する
 #   tools/deploy.sh --services       # ★ systemd unit を入れ直す（--max-speed 等を変えたとき）
 #   tools/deploy.sh --restart        # io 以外のノードを再起動する（E-Stop には影響しない。対象は下の表）
-#   tools/deploy.sh --restart-io     # ★★ surge-io を再起動する（E-Stop がラッチする）
+#   tools/deploy.sh --restart-io     # ★★ surge-io を再起動する（E-Stop がラッチする）。[control] が STM32 に入ったかも確かめる
 #
 # ## 何を再起動すべきかは「何を直したか」で決まる
 #
@@ -42,6 +42,8 @@ RUN_TEST=0
 DO_SERVICES=0
 DO_RESTART_IO=0
 DO_RESTART=0
+#: `--restart-io` の後の制御パラメータの確かめの終了コード（0=ok 1=STM32 が受け付けない 2=決まらない）。最後にこれで終わる
+PARAMS_RC=0
 PRUNE=1
 PRECHECK=1
 FORCE=0
@@ -248,6 +250,12 @@ if [ "$DO_RESTART_IO" = 1 ]; then
   ssh_pi 'sudo systemctl restart surge-io' || exit 1
   sleep 2
   ssh_pi 'systemctl show surge-io -p ExecStart --value | tr " " "\n" | grep -A1 -- "--max-speed" | tr "\n" " "; echo'
+  # `[control]`（校正値）は io_node が接続のたびに STM32 へ送る。入ったかをここで確かめる
+  # （GUI の「制御パラメータ: 適用済み ✓」と同じ値。校正 GUI の「実機へ反映」もこの終了コードを見る）
+  echo
+  echo "# 制御パラメータ（vehicle.toml の [control]）が STM32 に入ったか"
+  ssh_pi "cd $DEST && .venv/bin/python -m raspi.tools.control_params_check"
+  PARAMS_RC=$?
 fi
 
 # ── 6. 状態 ──
@@ -258,3 +266,4 @@ echo
 echo "  GUI  : http://$GUI_HOST:8000/"
 echo "         （Wi-Fi で名前が引けないときは launcher の「実機 GUI を開く」か tools/find_pi.py --open）"
 echo "  ログ : ssh $HOST 'tail -F ${DEST%/}/logs/surge-io.out'"
+exit $PARAMS_RC

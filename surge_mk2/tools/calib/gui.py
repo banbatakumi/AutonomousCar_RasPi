@@ -4,19 +4,25 @@
 
 GUI の「システム同定」タブで録った mcap を開くと、記録の planner から校正の種類を判別して解析し、所見・合否・
 書き込む値（今の `config/vehicle.toml` の値と並べる）・グラフを出す。値を選んで「適用」で toml に書く。
-書いた後は `./tools/deploy.sh --restart-io` で Pi へ（`[control]` は接続のたびに STM32 へ送られる）。
+「実機へ反映」で `config/generate.py` → `./tools/deploy.sh --restart-io` を回し、`[control]` が STM32 に入ったか
+（`raspi.tools.control_params_check`）まで確かめる。**io の再起動で E-Stop がラッチする**ので、車体に手が届くときだけ押す。
 """
 
 from __future__ import annotations
 
 import queue
+import subprocess
 import threading
+from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from . import CALIBRATIONS, analyze_file, toml_io
 
 _MARK = {"ok": "✓", "info": "・", "warn": "★", "fail": "✗"}
+_ROOT = Path(__file__).resolve().parents[2]
+#: 「実機へ反映」で順に回すコマンド（`docs/development.md` の vehicle.toml の行と同じ手順）
+_DEPLOY_STEPS = (["python3", "config/generate.py"], ["./tools/deploy.sh", "--restart-io"])
 _COLOR = {"合格": "#1a7f37", "要確認": "#9a6700", "不合格": "#cf222e", "": "#57606a"}
 
 
@@ -73,7 +79,9 @@ class CalibApp(tk.Tk):
         self.values.bind("<Button-1>", self._toggle)
         bar = ttk.Frame(right)
         bar.pack(fill=tk.X)
-        ttk.Button(bar, text="選んだ値を vehicle.toml に適用", command=self._apply).pack(side=tk.RIGHT)
+        self.deploy_btn = ttk.Button(bar, text="実機へ反映（io 再起動）", command=self._deploy)
+        self.deploy_btn.pack(side=tk.RIGHT)
+        ttk.Button(bar, text="選んだ値を vehicle.toml に適用", command=self._apply).pack(side=tk.RIGHT, padx=6)
         self.plot_sel = ttk.Combobox(bar, state="readonly", width=60)
         self.plot_sel.pack(side=tk.LEFT)
         self.plot_sel.bind("<<ComboboxSelected>>", lambda e: self._draw())
@@ -207,8 +215,72 @@ class CalibApp(tk.Tk):
             return
         changed = toml_io.apply(pick)
         messagebox.showinfo("適用した", ("\n".join(changed) or "（変わった値は無い）")
-                            + "\n\nPi へは ./tools/deploy.sh --restart-io（GUI で「制御パラメータ: 適用済み ✓」を確かめる）")
+                            + "\n\n実機へは「実機へ反映（io 再起動）」で送る")
         self._show()
+
+    # ── 実機へ反映 ──────────────────────────────────────────────────────
+
+    def _deploy(self) -> None:
+        if not messagebox.askokcancel(
+                "実機へ反映",
+                "config/generate.py → tools/deploy.sh --restart-io を実行する。\n\n"
+                "★★ surge-io を再起動するので STM32 が E-Stop をラッチする。\n"
+                "解除は車両のボタン2を押す。車体に手が届くときだけ実行すること。\n"
+                "（ARM 中なら deploy が再起動を止める）", icon="warning"):
+            return
+        win = tk.Toplevel(self)
+        win.title("実機へ反映")
+        win.geometry("900x520")
+        log = tk.Text(win, wrap=tk.WORD, font=("Menlo", 11))
+        log.pack(fill=tk.BOTH, expand=True)
+        log.tag_configure("cmd", foreground="#0969da")
+        log.tag_configure("ok", foreground="#1a7f37")
+        log.tag_configure("fail", foreground="#cf222e")
+        self.deploy_btn.configure(state=tk.DISABLED)
+        q: queue.Queue = queue.Queue()
+        threading.Thread(target=self._deploy_work, args=(q,), daemon=True).start()
+        self._deploy_poll(q, log)
+
+    @staticmethod
+    def _deploy_work(q: queue.Queue) -> None:
+        for cmd in _DEPLOY_STEPS:
+            q.put(("cmd", "$ " + " ".join(cmd) + "\n"))
+            try:
+                p = subprocess.Popen(cmd, cwd=_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, text=True, bufsize=1)
+            except OSError as e:
+                q.put(("end", (1, f"起動できない: {e}")))
+                return
+            assert p.stdout is not None
+            for line in p.stdout:
+                q.put(("line", line))
+            rc = p.wait()
+            if rc != 0:
+                q.put(("end", (rc, " ".join(cmd))))
+                return
+        q.put(("end", (0, "")))
+
+    def _deploy_poll(self, q: queue.Queue, log: tk.Text) -> None:
+        try:
+            while True:
+                kind, val = q.get_nowait()
+                if kind == "end":
+                    rc, what = val
+                    self.deploy_btn.configure(state=tk.NORMAL)
+                    if rc == 0:
+                        log.insert(tk.END, "\n✓ 反映した（制御パラメータ: 適用済み ✓）。ボタン2で E-Stop を解除する\n", "ok")
+                    elif rc == 2 and what.startswith("./tools/deploy.sh"):
+                        log.insert(tk.END, "\n★ 反映はしたが、STM32 に入ったか決まらなかった。実機 GUI の"
+                                           "「制御パラメータ」を確かめる\n", "fail")
+                    else:
+                        log.insert(tk.END, f"\n✗ 失敗（終了コード {rc}: {what}）。上のログを見る\n", "fail")
+                    log.see(tk.END)
+                    return
+                log.insert(tk.END, val, "cmd" if kind == "cmd" else ())
+                log.see(tk.END)
+        except queue.Empty:
+            pass
+        self.after(100, self._deploy_poll, q, log)
 
 
 def main() -> None:
