@@ -454,9 +454,10 @@ export const useUi = create<UiState>()(
         const gate = currentArmGate()
         const why = armBlockReason(gate)
         if (why) {
-          // 封印だけが理由なら、ARM は入れずに DISARM を送って封印を解かせる（`armBlockedOnlyByInhibit`）
+          // 封印だけが理由なら、ARM は入れずに DISARM を送って封印を解かせる（`armBlockedOnlyByInhibit`）。
+          // 理由の札は出さない（長く、解けた後も残る）。状態は ARM ボタンの文字（封印を解く → ARM）で分かる
           if (armBlockedOnlyByInhibit(gate)) {
-            set({ disarmReason: `${why}（DISARM を送った。解けたらもう一度 ARM）`, rearmPokeUntil: performance.now() + REARM_POKE_MS })
+            set({ disarmReason: '', rearmPokeUntil: performance.now() + REARM_POKE_MS })
             return false
           }
           // 押したのに入らない理由を必ず見せる（ARM ボタンの左の「直前に ARM が解除された理由」の欄）

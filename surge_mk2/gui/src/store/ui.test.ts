@@ -117,8 +117,7 @@ describe('arm() が判定を使う（Enter・ボタン・パッドの × が同�
     expect(useUi.getState().arm()).toBe(false)
     const s = useUi.getState()
     expect(s.armRequested).toBe(false)
-    expect(s.disarmReason).toMatch(/GUI の E-Stop で止めた/)
-    expect(s.disarmReason).toMatch(/もう一度 ARM/)
+    expect(s.disarmReason).toBe('') // 理由の札は出さない（ボタンの文字で分かる）
     expect(s.rearmPokeUntil).toBeGreaterThanOrEqual(t0 + REARM_POKE_MS)
   })
   it('E-Stop の発動中・vs が古いときは DISARM を送らせない（解けないので押し直しを促さない）', () => {
