@@ -93,6 +93,16 @@
   flex: 0 0 auto;
 }
 
+/* 押せるピル（版ずれの読み込み直し）。ボタンの既定の見た目を消してピルに合わせる */
+.pill-button {
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.pill-button:disabled {
+  cursor: not-allowed;
+}
+
 .pill.dim {
   color: var(--dim);
 }

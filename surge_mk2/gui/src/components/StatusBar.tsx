@@ -162,13 +162,25 @@ export function StatusBar({
         )}
         {/* GUI と Pi のコードの版が違う（C-2）。型定義の札が同じでも振る舞いは違いうる。
             Mac の `npm run dev` から実車に繋いだとき・deploy し忘れたときに出る */}
+        {/* 開きっぱなしのタブは読み込んだときの GUI のまま。deploy（校正 GUI の「実機へ反映」も）の後は、Pi が配る
+            GUI と版は揃っていても**このタブだけ古い**ので、押して読み込み直せるようにする。走行中（ARM 中）に
+            読み込み直すと操縦の接続が切れて止まるので、DISARM のときだけ */}
         {verMismatch && (
-          <span
-            className="pill lv-warn"
-            title={`Pi のコード ${versionLabel(piVersion)} / この GUI ${versionLabel(GUI_VERSION)}。tools/deploy.sh で揃える（診断タブの「センサ・Pi」にも出る）`}
+          <button
+            type="button"
+            className="pill lv-warn pill-button"
+            disabled={!!vs?.armed}
+            onClick={() => window.location.reload()}
+            title={
+              `Pi のコード ${versionLabel(piVersion)} / この GUI ${versionLabel(GUI_VERSION)}。` +
+              (vs?.armed
+                ? 'DISARM してから押すと読み込み直す。'
+                : '押すとこの画面を読み込み直す（deploy の後、開いたままのタブが古いとき）。') +
+              'それでも消えなければ tools/deploy.sh で揃える（診断タブの「センサ・Pi」にも出る）'
+            }
           >
-            版ずれ
-          </span>
+            版ずれ{vs?.armed ? '' : ' ↻'}
+          </button>
         )}
 
         {/* Pi側の物理Wi-Fiリンク。**「接続/切断」（WSが繋がっているか）とは別物**——
