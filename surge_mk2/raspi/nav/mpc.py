@@ -31,6 +31,14 @@ planner が差し替えるだけで比較できる。
 まず制約なしの解析解を箱へ射影して初期値にするので、制約が効かない場面（ほとんど）は
 その場で収束する。前回解は1つずらして次周期の初期値の候補にする。
 
+## 車速で延びる遅れ（`delay_per_speed`）
+
+舵→ヨーの遅れは車速とともに延びる（自転車モデルではヨー応答の固有角振動数が車速にほぼ反比例して下がる）。
+`delay_s` は校正 3（1.0m/s で舵を振る）の値なので、`follow()` は呼ばれるたびにその時の車速で
+`delay_s + delay_per_speed·max(0, v − delay_ref_speed)` に置き換えてから、遅延補償・Pure Pursuit の代わりの舵・
+指令の履歴に使う。実機 `surge_20261128_072613` の相互相関では、指令→ヨーが 1〜2m/s で約 50ms・3〜4.5m/s で約 75ms
+（`docs/tv_feedback_design.md` §2.1）。
+
 ## モデルに無いずれの推定（外乱オブザーバ、`dist_tau_s`）
 
 上のモデルは「後輪軸は車体の向きに進む」「舵は効きの換算どおりに曲げる」前提で、実機はどちらも外れる。
@@ -61,6 +69,7 @@ from typing import NamedTuple
 import numpy as np
 
 from ..core.log import get_logger
+from .delay import steer_delay_at
 from .purepursuit import Pursuit, PursuitConfig, SteerMap, _predict, nearest_index, pursuit_of, steer_of, track
 from .raceline import RaceLine
 
@@ -78,7 +87,10 @@ class MPCConfig(NamedTuple):
     steer_rate: float = 7.0                #: 舵レートの上限 [rad/s]。実機の値は `steer_rate_for(vehicle.cmd_steer_rate_limit_rad_s)`
     horizon: int = 20                      #: 予測ステップ数 N
     dt: float = 0.1                        #: 1ステップの時間 [s]
-    delay_s: float = 0.06                  #: 遅延補償の時間 [s]
+    delay_s: float = 0.06                  #: 遅延補償の時間 [s]（`delay_ref_speed` 以下の車速での値）
+    #: 遅延補償が車速で延びる分 [s/(m/s)] と、その基準の車速 [m/s]（`nav.delay.steer_delay_slope`）。0 = 延ばさない
+    delay_per_speed: float = 0.0
+    delay_ref_speed: float = 1.0
     period: float = 0.1                    #: 制御周期 [s]（LiDAR 10Hz。出した指令を覚える間隔）
     q_y: float = 100.0                     #: 横偏差の重み [1/m²]
     q_psi: float = 30.0                    #: 向き偏差の重み [1/rad²]
@@ -104,6 +116,9 @@ DIST_V_MIN = 0.5
 DIST_DT_MAX = 0.2
 DIST_JUMP_Y = 0.10
 DIST_JUMP_PSI = 0.2
+
+#: 指令の履歴を遅延補償の時間より長く残す分 [s]（車速が上がって遅れが延びたときに要る指令を捨てない）
+SENT_KEEP_MARGIN_S = 0.1
 
 #: 舵レートの制限が無い（`cmd_steer_rate_limit_rad_s = 0`）ときに箱制約へ入れる値 [rad/s]。0 を渡すと舵が動かなくなる
 NO_STEER_RATE_LIMIT = 1.0e3
@@ -295,6 +310,9 @@ class MPCFollower:
         if now is None:
             self._clock += cfg.period
             now = self._clock
+        if cfg.delay_per_speed > 0.0 and math.isfinite(v_now):
+            # 車速で延びる遅れ（モジュール docstring）。以下はこの車速での遅れで通す
+            cfg = cfg._replace(delay_s=steer_delay_at(cfg.delay_s, cfg.delay_per_speed, cfg.delay_ref_speed, v_now))
         sm = cfg.steer_map
         pcfg = PursuitConfig(wheelbase=cfg.wheelbase, max_steer=cfg.max_steer,
                              delay_s=cfg.delay_s, speed_preview_s=cfg.speed_preview_s,
@@ -427,7 +445,8 @@ class MPCFollower:
             self._sent[0] = (now, float(d[0]))     # 同じ時刻にもう一度呼ばれた（経路を乗り換えた）
         else:
             self._sent.insert(0, (now, float(d[0])))
-        self._sent = [(ts, x) for ts, x in self._sent if now - ts < cfg.delay_s + 1e-6][:16]
+        # 車速が上がると次の呼び出しの遅れが延びるので、少し長めに残す（遅れより古い指令は予測で読み飛ばす）
+        self._sent = [(ts, x) for ts, x in self._sent if now - ts < cfg.delay_s + SENT_KEEP_MARGIN_S][:16]
         self.last_cost = float(0.5 * d @ H @ d + g @ d)
 
         steer = sm.command(float(d[0]), cfg.max_steer, v_now)

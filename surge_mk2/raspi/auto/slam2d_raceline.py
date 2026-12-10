@@ -46,7 +46,7 @@ from ..nav import obstacles as obs_mod
 from ..nav import overtake as ot_mod
 from ..nav import raceline as rl_mod
 from ..nav.grid import pack_trinary
-from ..nav.delay import cmd_delay, cmd_latency, ref_lead, steer_delay
+from ..nav.delay import cmd_delay, cmd_latency, ref_lead, steer_delay, steer_delay_slope
 from ..nav.mpc import MPCConfig, MPCFollower, steer_rate_for
 from ..nav.purepursuit import PursuitConfig, follow, nearest_index
 from ..nav import speedctl
@@ -674,6 +674,7 @@ def mpc_config(p: dict[str, float], vehicle) -> MPCConfig:
         wheelbase=vehicle.wheelbase, max_steer=vehicle.max_steer,
         steer_rate=steer_rate_for(vehicle.cmd_steer_rate_limit_rad_s),
         delay_s=steer_delay(vehicle),
+        delay_per_speed=steer_delay_slope(vehicle)[0], delay_ref_speed=steer_delay_slope(vehicle)[1],
         steer_map=vehicle.steer_map, servo_gain=vehicle.steer_servo_gain,
         speed_preview_s=_SPEED_PREVIEW_S)
 

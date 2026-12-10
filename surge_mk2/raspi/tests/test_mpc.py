@@ -143,7 +143,8 @@ class TestMPC(unittest.TestCase):
         for k in range(20):                        # 50Hz で呼ぶ
             mpc.follow(path, (k * 0.04, 0.1, 0.0), 2.0, 0.0, cfg, now=k * 0.02)
         ages = [19 * 0.02 - t for t, _ in mpc._sent]
-        self.assertTrue(all(a < 0.06 + 1e-6 for a in ages))
+        from raspi.nav.mpc import SENT_KEEP_MARGIN_S
+        self.assertTrue(all(a < 0.06 + SENT_KEEP_MARGIN_S + 1e-6 for a in ages))
         self.assertGreaterEqual(len(mpc._sent), 3)
 
     def test_50Hzで呼んでも収束する(self):
@@ -201,6 +202,74 @@ class TestMPC(unittest.TestCase):
         keys = {s.key for s in PLANNERS["slam2d_raceline"].params}
         self.assertIn("ctrl_mode", keys)
         self.assertEqual(merged_params("slam2d_raceline", {})["ctrl_mode"], 1.0)   # 既定は MPC
+
+
+class TestSpeedDependentDelay(unittest.TestCase):
+    """車速で延びる遅れ（`MPCConfig.delay_per_speed`）。"""
+
+    def _one(self, cfg, v):
+        mpc = MPCFollower()
+        out = None
+        for k in range(6):                         # 指令の履歴が遅延補償に効くよう何回か呼ぶ
+            out = mpc.follow(straight(v=v), (k * 0.1 * v, 0.15, 0.05), v, 0.02, cfg, now=0.1 * k)
+        return out.steer
+
+    def test_同じ車速の一定の遅れと同じ舵を出す(self):
+        base = MPCConfig(wheelbase=L, delay_s=0.045, dist_tau_s=0.0)
+        slope = base._replace(delay_per_speed=0.011, delay_ref_speed=1.0)
+        for v in (0.8, 1.0, 2.5, 4.0):
+            fixed = base._replace(delay_s=0.045 + 0.011 * max(0.0, v - 1.0))
+            self.assertAlmostEqual(self._one(slope, v), self._one(fixed, v), places=9, msg=f"v={v}")
+
+    def test_基準の車速以下と傾き0は今までと同じ(self):
+        base = MPCConfig(wheelbase=L, delay_s=0.045, dist_tau_s=0.0)
+        self.assertEqual(self._one(base._replace(delay_per_speed=0.011), 0.9), self._one(base, 0.9))
+        self.assertEqual(self._one(base._replace(delay_per_speed=0.0), 4.0), self._one(base, 4.0))
+
+    def test_実際の遅れが車速で延びる車で横偏差が減る(self):
+        """車の舵は指令から `0.045 + 0.02·(v−1)` 遅れて効く（4m/s で 0.105s）。一定の遅れを見込む MPC は
+        S 字で遅れを取り返せず、車速で延ばすと横偏差が減る。"""
+        from raspi.nav.delay import steer_delay_at
+
+        def closed_loop(cfg, v=4.0, dt=0.01, t=6.0):
+            n = 400
+            s = np.arange(n) * 0.05
+            xy = np.c_[s, 0.35 * np.sin(s / 1.6)]     # 曲率の大きな S 字
+            path = _line(xy, closed=False, v=v)
+            mpc = MPCFollower()
+            x, y, yaw = 0.0, 0.0, math.atan2(xy[1, 1] - xy[0, 1], xy[1, 0] - xy[0, 0])
+            true_delay = steer_delay_at(0.045, 0.02, 1.0, v)
+            queue: list[tuple[float, float]] = []
+            steer_eff, err = 0.0, []
+            for k in range(int(t / dt)):
+                now = k * dt
+                if k % 2 == 0:                      # 50Hz で指令
+                    pp = mpc.follow(path, (x, y, yaw), v, steer_eff, cfg, now=now)
+                    queue.append((now + true_delay, pp.steer))
+                    err.append(abs(pp.cross_track))
+                while queue and queue[0][0] <= now:
+                    steer_eff = queue.pop(0)[1]
+                x += v * math.cos(yaw) * dt
+                y += v * math.sin(yaw) * dt
+                yaw += v / L * math.tan(steer_eff) * dt
+                if x > s[-1] - 2.0:
+                    break
+            return float(np.sqrt(np.mean(np.square(err[50:]))))
+
+        fixed = MPCConfig(wheelbase=L, delay_s=0.045, dist_tau_s=0.0, max_steer=0.47)
+        speed = fixed._replace(delay_per_speed=0.02, delay_ref_speed=1.0)
+        e_fixed, e_speed = closed_loop(fixed), closed_loop(speed)
+        self.assertLess(e_speed, 0.8 * e_fixed, f"一定 {e_fixed:.4f}m・車速で延ばす {e_speed:.4f}m")
+
+    def test_plannerは車両の傾きを渡す(self):
+        from dataclasses import replace
+        from raspi.auto import slam2d_raceline as sr
+        from raspi.core.vehicle import Vehicle
+        p = merged_params("slam2d_route", {})
+        veh = replace(Vehicle.load(), yaw_lag_s_per_m_s=0.011, yaw_lag_ref_speed_m_s=1.0)
+        cfg = sr.mpc_config(p, veh)
+        self.assertEqual((cfg.delay_per_speed, cfg.delay_ref_speed), (0.011, 1.0))
+        self.assertEqual(sr.mpc_config(p, Vehicle.load()).delay_per_speed, Vehicle.load().yaw_lag_s_per_m_s)
 
 
 if __name__ == "__main__":

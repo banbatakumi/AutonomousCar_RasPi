@@ -10,7 +10,8 @@
 
 from __future__ import annotations
 
-__all__ = ["CMD_LATENCY_DEFAULT_S", "cmd_delay", "cmd_latency", "ref_lead", "steer_delay"]
+__all__ = ["CMD_LATENCY_DEFAULT_S", "cmd_delay", "cmd_latency", "ref_lead", "steer_delay", "steer_delay_at",
+           "steer_delay_slope"]
 
 #: 通信の遅れが未同定（遅延試験をしていない）ときに見込む値 [s]
 CMD_LATENCY_DEFAULT_S = 0.02
@@ -28,6 +29,20 @@ def steer_delay(vehicle) -> float:
     姿勢の古さの手当ては要らず、指令を出してから曲率に効くまでの遅れだけを見込む。
     """
     return max(0.0, vehicle.steer_delay_s + cmd_latency(vehicle))
+
+
+def steer_delay_slope(vehicle) -> tuple[float, float]:
+    """舵の遅延補償が車速で延びる分: `(傾き [s/(m/s)], 基準の車速 [m/s])`（`Vehicle.yaw_lag_*`）。
+
+    舵→ヨーの遅れは車速とともに延びる（自転車モデルではヨー応答の固有角振動数が車速にほぼ反比例して下がる）。
+    `steer_delay` は校正 3 の車速（1.0m/s）で測った値なので、それより速い所では足りない。
+    """
+    return max(0.0, vehicle.yaw_lag_s_per_m_s), vehicle.yaw_lag_ref_speed_m_s
+
+
+def steer_delay_at(base_s: float, slope: float, ref_speed: float, v: float) -> float:
+    """車速 `v` での舵の遅延補償の時間 [s] = `base_s + slope·max(0, |v| − ref_speed)`。"""
+    return base_s + slope * max(0.0, abs(v) - ref_speed)
 
 
 def cmd_delay(vehicle, cmd_hz: float) -> float:
