@@ -17,6 +17,10 @@
   **窓の中で抜き切れない追い抜きは始めない**。r ≥ `_R_MAX` は窓の外まで塞ぐ（付いていく）
 - 動く車は自分の線を走り横へ寄ってくるので、箱を横に `w_grow_max` 太らせる（予測はしない）
 - 塞がれたら "blocked" と前の相手（`lead`）を返す。付いていく速さは呼び出し側の付いていく制御が決める
+
+格子に通れる候補が無いときだけ、`d(s)` を3次スプラインの節点の値で直接最適化する候補（QP、`_qp_cands`）を足す。
+道幅・曲率・障害物の制約をスプラインそのものに経路の点ごとに掛け、numpy だけの ADMM（OSQP と同じ分割・ρ の適応・
+解なしの証明・仕上げ）で解く。確かめは格子の候補と同じ `eval_cand`（2026-12-11）。
 """
 
 from __future__ import annotations
@@ -74,6 +78,33 @@ _R_MAX = 0.9
 #: 3 点の曲率（確かめは窓の 1 つ後ろの点も見る）・速度の曲率（`raceline.speed_kappa` の弦 0.4m）が車の位置で
 #: 後ろの点を読むので、そこまでは車の本当の向きにそろえる
 BACK_TANGENT_M = 0.3
+#: 横ずれ `d(s)` を直接最適化する候補（QP、`_qp_cands`）。★格子（入る→並ぶ→戻る）は形が決まっているので、
+#: コーナーの途中の障害物を内側で抜けた後、線が内側の壁へ寄っていく所で「戻り」が道幅か曲率のどちらかで必ず落ち、
+#: 通れる道があるのに "blocked" → Hybrid A* の迂回（低速）になった（自宅コースの地図で障害物を線の上 13 か所に置くと
+#: 全部。2026-12-11）。QP は壁に沿って戻る形も作れる（Apollo の piecewise jerk path と同じ考え方）。
+#: 形は節点の値で決まる3次スプライン（`_spline`）で、道幅・曲率・障害物の制約はスプラインそのものに経路の点ごとに
+#: 掛ける（スプラインは節点の値の線形式。節点でだけ守ると、節点の間で確かめに落ちた）
+#: 節点の間隔 [m]
+_QP_STEP = 0.25
+#: QP で守る曲率（車の限界に対する割合）。確かめ（`eval_cand`）は 95%（点の間の中点も見る）
+_QP_KAPPA = 0.92
+#: 目的関数の重み: ∫d²（線から離れない＝線はラップタイム最適）・∫(d'')²（曲率の変化）・∫(d''')²（舵の速さ）
+_QP_W = (1.0, 0.3, 0.05)
+#: 曲率の線形化（κr/(1−κr·d) を d の周りで）をやり直す回数・ADMM の反復回数
+_QP_SQP = 2
+_QP_ITERS = 250
+#: 障害物との当たりを QP の候補で確かめる点の間隔 [m]（スプラインなので細かく取れる。格子の点 0.2〜0.3m のままだと、
+#: 前後の点との間で取りうる横ずれの範囲（`_collide`）が入る途中の傾きのぶん大きく出て、QP が守った間隔でも落ちる）
+_QP_COLLIDE_STEP = 0.025
+#: QP の道幅を内へ狭める量 [m]。★QP の解は道幅の境目に張り付くので、道幅（法線方向のレイ・車体の張り出しの近似）と
+#: 車体外形での確かめ（`Slam2dRaceLine._overtake_ok`）の差で「壁4cm」と落ちた（合格線 5cm）
+_QP_ROOM_IN = 0.015
+#: QP で障害物との横の間隔に足す量 [m]（確かめの `_collide` が点の前後で取る横ずれの範囲のぶん）
+_QP_OBS_IN = 0.015
+#: これより制約を外れた QP の解は捨てる（両立しない＝その側では通れない）[m 相当]
+_QP_VIOL = 0.01
+#: 左右の組み合わせを振る障害物の数（それより先の物は空いている側）
+_QP_MAX_TRACKS = 2
 
 
 @dataclass(frozen=True)
@@ -118,9 +149,15 @@ class Cand(NamedTuple):
     L1: float
     S2: float                              #: 戻り始め
     L3: float
+    #: QP の候補なら形そのもの（`_spline` の節点。`s0` からの距離）。このとき dT は最大の横ずれ（符号 = 側）、
+    #: L1 = S2 はそこまでの距離、S2 + L3 は線へ戻り切る距離（表示・一時経路の長さ用）
+    knots: tuple | None = None
 
     def at(self, x: float) -> tuple[float, float, float]:
-        d, d1, d2 = _profile(np.array([x]), *(np.array([v]) for v in self[1:]))
+        if self.knots is not None:
+            d, d1, d2 = _spline_eval(self.knots, np.array([x]))
+            return float(d[0]), float(d1[0]), float(d2[0])
+        d, d1, d2 = _profile(np.array([x]), *(np.array([v]) for v in self[1:8]))
         return float(d[0, 0]), float(d1[0, 0]), float(d2[0, 0])
 
 
@@ -172,6 +209,52 @@ def _profile(x, d0, d1, d2, dT, L1, S2, L3):
         d = np.where(back, dT * (1.0 - sm), d)
         dd = np.where(back, -dT * sm1, dd)
         ddd = np.where(back, -dT * sm2, ddd)
+    return d, dd, ddd
+
+
+def _spline(xs: np.ndarray, ys: np.ndarray, slope0: float) -> tuple:
+    """節点 `(xs, ys)` を通る3次スプライン（始点の傾き `slope0`、終点の傾き 0）。`_spline_eval` に渡す形
+    `(xs, ys, 節点の2階微分, slope0)` を返す。曲率（2階微分）が節点の間でも連続なので、一時経路の曲率の確かめ
+    （3点の曲率）が節点で折れない。"""
+    n = len(xs)
+    h = np.diff(xs)
+    sl = np.diff(ys) / h
+    A = np.zeros((n, n))
+    b = np.zeros(n)
+    A[0, 0], A[0, 1], b[0] = 2.0 * h[0], h[0], 6.0 * (sl[0] - slope0)
+    A[-1, -2], A[-1, -1], b[-1] = h[-1], 2.0 * h[-1], -6.0 * sl[-1]
+    i = np.arange(1, n - 1)
+    A[i, i - 1], A[i, i], A[i, i + 1] = h[:-1], 2.0 * (h[:-1] + h[1:]), h[1:]
+    b[1:-1] = 6.0 * np.diff(sl)
+    return (xs, ys, np.linalg.solve(A, b), float(slope0))
+
+
+def _spline_eval(knots: tuple, x: np.ndarray):
+    """`_spline` の形を点 `x` で評価した `(d, d', d'')`（どれも x と同じ形）。始点より前は始点の傾きのまま、
+    終点より先は終点の値（線の上 = 0）のまま。"""
+    xs, ys, M, s0 = knots
+    x = np.asarray(x, dtype=float)
+    i = np.clip(np.searchsorted(xs, x, side="right") - 1, 0, len(xs) - 2)
+    h = xs[i + 1] - xs[i]
+    a = (xs[i + 1] - x) / h
+    b = 1.0 - a
+    d = a * ys[i] + b * ys[i + 1] + ((a ** 3 - a) * M[i] + (b ** 3 - b) * M[i + 1]) * h * h / 6.0
+    d1 = (ys[i + 1] - ys[i]) / h + (-(3.0 * a * a - 1.0) * M[i] + (3.0 * b * b - 1.0) * M[i + 1]) * h / 6.0
+    d2 = a * M[i] + b * M[i + 1]
+    pre, post = x < xs[0], x > xs[-1]
+    d = np.where(pre, ys[0] + s0 * (x - xs[0]), np.where(post, ys[-1], d))
+    d1 = np.where(pre, s0, np.where(post, 0.0, d1))
+    d2 = np.where(pre | post, 0.0, d2)
+    return d, d1, d2
+
+
+def _shapes(cands: np.ndarray, knots: list | None, x: np.ndarray):
+    """候補 (C, 8) を点 x で評価した `(d, d', d'')`（どれも (C, K)）。`knots[i]` があればその行は QP の形。"""
+    d, dd, ddd = _profile(x, *cands[:, 1:8].T)
+    if knots is not None:
+        for i, kn in enumerate(knots):
+            if kn is not None:
+                d[i], dd[i], ddd[i] = _spline_eval(kn, x)
     return d, dd, ddd
 
 
@@ -323,7 +406,7 @@ def _collide(x, d, dd, tracks: list[Track], cfg: OvertakeConfig, d_start: float)
     hit = np.zeros(C, dtype=bool)
     first = np.full(C, -1)
     gap = np.full(C, np.inf)
-    swing = cfg.half_width + cfg.front * np.abs(dd)              # 向きのずれで角が横へ出るぶん
+    hw = cfg.half_width
     # 点と点の間（0.2〜0.3m）でも横ずれは変わる。前後の点との間で取りうる範囲を車体の横の範囲にする
     d_up = np.maximum(d, np.maximum(np.roll(d, 1, axis=1), np.roll(d, -1, axis=1)))
     d_dn = np.minimum(d, np.minimum(np.roll(d, 1, axis=1), np.roll(d, -1, axis=1)))
@@ -339,7 +422,13 @@ def _collide(x, d, dd, tracks: list[Track], cfg: OvertakeConfig, d_start: float)
             if gap0 >= 0.0:
                 m_lat = min(m_lat, max(gap0 - 0.01, 0.0))
         s_ov = (car_hi > tr.s_lo - cfg.margin_long) & (car_lo < tr.s_hi + cfg.margin_long)
-        lat = np.maximum(tr.d_lo - m_lat - (d_up + swing), (d_dn - swing) - (tr.d_hi + m_lat))
+        # 車体（長方形）の横の端は経路に沿って直線（傾き d'）。相手と前後で重なる区間 [s1, s2] の両端で測る。
+        # ★以前は車体全体を前端·|d'| だけ横へ太らせていて、抜けた直後に線へ戻り始める（前端はもう相手の先に居る）
+        #   だけで「当たる」と判定し、コーナーの途中の障害物を内側で抜ける形が全部落ちた（自宅コース、2026-12-11）
+        e1 = (np.maximum(car_lo, tr.s_lo - cfg.margin_long) - x[None, :]) * dd
+        e2 = (np.minimum(car_hi, tr.s_hi + cfg.margin_long) - x[None, :]) * dd
+        lat = np.maximum(tr.d_lo - m_lat - (d_up + hw + np.maximum(e1, e2)),
+                         (d_dn - hw + np.minimum(e1, e2)) - (tr.d_hi + m_lat))
         gap = np.minimum(gap, np.where(s_ov, lat, np.inf).min(axis=1))
         h = (s_ov & (lat < 0.0)).any(axis=1)
         first = np.where(h & (first < 0), j, first)
@@ -348,12 +437,14 @@ def _collide(x, d, dd, tracks: list[Track], cfg: OvertakeConfig, d_start: float)
 
 
 def eval_cand(cands: np.ndarray, x, kr, v_cap, a_lat, ds, room_l, room_r, v_now, tracks, cfg: OvertakeConfig,
-              d_start: float, lon: _Long | None = None, keep_last: bool = False):
-    """候補 (C, 8) をまとめて評価する。戻り値 `(使えるか, 時間のコスト, 当たる最初の障害物, 落ちた理由, 横の間隔)`。
+              d_start: float, lon: _Long | None = None, keep_last: bool = False, knots: list | None = None,
+              room_fine: tuple | None = None):
+    """候補 (C, 8) をまとめて評価する。`knots[i]` があればその行は QP の形（`Cand.knots`）で、道幅は `room_fine`
+    （経路の点ごとの `(x, 左, 右)`。格子の道幅は点の前後の最小で狭い）で確かめる。戻り値 `(使えるか, 時間のコスト, 当たる最初の障害物, 落ちた理由, 横の間隔)`。
 
     `keep_last` なら最後の候補（乗っている計画を続けるもの）の道幅・曲率の確かめに `_KEEP_ROOM_TOL`・`_KEEP_KAPPA_TOL`
     だけ許す（一度確かめて乗った形を、格子のずれによる標本化の差で落とさない）。"""
-    d, dd, ddd = _profile(x, *cands[:, 1:].T)
+    d, dd, ddd = _shapes(cands, knots, x)
     one = 1.0 - kr[None, :] * d
     kap_c = kr[None, :] / np.maximum(one, 0.2) + ddd
     # 道幅: 出発点が `room` の外に居るなら、最初の 1m は出発点の横ずれまで許す（戻っていく途中）
@@ -364,6 +455,15 @@ def eval_cand(cands: np.ndarray, x, kr, v_cap, a_lat, ds, room_l, room_r, v_now,
     if keep_last:
         tol[-1] = _KEEP_ROOM_TOL
     in_room = ((d <= lim_l[None, :] + tol) & (-d <= lim_r[None, :] + tol)).all(axis=1)
+    if knots is not None and room_fine is not None:
+        xf, rlf, rrf = room_fine
+        fade_f = np.clip(1.0 - xf / 1.0, 0.0, 1.0)
+        lf = np.maximum(rlf, max(d_start, 0.0) * fade_f + 0.005)
+        rf = np.maximum(rrf, max(-d_start, 0.0) * fade_f + 0.005)
+        for i, kn in enumerate(knots):
+            if kn is not None:
+                df = _spline_eval(kn, xf)[0]
+                in_room[i] = bool(((df <= lf + tol[i]) & (-df <= rf + tol[i])).all())
     k_tol = 1.0 + tol / max(_KEEP_ROOM_TOL, 1e-9) * _KEEP_KAPPA_TOL
     # Frenet の曲率は近似なので（直交座標で測ると数 % 大きい）、限界の 95% までにする。元の線がすでに限界を超えている所
     # （道幅が足りず半径を開けられないヘアピン）は、線へ戻る候補だけ元の曲率に `_KAPPA_SLACK` まで上乗せしてよい
@@ -383,7 +483,7 @@ def eval_cand(cands: np.ndarray, x, kr, v_cap, a_lat, ds, room_l, room_r, v_now,
     if g0.size:
         xm = 0.5 * (x[:-1] + x[1:])
         km = 0.5 * (kr[:-1] + kr[1:])
-        dm_, _, dddm = _profile(xm, *cands[g0, 1:].T)
+        dm_, _, dddm = _shapes(cands[g0], [knots[i] for i in g0] if knots is not None else None, xm)
         k_ok[g0] = _k_ok(km[None, :] / np.maximum(1.0 - km[None, :] * dm_, 0.2) + dddm, km, g0)
     # 速度・当たり判定は、道幅と曲率を満たす候補と、線へ戻る候補（前の相手 `lead` を出すのに使う）だけで計算する
     C = len(cands)
@@ -400,6 +500,21 @@ def eval_cand(cands: np.ndarray, x, kr, v_cap, a_lat, ds, room_l, room_r, v_now,
         v, vk = _speeds(kap_c[sub], v_cap, a_lat, dsc, v_now, cfg, lon)
         t = np.concatenate([np.zeros((sub.size, 1)), np.cumsum(2.0 * dsc / (v[:, :-1] + v[:, 1:]), axis=1)], axis=1)
         h, f1, g1 = _collide(x, d[sub], dd[sub], tracks, cfg, d_start)
+        if knots is not None:
+            # QP の形は細かい点で確かめる（`_QP_COLLIDE_STEP`）
+            xf = np.arange(0.0, float(x[-1]) + 1e-9, _QP_COLLIDE_STEP)
+            for j, i in enumerate(sub):
+                if knots[i] is not None:
+                    df, ddf, _ = _spline_eval(knots[i], xf)
+                    hh, ff, gg = _collide(xf, df[None, :], ddf[None, :], tracks, cfg, d_start)
+                    h[j], f1[j], g1[j] = hh[0], ff[0], gg[0]
+        # 窓の終わりより先まで続く相手の横で、線へ戻り切らずに窓が終わる候補は「抜き切れない」（当たる扱い）。
+        # ★車体の角の張り出しを車体全体に掛けていた頃は、戻り始めの角がたまたま当たって落ちていた
+        far = [j for j, tr in enumerate(tracks) if tr.s_lo < x[-1] < tr.s_hi + cfg.margin_long]
+        if far:
+            open_end = np.abs(d[sub, -1]) > _ON_LINE_M
+            f1 = np.where(open_end & ~h, far[0], f1)
+            h = h | open_end
         g = geo[sub]
         v_ok[sub], hit[sub], first[sub], gap[sub] = vk, h, f1, np.where(g, g1, -np.inf)
         ok[sub] = vk & ~h & g
@@ -467,6 +582,246 @@ def _stretch(tr: Track, v_line: float, H: float, cfg: OvertakeConfig) -> Track:
         return still._replace(s_hi=H + 10.0)
     k = 1.0 / (1.0 - r)
     return still._replace(s_lo=tr.s_lo * k if tr.s_lo > 0.0 else tr.s_lo, s_hi=tr.s_hi * k)
+
+
+def _qp_solve(P: np.ndarray, A: np.ndarray, lo: np.ndarray, hi: np.ndarray, x0: np.ndarray,
+              iters: int = _QP_ITERS, q: np.ndarray | None = None) -> tuple[np.ndarray, float]:
+    """min ½xᵀPx + qᵀx  s.t. lo ≤ Ax ≤ hi を ADMM（OSQP と同じ分割・ρ の適応）で解く。戻り値 (x, 制約の外れの最大)。
+    解けない（制約が両立しない）ときは外れが残るので、呼び出し側が外れで捨てる。
+
+    numpy だけ（Pi に scipy は入れない）。行列は節点の数（30〜60）の大きさなので、逆行列を作れば反復は行列と
+    ベクトルの積だけ。等式（lo = hi）の行は ρ を 1000 倍にする。★ρ を固定すると、行の大きさをそろえても
+    250 回で外れが 0.25〜0.45m 残った（自宅コースの記録から取った問題。適応すると 0）。"""
+    nrm = np.maximum(np.linalg.norm(A, axis=1), 1e-9)           # 行の大きさをそろえる（曲率の行は 1/h² の桁）
+    A = A / nrm[:, None]
+    lo, hi = lo / nrm, hi / nrm
+    eq = hi - lo < 1e-9
+    sigma, alpha = 1e-6, 1.6
+    n = P.shape[0]
+    eye = sigma * np.eye(n)
+
+    q = np.zeros(n) if q is None else q
+
+    def _factor(r):
+        rho = np.where(eq, 1e3 * r, r)
+        Ki = np.linalg.inv(P + eye + A.T @ (rho[:, None] * A))
+        return rho, sigma * Ki, Ki @ A.T, Ki @ q
+
+    rs = 0.1
+    rho, sKi, KA, qK = _factor(rs)
+    x = x0.copy()
+    z = np.clip(A @ x, lo, hi)
+    y = np.zeros(len(lo))
+    y_prev = y.copy()
+    for it in range(iters):
+        xt = sKi @ x + KA @ (rho * z - y) - qK
+        zt = A @ xt
+        x = alpha * xt + (1.0 - alpha) * x
+        zr = alpha * zt + (1.0 - alpha) * z
+        zn = np.clip(zr + y / rho, lo, hi)
+        y = y + rho * (zr - zn)
+        z = zn
+        if it % 25 == 24:
+            Ax, Px, Aty = A @ x, P @ x + q, A.T @ y
+            rp = float(np.abs(Ax - z).max())
+            rd = float(np.abs(Px + Aty).max())
+            if rp < 1e-5 and rd < 1e-5:
+                break
+            # 解なしの証明（OSQP、Stellato ら 2020 §3.4）: 双対変数の差 δy が Aᵀδy ≈ 0 かつ
+            # hiᵀmax(δy,0) + loᵀmin(δy,0) < 0 なら制約は両立しない。付いていく間は毎周期解けない問題を解くので、ここで止める
+            dy = y - y_prev
+            ndy = float(np.abs(dy).max())
+            if ndy > 1e-9 and float(np.abs(A.T @ dy).max()) <= 1e-4 * ndy \
+                    and float(hi @ np.maximum(dy, 0.0) + lo @ np.minimum(dy, 0.0)) < -1e-4 * ndy:
+                return x, math.inf
+            y_prev = y.copy()
+            f = math.sqrt((rp / max(float(np.abs(Ax).max()), float(np.abs(z).max()), 1e-9))
+                          / max(rd / max(float(np.abs(Px).max()), float(np.abs(Aty).max()), 1e-9), 1e-12))
+            if f > 5.0 or f < 0.2:
+                rs = min(max(rs * f, 1e-6), 1e6)
+                rho, sKi, KA, qK = _factor(rs)
+    Ax = A @ x
+    viol = float(np.max(np.abs(Ax - np.clip(Ax, lo, hi)) * nrm))
+    # 仕上げ（OSQP の polish）: 効いている制約（双対変数の符号）だけを等式にした QP を厳密に解き、全部の制約を
+    # 守れていればそれを使う。★ADMM だけでは 250 回で外れが 1〜7cm 残り、通れる候補を捨てていた（2000 回で 0）
+    act_lo, act_hi = (y < -1e-7) | eq, (y > 1e-7) | eq
+    act = act_lo | act_hi
+    if act.any():
+        Aa = A[act]
+        ba = np.where(act_lo[act] & ~act_hi[act], lo[act], hi[act])
+        m = int(act.sum())
+        Kkt = np.block([[P + 1e-9 * np.eye(n), Aa.T], [Aa, -1e-9 * np.eye(m)]])
+        try:
+            xp = np.linalg.solve(Kkt, np.concatenate([-q, ba]))[:n]
+        except np.linalg.LinAlgError:
+            xp = None
+        if xp is not None:
+            Axp = A @ xp
+            vp = float(np.max(np.abs(Axp - np.clip(Axp, lo, hi)) * nrm))
+            if vp < viol:
+                return xp, vp
+    return x, viol
+
+
+def _spline_basis(xs: np.ndarray, xe: np.ndarray):
+    """`_spline` の形を、節点の値 `ys` と始点の傾き `s0` の線形式で表す行列。点 `xe`（節点の範囲の中）で
+    d = V·ys + v·s0、d' = V1·ys + v1·s0、d'' = V2·ys + v2·s0。最後の組 `(Mm, ms)` は節点の2階微分。"""
+    n = len(xs)
+    h = np.diff(xs)
+    A = np.zeros((n, n))
+    A[0, 0], A[0, 1] = 2.0 * h[0], h[0]
+    A[-1, -2], A[-1, -1] = h[-1], 2.0 * h[-1]
+    i = np.arange(1, n - 1)
+    A[i, i - 1], A[i, i], A[i, i + 1] = h[:-1], 2.0 * (h[:-1] + h[1:]), h[1:]
+    B = np.zeros((n, n))
+    bs = np.zeros(n)
+    B[0, 0], B[0, 1], bs[0] = -6.0 / h[0], 6.0 / h[0], -6.0
+    B[-1, -2], B[-1, -1] = 6.0 / h[-1], -6.0 / h[-1]
+    B[i, i - 1], B[i, i], B[i, i + 1] = 6.0 / h[:-1], -6.0 / h[1:] - 6.0 / h[:-1], 6.0 / h[1:]
+    Ainv = np.linalg.inv(A)
+    Mm, ms = Ainv @ B, Ainv @ bs
+    k = np.clip(np.searchsorted(xs, xe, side="right") - 1, 0, n - 2)
+    hh = xs[k + 1] - xs[k]
+    a = (xs[k + 1] - xe) / hh
+    b = 1.0 - a
+    r = np.arange(len(xe))
+    E0 = np.zeros((len(xe), n))
+    E1 = np.zeros((len(xe), n))
+    E0[r, k], E0[r, k + 1] = a, b
+    E1[r, k], E1[r, k + 1] = -1.0 / hh, 1.0 / hh
+    ca, cb = (a ** 3 - a) * hh * hh / 6.0, (b ** 3 - b) * hh * hh / 6.0
+    c1a, c1b = -(3.0 * a * a - 1.0) * hh / 6.0, (3.0 * b * b - 1.0) * hh / 6.0
+    V = E0 + ca[:, None] * Mm[k] + cb[:, None] * Mm[k + 1]
+    v = ca * ms[k] + cb * ms[k + 1]
+    V1 = E1 + c1a[:, None] * Mm[k] + c1b[:, None] * Mm[k + 1]
+    v1 = c1a * ms[k] + c1b * ms[k + 1]
+    V2 = a[:, None] * Mm[k] + b[:, None] * Mm[k + 1]
+    v2 = a * ms[k] + b * ms[k + 1]
+    return (V, v), (V1, v1), (V2, v2), (Mm, ms)
+
+
+def _qp_cands(xq: np.ndarray, xe: np.ndarray, kre: np.ndarray, hie: np.ndarray, loe: np.ndarray, start: tuple,
+              tracks: list[Track], cfg: OvertakeConfig, s0: float) -> list[Cand]:
+    """横ずれ `d(s)` を直接最適化した候補（左右の組み合わせごとに 1 本）。形は節点 `xq` の値で決まる3次スプライン
+    （始点の傾き = 今の d'、終点で d = d' = d'' = 0）で、制約は経路の点 `xe` ごとにスプラインそのものに掛ける。
+
+        min  w0·∫d² + w2·∫(d'')² + w3·∫(d''')²
+        s.t. 道幅 `loe ≤ d ≤ hie`（前後の角 d + 前端·d'・d − 後端·d' も）、曲率 |κr/(1−κr·d) + d''| ≤ `_QP_KAPPA`·κmax（d の周りで線形化、`_QP_SQP` 回）、
+             障害物の横（選んだ側へ。前後で重なる区間の両端で車体の横の端を測る — `_collide` と同じ）、始点 = 今の d
+
+    確かめ（道幅・曲率・当たり・時間）は格子の候補と同じ `eval_cand` に任せる。"""
+    K = len(xq)
+    if K < 5 or len(xe) < 4:
+        return []
+    d0, d1, d2 = start
+    # 障害物ごとに、車体（後端〜前端）が前後で重なる区間 [a, b] と、道幅の上で通れる側（行列を作る前に見る。
+    # ★遅い相手の後ろに付いていく間は毎周期ここへ来るので、通れないと分かる場面では何も作らずに返す）
+    ml = cfg.margin_long
+    rel = []
+    for tr in tracks:
+        a, b = tr.s_lo - ml - cfg.front, tr.s_hi + ml + cfg.rear
+        if b <= xe[0] or a >= xe[-1]:
+            continue
+        xo = np.unique(np.concatenate([xe[(xe >= a) & (xe <= b)], np.clip([a, b], xe[0], xe[-1])]))
+        m_lat = cfg.margin_lat
+        if tr.s_lo - ml < cfg.front and tr.s_hi + ml > -cfg.rear:     # もう並んでいる（`_collide` と同じ）
+            gap0 = max(tr.d_lo - (d0 + cfg.half_width), (d0 - cfg.half_width) - tr.d_hi)
+            if gap0 >= 0.0:
+                m_lat = min(m_lat, max(gap0 - 0.01, 0.0))
+        req = cfg.half_width + m_lat + _QP_OBS_IN
+        jj = (xe >= xo[0]) & (xe <= xo[-1])
+        sides_ok = [sd for sd in (+1, -1)
+                    if not jj.any() or (float(hie[jj].min()) >= tr.d_hi + req if sd > 0
+                                        else float(loe[jj].max()) <= tr.d_lo - req)]
+        if b >= xq[-1] - 1e-6:
+            # 窓の終わりより先まで続く物: 終点は線の上（d = 0）なので、通れるのは線のある側だけ。線の帯にかかって
+            # いれば窓の中で抜き切れない。★ヘアピンの反対の枝に映った同じ障害物（横に 1m 以上離れた箱）まで
+            # 「抜き切れない」と扱い、QP を解かずに返していた（自宅コース s=6.5）
+            sides_ok = [sd for sd in sides_ok if (sd > 0 and tr.d_hi + req <= 0.0) or (sd < 0 and tr.d_lo - req >= 0.0)]
+        if not sides_ok:
+            return []                                           # どちら側も道幅が足りない
+        rel.append((tr, xo, req, sides_ok))
+    if not rel:
+        return []
+    (V, v), (V1, v1), (V2, v2), (Mm, ms) = _spline_basis(xq, xe)
+    o0, o2 = v * d1, v2 * d1                                    # 始点の傾きのぶん（定数）
+    w_e = np.gradient(xe)                                       # 積分の重み
+    dx = np.diff(xe)
+    D3 = np.diff(V2, axis=0) / dx[:, None]
+    o3 = np.diff(o2) / dx
+    w0, w2, w3 = _QP_W
+    P = w0 * V.T @ (w_e[:, None] * V) + w2 * V2.T @ (w_e[:, None] * V2) + w3 * D3.T @ (dx[:, None] * D3)
+    q = w0 * V.T @ (w_e * o0) + w2 * V2.T @ (w_e * o2) + w3 * D3.T @ (dx * o3)
+    # 等式: 始点の値・終点の値・終点の2階微分
+    Eq = np.zeros((3, K))
+    Eq[0, 0], Eq[1, -1] = 1.0, 1.0
+    Eq[2] = Mm[-1]
+    eq_v = np.array([d0, 0.0, -ms[-1] * d1])
+    # 障害物の行: 前後で重なる点ごとに、重なる区間の両端での車体の横の端（d の線形な式）
+    obs_rows = []
+    for tr, xo, req, sides_ok in rel:
+        (Vo, vo), (Vo1, vo1), _, _ = _spline_basis(xq, xo)
+        rows, offs = [], []
+        for j, xp in enumerate(xo):
+            for sj in (max(xp - cfg.rear, tr.s_lo - ml), min(xp + cfg.front, tr.s_hi + ml)):
+                rows.append(Vo[j] + (sj - xp) * Vo1[j])
+                offs.append((vo[j] + (sj - xp) * vo1[j]) * d1)
+        obs_rows.append((tr, np.array(rows), np.array(offs), req, sides_ok))
+    k_lim = np.where(np.abs(kre) > _QP_KAPPA * cfg.kappa_max, np.abs(kre), _QP_KAPPA * cfg.kappa_max)
+    # 前後の角: 線に対する向きのずれ d' で、前の角は 前端·d'、後ろの角は −後端·d' だけ横へ出る。道幅 `room` は
+    # 線と同じ向きに置いた車体外形で測ってあるので（`Slam2dRaceLine._avoid_room`）、向きのずれのぶんをここで同じ所の
+    # 道幅で守る。★入れないと、QP の解は道幅の境目に張り付くので、車体外形の確かめ（`_overtake_ok`）で落ちた
+    Vf, of = V + cfg.front * V1, o0 + cfg.front * v1 * d1
+    Vr, orr = V - cfg.rear * V1, o0 - cfg.rear * v1 * d1
+    big = 10.0                                                  # ±∞ の代わり（ADMM の clip 用）
+    out: list[Cand] = []
+    n_free = min(len(rel), _QP_MAX_TRACKS)
+    for combo in range(1 << n_free):
+        sides = [(+1 if (combo >> j) & 1 else -1) for j in range(n_free)]
+        for tr, _xo, req, sides_ok in rel[n_free:]:             # 先の物は空いている側
+            sides.append(sides_ok[0])
+        if any(sd not in rel[j][3] for j, sd in enumerate(sides)):
+            continue
+        G, g_lo, g_hi = [], [], []
+        for (tr, rows, offs, req, _ok), sd in zip(obs_rows, sides):
+            G.append(rows)
+            if sd > 0:
+                g_lo.append(tr.d_hi + req - offs)
+                g_hi.append(np.full(len(offs), big))
+            else:
+                g_lo.append(np.full(len(offs), -big))
+                g_hi.append(tr.d_lo - req - offs)
+        G, g_lo, g_hi = np.vstack(G), np.concatenate(g_lo), np.concatenate(g_hi)
+        dbar = np.zeros(len(xe))
+        ys = np.zeros(K)
+        sol = None
+        for _ in range(_QP_SQP):
+            one = np.maximum(1.0 - kre * dbar, 0.2)
+            a_k, b_k = kre / one, kre * kre / (one * one)
+            # 曲率: a + b(d − d̄) + d'' を ±k_lim の中に（d = V·ys + o0、d'' = V2·ys + o2）
+            C = V2 + b_k[:, None] * V
+            c0 = a_k + b_k * (o0 - dbar) + o2
+            A = np.vstack([V, Vf, Vr, C, G, Eq])
+            lo = np.concatenate([loe - o0, loe - of, loe - orr, -k_lim - c0, g_lo, eq_v])
+            hi = np.concatenate([hie - o0, hie - of, hie - orr, k_lim - c0, g_hi, eq_v])
+            sol, viol = _qp_solve(P, A, lo, hi, ys, q=q)
+            if viol > _QP_VIOL:
+                sol = None
+                break
+            ys = sol
+            dbar = V @ ys + o0
+        if sol is None:
+            continue
+        d = ys.copy()
+        d[0], d[-1] = d0, 0.0
+        kn = _spline(xq, d, d1)
+        de = V @ d + o0
+        j = int(np.argmax(np.abs(de)))
+        nz = np.nonzero(np.abs(de) > 1e-3)[0]
+        x_end = float(xe[min(nz[-1] + 1, len(xe) - 1)]) if nz.size else float(xq[1])
+        x_pk = max(float(xe[j]), 0.05)
+        out.append(Cand(s0, d0, d1, d2, float(de[j]), x_pk, x_pk, max(x_end - x_pk, 0.05), kn))
+    return out
 
 
 def plan(path: RaceLine, index: int, pose: tuple[float, float, float], v_now: float,
@@ -585,20 +940,49 @@ def plan(path: RaceLine, index: int, pose: tuple[float, float, float], v_now: fl
                             rows.append((s_car, d0, d1, d2, dT, L1, S2, L3))
     # 前の計画をそのまま続ける候補（同じ多項式になる）。左右のばたつきを抑える
     n_before = len(rows)
+    knots: list = [None] * len(rows)
     if prev is not None and x_prev is not None:
         L1r = prev.L1 - x_prev
-        if L1r > 0.05:
+        if prev.knots is not None:
+            # QP の形は節点ごと前へずらす（同じスプラインになる）
+            if prev.S2 + prev.L3 - x_prev > 0.05:
+                xs, ys, M, sl0 = prev.knots
+                rows.append((s_car, d0, d1, d2, prev.dT, max(L1r, 0.05), max(L1r, 0.05),
+                             max(prev.S2 + prev.L3 - x_prev - max(L1r, 0.05), 0.05)))
+                knots.append((xs - x_prev, ys, M, sl0))
+        elif L1r > 0.05:
             rows.append((s_car, d0, d1, d2, prev.dT, L1r, prev.S2 - x_prev, prev.L3))
         elif prev.S2 - x_prev > 0.0:
             rows.append((s_car, d0, d1, d2, prev.dT, 0.05, prev.S2 - x_prev, prev.L3))
         elif prev.S2 + prev.L3 - x_prev > 0.05:
             L1r = prev.S2 + prev.L3 - x_prev
             rows.append((s_car, d0, d1, d2, 0.0, L1r, L1r, 1.0))
+        knots += [None] * (len(rows) - len(knots))
     kept_row = len(rows) > n_before
+    kept_i = len(rows) - 1 if kept_row else -1
     cands = np.array(rows, dtype=float)
+    kn_arg = knots if any(k is not None for k in knots) else None
+    in_win = (s_full >= 0.0) & (s_full <= float(x[-1]))
+    room_fine = (s_full[in_win], room[0][full][in_win], room[1][full][in_win])
     ok, cost, first, fails, gap = eval_cand(cands, x, kr, v_cap, al, ds, room_l, room_r, v0, hit_tracks, cfg, d0,
-                                            lon=lon, keep_last=kept_row)
+                                            lon=lon, keep_last=kept_row, knots=kn_arg, room_fine=room_fine)
     line = cands[:, 4] == 0.0
+    # 格子に通れる候補が無いときだけ QP の候補を足す（`_qp_cands`）。普段の周期の計算は今までと同じ
+    # （★毎周期回すと、障害物 2 つで 1 回 16ms になった。Pi ではその数倍）
+    if hit_tracks and not ok.any():
+        qc = _qp_cands(*_qp_grid(x, s_full, full, path, room, d0), (d0, d1, d2), hit_tracks, cfg, s_car)
+        if qc:
+            q_rows = np.array([c[:8] for c in qc], dtype=float)
+            q_kn = [c.knots for c in qc]
+            ok2, cost2, first2, fails2, gap2 = eval_cand(q_rows, x, kr, v_cap, al, ds, room_l, room_r, v0,
+                                                         hit_tracks, cfg, d0, lon=lon, knots=q_kn,
+                                                         room_fine=room_fine)
+            cands = np.vstack([cands, q_rows])
+            knots += q_kn
+            ok, cost = np.concatenate([ok, ok2]), np.concatenate([cost, cost2])
+            first, gap = np.concatenate([first, first2]), np.concatenate([gap, gap2])
+            fails = {k: v + fails2.get(k, 0) for k, v in fails.items()}
+            line = cands[:, 4] == 0.0
     if abs(d0) < _ON_LINE_M and (ok & line).any():
         best = int(np.argmin(np.where(ok, cost, np.inf)))
         if line[best]:
@@ -608,20 +992,45 @@ def plan(path: RaceLine, index: int, pose: tuple[float, float, float], v_now: fl
         side = np.sign(cands[:, 4])
         cost = cost + np.where((side != 0) & (side_prev != 0) & (side != side_prev), _SWITCH_COST, 0.0)
         if kept_row:
-            cost[-1] -= _KEEP_BONUS
+            cost[kept_i] -= _KEEP_BONUS
     hit_line = first[line]
     lead = tracks[int(hit_line[hit_line >= 0][0])] if (hit_line >= 0).any() else None
+
+    def _cand(i: int) -> Cand:
+        return Cand(*cands[i], knots=knots[i])
+
     if not ok.any():
         k = int(np.argmax(gap))
-        ranked = [Cand(*cands[k])] if np.isfinite(gap[k]) or gap[k] == np.inf else []
+        ranked = [_cand(k)] if np.isfinite(gap[k]) or gap[k] == np.inf else []
         return OvertakeResult("blocked", None, ranked[0] if ranked else None, ranked, lead, len(cands),
                               f"候補 {len(cands)} 本すべて不可（"
                               + "・".join(f"{k}{v}" for k, v in fails.items() if v) + "）")
     order = np.argsort(np.where(ok, cost, np.inf))
     top = [int(i) for i in order[:min(6, int(ok.sum()))]]
-    kept = kept_row and int(order[0]) == len(rows) - 1
-    return OvertakeResult("avoid", None, Cand(*cands[top[0]]), [Cand(*cands[i]) for i in top], lead,
-                          len(cands), "", kept)
+    kept = kept_row and int(order[0]) == kept_i
+    return OvertakeResult("avoid", None, _cand(top[0]), [_cand(i) for i in top], lead, len(cands), "", kept)
+
+
+def _qp_grid(x: np.ndarray, s_full: np.ndarray, full: np.ndarray, path: RaceLine, room: tuple, d0: float):
+    """QP の節点（車の位置から格子の最後の点まで等間隔）と、制約を掛ける経路の点（車より先・節点の範囲の中）での
+    元の曲率・道幅の上下（`_qp_cands` の引数）。出発点が道幅の外なら、最初の 1m は出発点まで許す（`eval_cand` と同じ）。"""
+    n = len(path)
+    x_end = float(x[-1])
+    K = max(5, int(round(x_end / _QP_STEP)) + 1)
+    xq = np.linspace(0.0, x_end, K)
+    m = (s_full > 1e-6) & (s_full < x_end - 1e-6)
+    xe = s_full[m]
+    kf = path.kappa[full] if len(path.kappa) == n else curvature(path.xy, True)[full]
+    fade = np.clip(1.0 - xe, 0.0, 1.0)
+    rl_all, rr_all = room[0][full] - _QP_ROOM_IN, room[1][full] - _QP_ROOM_IN
+
+    def _lim(xc):
+        # 下限は線の上（0）。確かめは 0.005 まで許すので、ADMM の誤差で境目に落ちない
+        return (np.maximum(np.interp(xc, s_full, rl_all), max(d0, 0.0) * fade),
+                -np.maximum(np.interp(xc, s_full, rr_all), max(-d0, 0.0) * fade))
+
+    hi, lo = _lim(xe)
+    return xq, xe, kf[m], hi, lo
 
 
 def build(path: RaceLine, index: int, cand: Cand, s_cum: np.ndarray, obstacle: Obstacle | None,
@@ -636,7 +1045,7 @@ def build(path: RaceLine, index: int, cand: Cand, s_cum: np.ndarray, obstacle: O
     span = int(math.ceil(s_end / max(L / n, 1e-3))) + 2
     idx = (index - back + np.arange(back + span)) % n
     x = (s_cum[idx] - cand.s0 + 0.5 * L) % L - 0.5 * L
-    d, _, _ = _profile(np.maximum(x, 0.0), *(np.array([v]) for v in cand[1:]))
+    d, _, _ = _shapes(np.array([cand[:8]], dtype=float), [cand.knots], np.maximum(x, 0.0))
     d = d[0]
     # ★ 車の後ろは今の向き（d'）のまま `BACK_TANGENT_M` だけ延ばす（その先は一定）。後ろを一定の d0 にすると、向きが
     #   線とずれている間（横へ出る・戻る途中）は車の位置で経路が折れ、曲率の確かめ（`_overtake_ok`）がその折れ目で

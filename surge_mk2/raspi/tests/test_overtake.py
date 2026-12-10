@@ -10,6 +10,7 @@
 - 後ろの車は数えない。もう並んでいる車は、今より近づかなければ塞がない
 - 横へずれた途中から引き直しても、前の計画の上に居れば形が連続する
 - 計算時間（Mac で数 ms）
+- 格子で通れないときの QP の候補: スプラインの線形式と評価の一致・ADMM・壁に沿って戻る形（`TestQp`）
 """
 
 import math
@@ -186,7 +187,7 @@ class TestBuild(unittest.TestCase):
         n = len(path)
         near = [(k % n) for k in range(-2, 3)]
         # 候補そのものの曲率（Frenet の近似）と同じくらい: 元の線 1/R に、戻る 5 次式の d'' のぶん
-        d, _, dd = ot._profile(np.array([0.0, 0.1, 0.2]), *(np.array([v]) for v in cand[1:]))
+        d, _, dd = ot._profile(np.array([0.0, 0.1, 0.2]), *(np.array([v]) for v in cand[1:8]))
         k_cand = 1.0 / R / (1.0 - 0.2 / R) + float(np.abs(dd).max())
         self.assertLess(float(np.abs(pl.path.kappa[near]).max()), 1.5 * k_cand)
 
@@ -307,3 +308,64 @@ class TestPathLength(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestQp(unittest.TestCase):
+    """格子で通れないときの QP の候補（`_qp_cands`）と、その部品。"""
+
+    def test_spline_basis_matches_eval(self):
+        """制約に使う線形式（`_spline_basis`）と、候補の評価（`_spline_eval`）が同じ形を表す。"""
+        rng = np.random.default_rng(0)
+        xs = np.linspace(0.0, 5.0, 21)
+        ys, s0 = rng.normal(0.0, 0.2, len(xs)), 0.3
+        xe = np.linspace(0.05, 4.95, 77)
+        (V, v), (V1, v1), (V2, v2), _ = ot._spline_basis(xs, xe)
+        d, d1, d2 = ot._spline_eval(ot._spline(xs, ys, s0), xe)
+        np.testing.assert_allclose(V @ ys + v * s0, d, atol=1e-9)
+        np.testing.assert_allclose(V1 @ ys + v1 * s0, d1, atol=1e-9)
+        np.testing.assert_allclose(V2 @ ys + v2 * s0, d2, atol=1e-8)
+
+    def test_admm_solves_and_detects_infeasible(self):
+        P = np.eye(2)
+        q = np.array([-1.0, -1.0])
+        A = np.array([[1.0, 1.0], [1.0, 0.0]])
+        x, viol = ot._qp_solve(P, A, np.array([-10.0, -10.0]), np.array([1.0, 10.0]), np.zeros(2), q=q)
+        np.testing.assert_allclose(x, [0.5, 0.5], atol=1e-4)          # x1 + x2 ≤ 1 が効く
+        self.assertLess(viol, 1e-6)
+        A2 = np.array([[1.0, 0.0], [1.0, 0.0]])                       # x1 ≥ 1 と x1 ≤ −1 は両立しない
+        _, viol2 = ot._qp_solve(P, A2, np.array([1.0, -10.0]), np.array([10.0, -1.0]), np.zeros(2), q=q)
+        self.assertGreater(viol2, 0.01)
+
+    def test_returning_after_the_front_passed_is_not_a_hit(self):
+        """★車体の横の端は、相手と前後で重なる区間だけで測る。前端がもう相手の先に居るなら、線へ戻り始めた
+        向きのずれ（前端·|d'|）で当たる扱いにしない（車体全体を太らせていた頃は、ここで全部の候補が落ちた）。"""
+        cfg = _cfg(margin_lat=0.10, margin_long=0.10)
+        tr = ot.Track(0.9, 1.4, -0.05, 0.05, 0.0, False, None)
+        x = np.array([1.55, 1.60, 1.65])
+        d = np.full((1, 3), 0.25)
+        dd = np.full((1, 3), -0.5)                                      # 線へ戻る向き
+        hit, _, gap = ot._collide(x, d, dd, [tr], cfg, 0.25)
+        self.assertFalse(bool(hit[0]))
+        self.assertGreater(float(gap[0]), 0.0)
+
+    def test_qp_follows_the_wall_back_where_the_line_hugs_it(self):
+        """障害物を左で抜けた先で、線が左の壁へ寄る（左の道幅が 0）。QP の形は道幅・障害物・曲率を守って戻る。"""
+        cfg = _cfg(margin_lat=0.10)
+        xe = np.arange(0.1, 6.0, 0.1)
+        xq = np.linspace(0.0, 6.0, 25)
+        kre = np.full(len(xe), 1.0 / R)
+        hie = np.where((xe > 3.9) & (xe < 4.5), 0.0, 0.5)
+        loe = np.full(len(xe), -0.05)                                   # 右は通れない
+        tr = ot.Track(2.0, 2.4, -0.05, 0.05, 0.0, False, None)
+        cands = ot._qp_cands(xq, xe, kre, hie, loe, (0.0, 0.0, 0.0), [tr], cfg, 0.0)
+        self.assertEqual(len(cands), 1)
+        c = cands[0]
+        self.assertGreater(c.dT, 0.0)
+        d, d1, d2 = ot._spline_eval(c.knots, xe)
+        self.assertTrue(bool((d <= hie + 1e-3).all() and (d >= loe - 1e-3).all()))
+        kap = kre / (1.0 - kre * d) + d2
+        self.assertLess(float(np.abs(kap).max()), 0.95 * cfg.kappa_max)
+        xf = np.arange(0.0, 6.0, ot._QP_COLLIDE_STEP)
+        df, d1f, _ = ot._spline_eval(c.knots, xf)
+        hit, _, _ = ot._collide(xf, df[None, :], d1f[None, :], [tr], cfg, 0.0)
+        self.assertFalse(bool(hit[0]))
