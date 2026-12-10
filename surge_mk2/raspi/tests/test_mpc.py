@@ -271,6 +271,15 @@ class TestSpeedDependentDelay(unittest.TestCase):
         self.assertEqual((cfg.delay_per_speed, cfg.delay_ref_speed), (0.011, 1.0))
         self.assertEqual(sr.mpc_config(p, Vehicle.load()).delay_per_speed, Vehicle.load().yaw_lag_s_per_m_s)
 
+    def test_上限の車速より上では延ばさない(self):
+        from raspi.nav.delay import steer_delay_at
+        self.assertAlmostEqual(steer_delay_at(0.045, 0.011, 1.0, 5.0, 4.0), 0.045 + 0.033)
+        self.assertAlmostEqual(steer_delay_at(0.045, 0.011, 1.0, 3.0, 4.0), 0.045 + 0.022)
+        self.assertAlmostEqual(steer_delay_at(0.045, 0.011, 1.0, 5.0), 0.045 + 0.044)   # 上限なし
+        base = MPCConfig(wheelbase=L, delay_s=0.045, dist_tau_s=0.0)
+        capped = base._replace(delay_per_speed=0.011, delay_max_speed=4.0)
+        self.assertAlmostEqual(self._one(capped, 5.0), self._one(base._replace(delay_s=0.078), 5.0), places=9)
+
 
 if __name__ == "__main__":
     unittest.main()

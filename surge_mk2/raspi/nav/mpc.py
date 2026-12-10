@@ -35,7 +35,7 @@ planner が差し替えるだけで比較できる。
 
 舵→ヨーの遅れは車速とともに延びる（自転車モデルではヨー応答の固有角振動数が車速にほぼ反比例して下がる）。
 `delay_s` は校正 3（1.0m/s で舵を振る）の値なので、`follow()` は呼ばれるたびにその時の車速で
-`delay_s + delay_per_speed·max(0, v − delay_ref_speed)` に置き換えてから、遅延補償・Pure Pursuit の代わりの舵・
+`delay_s + delay_per_speed·(min(v, delay_max_speed) − delay_ref_speed)⁺` に置き換えてから、遅延補償・Pure Pursuit の代わりの舵・
 指令の履歴に使う。実機 `surge_20261128_072613` の相互相関では、指令→ヨーが 1〜2m/s で約 50ms・3〜4.5m/s で約 75ms
 （`docs/tv_feedback_design.md` §2.1）。
 
@@ -91,6 +91,7 @@ class MPCConfig(NamedTuple):
     #: 遅延補償が車速で延びる分 [s/(m/s)] と、その基準の車速 [m/s]（`nav.delay.steer_delay_slope`）。0 = 延ばさない
     delay_per_speed: float = 0.0
     delay_ref_speed: float = 1.0
+    delay_max_speed: float = 0.0           #: これより速い所では延ばさない [m/s]。0 = 上限なし
     period: float = 0.1                    #: 制御周期 [s]（LiDAR 10Hz。出した指令を覚える間隔）
     q_y: float = 100.0                     #: 横偏差の重み [1/m²]
     q_psi: float = 30.0                    #: 向き偏差の重み [1/rad²]
@@ -312,7 +313,8 @@ class MPCFollower:
             now = self._clock
         if cfg.delay_per_speed > 0.0 and math.isfinite(v_now):
             # 車速で延びる遅れ（モジュール docstring）。以下はこの車速での遅れで通す
-            cfg = cfg._replace(delay_s=steer_delay_at(cfg.delay_s, cfg.delay_per_speed, cfg.delay_ref_speed, v_now))
+            cfg = cfg._replace(delay_s=steer_delay_at(cfg.delay_s, cfg.delay_per_speed, cfg.delay_ref_speed, v_now,
+                                                       cfg.delay_max_speed))
         sm = cfg.steer_map
         pcfg = PursuitConfig(wheelbase=cfg.wheelbase, max_steer=cfg.max_steer,
                              delay_s=cfg.delay_s, speed_preview_s=cfg.speed_preview_s,

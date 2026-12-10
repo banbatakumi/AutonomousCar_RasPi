@@ -31,18 +31,19 @@ def steer_delay(vehicle) -> float:
     return max(0.0, vehicle.steer_delay_s + cmd_latency(vehicle))
 
 
-def steer_delay_slope(vehicle) -> tuple[float, float]:
-    """舵の遅延補償が車速で延びる分: `(傾き [s/(m/s)], 基準の車速 [m/s])`（`Vehicle.yaw_lag_*`）。
+def steer_delay_slope(vehicle) -> tuple[float, float, float]:
+    """舵の遅延補償が車速で延びる分: `(傾き [s/(m/s)], 基準の車速 [m/s], 上限の車速 [m/s]（0 = なし）)`（`Vehicle.yaw_lag_*`）。
 
     舵→ヨーの遅れは車速とともに延びる（自転車モデルではヨー応答の固有角振動数が車速にほぼ反比例して下がる）。
     `steer_delay` は校正 3 の車速（1.0m/s）で測った値なので、それより速い所では足りない。
     """
-    return max(0.0, vehicle.yaw_lag_s_per_m_s), vehicle.yaw_lag_ref_speed_m_s
+    return max(0.0, vehicle.yaw_lag_s_per_m_s), vehicle.yaw_lag_ref_speed_m_s, max(0.0, vehicle.yaw_lag_max_speed_m_s)
 
 
-def steer_delay_at(base_s: float, slope: float, ref_speed: float, v: float) -> float:
-    """車速 `v` での舵の遅延補償の時間 [s] = `base_s + slope·max(0, |v| − ref_speed)`。"""
-    return base_s + slope * max(0.0, abs(v) - ref_speed)
+def steer_delay_at(base_s: float, slope: float, ref_speed: float, v: float, max_speed: float = 0.0) -> float:
+    """車速 `v` での舵の遅延補償の時間 [s] = `base_s + slope·(min(|v|, max_speed) − ref_speed)⁺`（`max_speed` 0 = 上限なし）。"""
+    s = abs(v) if max_speed <= 0.0 else min(abs(v), max_speed)
+    return base_s + slope * max(0.0, s - ref_speed)
 
 
 def cmd_delay(vehicle, cmd_hz: float) -> float:

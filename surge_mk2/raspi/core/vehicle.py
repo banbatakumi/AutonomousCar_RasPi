@@ -255,6 +255,8 @@ class Vehicle:
     #: 遅延補償は `steer_delay_s + yaw_lag_s_per_m_s·max(0, v − yaw_lag_ref_speed_m_s)`（`nav.delay.steer_delay_at`）。0 = 延ばさない
     yaw_lag_s_per_m_s: float = 0.0
     yaw_lag_ref_speed_m_s: float = 1.0
+    #: これより速い所では延ばさない [m/s]（実測した範囲の上端。外挿で見込みすぎない）。0 = 上限なし
+    yaw_lag_max_speed_m_s: float = 0.0
     #: COMMAND に載る舵のレート制限 [rad/s]（`[safety]`。実機の舵は常にこの角速度でランプする）
     cmd_steer_rate_limit_rad_s: float = 0.0
     #: そのフィードフォワードが目標車速の傾きに掛けるローパスの時定数 [s]（`[dynamics] speed_ff_filter_s`、
@@ -487,6 +489,7 @@ class Vehicle:
             yaw_damping=float(dyn.get("yaw_damping", 1.0)),
             yaw_lag_s_per_m_s=float(dyn.get("yaw_lag_s_per_m_s", 0.0)),
             yaw_lag_ref_speed_m_s=float(dyn.get("yaw_lag_ref_speed_m_s", 1.0)),
+            yaw_lag_max_speed_m_s=float(dyn.get("yaw_lag_max_speed_m_s", 0.0)),
             cmd_steer_rate_limit_rad_s=float(safety.get("cmd_steer_rate_limit_rad_s", 0.0)),
             speed_ff_filter_s=float(dyn.get("speed_ff_filter_s", 0.02)),
             cmd_deadman_ms=_deadman_ms(safety.get("cmd_deadman_ms", 150.0)),

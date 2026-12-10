@@ -241,6 +241,7 @@ class E2EFusion(Planner):
                          steer_rate=steer_rate_for(veh.cmd_steer_rate_limit_rad_s), horizon=int(p["mpc_horizon"]),
                          dt=p["mpc_dt"], delay_s=steer_delay(veh),
                          delay_per_speed=steer_delay_slope(veh)[0], delay_ref_speed=steer_delay_slope(veh)[1],
+                         delay_max_speed=steer_delay_slope(veh)[2],
                          q_y=p["mpc_q_y"], q_psi=p["mpc_q_psi"], r_d=p["mpc_r_d"], steer_map=veh.steer_map,
                          servo_gain=veh.steer_servo_gain, speed_preview_s=p["speed_preview"])
 

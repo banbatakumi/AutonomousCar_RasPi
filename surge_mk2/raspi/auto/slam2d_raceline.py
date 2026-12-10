@@ -675,6 +675,7 @@ def mpc_config(p: dict[str, float], vehicle) -> MPCConfig:
         steer_rate=steer_rate_for(vehicle.cmd_steer_rate_limit_rad_s),
         delay_s=steer_delay(vehicle),
         delay_per_speed=steer_delay_slope(vehicle)[0], delay_ref_speed=steer_delay_slope(vehicle)[1],
+        delay_max_speed=steer_delay_slope(vehicle)[2],
         steer_map=vehicle.steer_map, servo_gain=vehicle.steer_servo_gain,
         speed_preview_s=_SPEED_PREVIEW_S)
 
