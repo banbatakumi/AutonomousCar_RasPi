@@ -90,10 +90,21 @@ function currentArmGate(): ArmGateInput {
   }
 }
 
-/** 今の状態での `armBlockReason`（store と `live` を読む） */
-export function currentArmBlockReason(): string {
-  return armBlockReason(currentArmGate())
+/**
+ * ARM を断る理由が io_node の封印（`arm_inhibited`）**だけ**か。E-Stop の発動中・接続や版の問題・車両状態が古いときは偽。
+ *
+ * E-Stop の解除後・STM32 の再起動後・GUI の E-STOP の後は、io_node が操縦者の `arm=false` を一度受けるまで
+ * 封印する（`io_node._update_rearm_latch`）。GUI が操縦権を取りに行くのは ARM 中（と灯火・ホーン）だけなので、
+ * ARM を断るだけだと `arm=false` が誰からも届かず、**封印が永久に解けない**（2026-12-10。12-08 に ARM の判定を
+ * `armBlockReason` に寄せたときの退行）。`arm()` はこのとき ARM を入れずに DISARM を送らせる（`rearmPokeUntil`）。
+ * 封印の種類（入れ直しで解けるか）は GUI に届かないが、DISARM はいつ送っても安全側なので区別しない
+ */
+export function armBlockedOnlyByInhibit(g: ArmGateInput): boolean {
+  return g.telemetryOpen && !g.schemaMismatch && !!g.link && !g.link.estop_active && g.link.arm_inhibited && !g.vsStale
 }
+
+/** 封印を解くための DISARM を送り続ける長さ [ms]（操縦権を取る往復 `TAKE_CONTROL_MS` が何回か入る長さ） */
+export const REARM_POKE_MS = 1500
 
 /** 今の状態での `armHoldReason`（engage は control の `status` の `auto.engaged`） */
 export function currentArmHoldReason(): string {
@@ -154,6 +165,8 @@ type UiState = {
   disarmReason: string
   /** 直前に自律走行が解除された理由。同上（engage したときに消す） */
   autoOffReason: string
+  /** この時刻（`performance.now()`）まで、未 ARM でも操縦権を取って DISARM を送る（`armBlockedOnlyByInhibit`） */
+  rearmPokeUntil: number
 
   // ── 補機（v0.5） ──
   //
@@ -391,6 +404,7 @@ export const useUi = create<UiState>()(
       inputSource: 'none',
       disarmReason: '',
       autoOffReason: '',
+      rearmPokeUntil: 0,
 
       braking: false,
       horning: false,
@@ -437,8 +451,14 @@ export const useUi = create<UiState>()(
       arm: () => {
         const s = get()
         if (s.armRequested) return true
-        const why = currentArmBlockReason()
+        const gate = currentArmGate()
+        const why = armBlockReason(gate)
         if (why) {
+          // 封印だけが理由なら、ARM は入れずに DISARM を送って封印を解かせる（`armBlockedOnlyByInhibit`）
+          if (armBlockedOnlyByInhibit(gate)) {
+            set({ disarmReason: `${why}（DISARM を送った。解けたらもう一度 ARM）`, rearmPokeUntil: performance.now() + REARM_POKE_MS })
+            return false
+          }
           // 押したのに入らない理由を必ず見せる（ARM ボタンの左の「直前に ARM が解除された理由」の欄）
           set({ disarmReason: why })
           return false

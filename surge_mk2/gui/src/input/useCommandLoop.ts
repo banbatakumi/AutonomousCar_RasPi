@@ -317,8 +317,11 @@ export function useCommandLoop(
         // 2枚目のタブや別の PC が操縦できなくなる（操縦権は同時に1人）。
         // 消灯に戻したあとは送信が止まり、`DEADMAN_MS` で io_node が DISARM_COMMAND
         //（`flags=0`）に落とすので、灯火はそのまま消える。
+        // 封印中に ARM が押された直後（`store/ui.ts` の `armBlockedOnlyByInhibit`）も、操縦権を取って DISARM を送る。
+        // io_node は操縦者の `arm=false` を一度受けるまで封印を解かないので、送らないと永久に ARM できない
+        const rearmPoke = now < ui.rearmPokeUntil
         const wantAux = horn || passing || ui.lightMode !== LIGHT_OFF ||
-          ui.winkerLeftRequested || ui.winkerRightRequested
+          ui.winkerLeftRequested || ui.winkerRightRequested || rearmPoke
         if (!wantAux) {
           mirrorAux(false, false, false)
           return

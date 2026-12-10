@@ -1,14 +1,14 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { live } from '../bus/live'
 import type { LinkDiag } from '../generated/msgs'
-import { LIGHT_DAYTIME, LIGHT_NORMAL, LIGHT_OFF, armBlockReason, armHoldReason, useUi, type ArmGateInput } from './ui'
+import { LIGHT_DAYTIME, LIGHT_NORMAL, LIGHT_OFF, REARM_POKE_MS, armBlockReason, armHoldReason, useUi, type ArmGateInput } from './ui'
 
 /** ARM を入れてよい link（封印・E-Stop なし） */
 const OK_LINK = { estop_active: false, arm_inhibited: false, arm_inhibit_reason: '' }
 
 beforeEach(() => {
   // 既定は「入れてよい」状態。ARM の可否のテストは下の describe で崩す
-  useUi.setState({ armRequested: false, disarmReason: '', lightMode: LIGHT_OFF, telemetryOpen: true, schemaMismatch: false })
+  useUi.setState({ armRequested: false, disarmReason: '', rearmPokeUntil: 0, lightMode: LIGHT_OFF, telemetryOpen: true, schemaMismatch: false })
   live.link = { ...OK_LINK } as LinkDiag
   live.vsStale = false
 })
@@ -111,10 +111,24 @@ describe('arm() が判定を使う（Enter・ボタン・パッドの × が同�
     expect(useUi.getState().arm()).toBe(false)
     expect(useUi.getState().armRequested).toBe(false)
   })
-  it('封印中は入れない', () => {
+  it('封印中は入れないが、封印を解くための DISARM を送らせる（送らないと永久に解けない）', () => {
     live.link = { ...OK_LINK, arm_inhibited: true, arm_inhibit_reason: 'GUI の E-Stop で止めた' } as LinkDiag
+    const t0 = performance.now()
     expect(useUi.getState().arm()).toBe(false)
-    expect(useUi.getState().disarmReason).toMatch(/GUI の E-Stop で止めた/)
+    const s = useUi.getState()
+    expect(s.armRequested).toBe(false)
+    expect(s.disarmReason).toMatch(/GUI の E-Stop で止めた/)
+    expect(s.disarmReason).toMatch(/もう一度 ARM/)
+    expect(s.rearmPokeUntil).toBeGreaterThanOrEqual(t0 + REARM_POKE_MS)
+  })
+  it('E-Stop の発動中・vs が古いときは DISARM を送らせない（解けないので押し直しを促さない）', () => {
+    live.link = { ...OK_LINK, estop_active: true, arm_inhibited: true } as LinkDiag
+    expect(useUi.getState().arm()).toBe(false)
+    expect(useUi.getState().rearmPokeUntil).toBe(0)
+    live.link = { ...OK_LINK, arm_inhibited: true } as LinkDiag
+    live.vsStale = true
+    expect(useUi.getState().arm()).toBe(false)
+    expect(useUi.getState().rearmPokeUntil).toBe(0)
   })
   it('テレメトリ未接続・版不一致では入れない', () => {
     useUi.setState({ telemetryOpen: false })
