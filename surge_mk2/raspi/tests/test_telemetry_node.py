@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -1260,6 +1261,25 @@ class TestStatusCarriesDeployVersion(unittest.TestCase):
             self.assertEqual(srv._deploy_version(), v)
             self.assertEqual(srv._deploy_version(), v)
         self.assertEqual(rd.call_count, 1)
+
+    def test_version_is_reread_when_deploy_rewrites_the_file(self):
+        # `--restart-io` だけの deploy では telemetry は再起動しない。版のファイルが書き換わったら読み直す
+        from unittest import mock
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        f = Path(td.name) / "DEPLOYED_VERSION.json"
+        f.write_text('{"commit": "old", "dirty": ""}', encoding="utf-8")
+        srv = tn.TelemetryServer.__new__(tn.TelemetryServer)
+        with mock.patch.object(tn.deploy_version, "VERSION_FILE", f):
+            real_read = tn.deploy_version.read
+            read = lambda: real_read(Path(td.name))  # noqa: E731
+            with mock.patch.object(tn.deploy_version, "read", side_effect=read) as rd:
+                self.assertEqual(srv._deploy_version()["commit"], "old")
+                self.assertEqual(srv._deploy_version()["commit"], "old")
+                f.write_text('{"commit": "new", "dirty": ""}', encoding="utf-8")
+                os.utime(f, ns=(f.stat().st_atime_ns, f.stat().st_mtime_ns + 1_000_000_000))
+                self.assertEqual(srv._deploy_version()["commit"], "new")
+        self.assertEqual(rd.call_count, 2)
 
 
 class TestLargeDownloadsAreSerialized(unittest.TestCase):

@@ -598,8 +598,9 @@ def _arb_attr(name: str) -> property:
 class TelemetryServer:
     #: 壊れていて捨てた `/ws/control` のメッセージの数（`_on_control`）
     bad_cmds = 0
-    #: 配ったコードの版（`_deploy_version`）。プロセスの間は変わらないので最初の1回だけ読む
+    #: 配ったコードの版（`_deploy_version`）と、読んだときの `DEPLOYED_VERSION.json` の更新時刻（無ければ None）
     _deploy_version_cache: dict[str, str] | None = None
+    _deploy_version_mtime: int | None = None
     #: 大きいダウンロードの同時数（`LARGE_DOWNLOAD_SLOTS`。1プロセスに1つのサーバなのでクラスで持つ）
     _large_downloads = threading.BoundedSemaphore(LARGE_DOWNLOAD_SLOTS)
     #: `config/vehicle.toml`（A-5。`main` が1回読んで渡す）
@@ -2742,9 +2743,18 @@ class TelemetryServer:
             self.frames_sent += sum(1 for r in results if r is True)
 
     def _deploy_version(self) -> dict[str, str]:
-        """`deploy_version.read()` を1回だけ（Mac では git を呼ぶので status のたびには読まない）。"""
-        if self._deploy_version_cache is None:
+        """`deploy_version.read()`。`DEPLOYED_VERSION.json` の更新時刻が変わったときだけ読み直す。
+
+        telemetry は再起動せずに deploy されることがある（`--restart-io` だけ・rsync だけ）。起動時の1回しか
+        読まないと、新しい `gui/dist`（リクエストのたびにディスクから配る）と古い版が並んで「版ずれ」が出続けた
+        （2026-12-10）。ファイルの無い Mac では git を呼ぶので、status のたびには読まず最初の1回だけ。"""
+        try:
+            mtime: int | None = deploy_version.VERSION_FILE.stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        if self._deploy_version_cache is None or mtime != self._deploy_version_mtime:
             self._deploy_version_cache = deploy_version.read()
+            self._deploy_version_mtime = mtime
         return self._deploy_version_cache
 
     def _vs_age_ns(self, now_ns: int) -> int:
