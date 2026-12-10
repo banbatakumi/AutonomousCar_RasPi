@@ -55,3 +55,8 @@ logs/
 
 # ── deploy が Pi に書く版（raspi/core/deploy_version.py）。Pi にだけある ──
 /DEPLOYED_VERSION.json
+
+# ── 動いている io が作る作業ファイル。Pi にだけある ──
+# lgpio（gpiozero の下）が作業ディレクトリに作る通知用の名前付きパイプ（番号は開いた順）。io が動いている間に
+# 消すと GPIO の通知が切れうる（io の再起動で作り直される）
+/.lgd-nfy*
