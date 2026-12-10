@@ -32,7 +32,13 @@
    `slide_s` たまった。または、ヨーレート×車速 が IMU の横加速度を `slide_excess` 以上上回った（横滑りが増えている）
    状態が `slide_excess_s` 続いた（制動しながらのリアの巻き込みは逆ハンが短く、逆ハンだけでは 20 回中 3 回しか
    捕まえられない）。目標速度をすぐ落とす
-2. **線から外れた**: 経路からの横偏差が `cross_thr` を超えた（横を `cross_use` 以上使っている所）。すぐ落とす
+2. **線から外れた**: 経路からの横偏差が `cross_thr` を超えた（横を `cross_use` 以上使っている所）。すぐ落とす。
+   ただし直近 `cross_slip_s` 秒に**滑った証拠**（舵から出る曲率に実曲率が届かない分 × 車速²、か横滑りの増え
+   `slide_excess` と同じ量が `cross_slip` 以上のまま `slide_excess_s` 続いた）があったときだけ。車が舵どおりに曲がっているのに外れたのは、
+   曲率の急な切り返しに舵とヨーが追いつかない遅れや追従のずれで、横の上限のせいではない（実機 `124911`: 上のヘアピン
+   出口の S 字で、ヨーは実舵の 93% 出て横加速度 6.2m/s² まで滑らずに曲がっていたが、向きの遅れ 19° で 11cm 外れて
+   横が 4.06 → 3.76 で止まった。横 5.5 固定の `123217` の同じ所は 3.7〜6.7cm）。壁に当たりそうなら planner が
+   別に減速する（`Slam2dRaceLine._cross_cap`）
 3. **横偏差の増え**（周の終わりに見る）: コーナーの中の横偏差が、その場所の普段（採用済みの走りで測った値）を
    `cross_gain` 以上上回った。外へ膨らむ形は、壁に近づく前にここで捕まえる。探している間だけ
 
@@ -51,7 +57,8 @@
 
 ### 持たないもの（単純化のため）
 
-前兆を「舵角から出る曲率と実曲率の差」で見る検出器（としきい値・場所ごとのセル等の付随する仕組み）、それで横の
+前兆を「舵角から出る曲率と実曲率の差」で見る検出器（としきい値・場所ごとのセル等の付随する仕組み。2 の
+「滑った証拠」は、2 を働かせてよいかの条件に使うだけで、それ自体では働かない）、それで横の
 上限を決める方式、発進の加速度からの初期値、壁の余裕で上げ幅を変える処理は持たない。前後の包絡のどの点のせいに
 するかも、加減速の向き・直前の横の使い具合から推し量らず「最後に上げたものを戻す」。
 タイムで決める方式では、その検出器は安全装置の 1 つにすぎず、実機では誤検出の出所だった（`054426`、舵 82〜88% の所）。
@@ -607,6 +614,13 @@ class GripConfig:
     #: 置き換える（`Slam2dRaceLine._grip_begin`。余裕 0.08m なら 0.072m）。これは planner の外で使うときの既定
     cross_thr: float = 0.12
     cross_use: float = 0.8
+    #: 線から外れたを滑りのせいにする証拠 [m/s²] と、それを覚えている時間 [s]（モジュール docstring の 2）。量は横加速度の
+    #: 単位で `slide_excess` と同じで、`slide_excess_s` 続いたものだけ数える（一瞬の値は 1 前後まで普通に出る）。実機の記録
+    #: （2026-12-10）の流し直し: 横 3.5〜3.9 の `124911`・`123356`・`115306` の「横偏差」15 回は直前 1s の最大で 0.85 以下、
+    #: 横 5.5 固定の `123217`・`123440`（横加速度 5〜7m/s²）は約半数が 1.04〜1.31（実曲率が舵の 7 割）。
+    #: 曲がっている間に 1.0 以上が 0.1s 続くのは 0.06% 以下（横 5.5 固定でも 1% 程度）
+    cross_slip: float = 1.0
+    cross_slip_s: float = 1.0
     #: 横偏差の増え: コーナーの中の横偏差が、その場所の普段より これ以上 [m] 大きかった周。実機の同じ場所の周ごとの差は
     #: 最大 2.6cm。シム `--real-noise` では、これが無いと `cross_thr` に届く前に何周も 5〜9cm 膨らみ続けた
     cross_gain: float = 0.04
@@ -669,6 +683,8 @@ class GripLearner:
         self._yex = 0.0
         self._yex_s = 0.0
         self._yex_ax = 0.0                  #: 同じく、横滑りの増えが続いている間 [m/s²]
+        self._slip_t = -math.inf            #: 滑った証拠（`cross_slip`）が最後にあった時刻 [s]
+        self._slip_s = 0.0                  #: 同じく、`cross_slip` 以上が続いている時間 [s]
         #: 横偏差の普段の値: セル → [平均, 入れた周の数]（走行中だけ）と、この周のセルごとの最大（→ (横偏差, x, y, 横加速度)）
         self._cx: dict[tuple[int, int], list[float]] = {}
         self._cx_lap: dict[tuple[int, int], tuple[float, float, float, float]] = {}
@@ -837,6 +853,14 @@ class GripLearner:
             rv = yaw_rate * v
             raw = math.copysign(1.0, rv) * (rv - a_y) if v > 0.8 and abs(rv) >= cfg.slide_alat else 0.0
             self._yex += (raw - self._yex) * (1.0 - math.exp(-dt / 0.05))
+        if v > 0.8:
+            # 滑った証拠（安全装置 2 の条件）。学習を止めている間（舵が上限など）も見る: 上限で前が逃げた後に外れることがある
+            short = math.copysign(1.0, self._kexp) * (self._kexp - self._kmeas) * v * v
+            self._slip_s = self._slip_s + dt if max(short, self._yex) >= cfg.cross_slip else 0.0
+            if self._slip_s >= cfg.slide_excess_s:
+                self._slip_t = t
+        else:
+            self._slip_s = 0.0
         self._u = u_plan
         if self.cap is not None and t - self._cap_t > cfg.cap_max_s:
             self.cap = None
@@ -878,7 +902,8 @@ class GripLearner:
             self._yex_s = max(0.0, self._yex_s - dt)
         # 2. 線から外れた
         c = abs(self._cross)
-        if c > cfg.cross_thr and a > cfg.cross_use * self.map.level and self._slow(t, v):
+        if (c > cfg.cross_thr and a > cfg.cross_use * self.map.level and t - self._slip_t <= cfg.cross_slip_s
+                and self._slow(t, v)):
             self._guard(t, x, y, "横偏差", a, c)
         # 3. のために、コーナーの中（計画が横の上限の半分以上を使う所）の横偏差の、この周の場所ごとの最大を持つ
         if self._u >= 0.5:

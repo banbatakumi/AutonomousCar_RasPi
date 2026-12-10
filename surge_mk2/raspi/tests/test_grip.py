@@ -73,15 +73,16 @@ class TestGripLearner(unittest.TestCase):
         self.assertTrue(g.converged)
         self.assertAlmostEqual(g.map.level, 5.0, places=6)
 
-    def _drive(self, g, t, seconds, *, v=2.0, radius=2.0, steer_sign=1.0, gate="", plan=6.0):
-        """半径 `radius` の円を左回りに走る。`steer_sign` −1 で舵だけ逆（逆ハン）。"""
+    def _drive(self, g, t, seconds, *, v=2.0, radius=2.0, steer_sign=1.0, gate="", plan=6.0, steer_scale=1.0):
+        """半径 `radius` の円を左回りに走る。`steer_sign` −1 で舵だけ逆（逆ハン）。`steer_scale` > 1 で舵が求める曲率に
+        実曲率が届かない（アンダーステア）。"""
         w = v / radius
         for _ in range(int(seconds / DT)):
             t += DT
             if int(round(t / DT)) % 10 == 0:
                 g.observe_plan(plan)
             g.observe(t, radius * math.cos(w * t), radius * math.sin(w * t), v, w,
-                      steer_sign / radius, gate=gate)
+                      steer_sign * steer_scale / radius, gate=gate)
         return t
 
     def test_lap_time_is_measured_at_the_gate(self):
@@ -283,16 +284,42 @@ class TestGripLearner(unittest.TestCase):
         self.assertAlmostEqual(g.map.level, lv)
 
     def test_off_the_line_slows_at_once(self):
-        """線から `cross_thr` 外れたら、その周期に目標速度を落とし、採用済みの段なら下げる。"""
+        """滑った証拠の後に線から `cross_thr` 外れたら、その周期に目標速度を落とし、採用済みの段なら下げる。"""
         g = self._g(init=2.0)
         g._ref = (2.0, 6.0, 6.0)
         g.converged = True
-        t = self._drive(g, 0.0, 0.5)
+        t = self._drive(g, 0.0, 0.5, steer_scale=1.6)   # 実曲率が舵の 6 割強: 不足 (0.8 − 0.5) × 2² = 1.2m/s²
         g.observe_cross(0.15)
         self._drive(g, t, 0.05)
         self.assertEqual([e["kind"] for e in g.events][:1], ["横偏差"])
         self.assertIsNotNone(g.cap)
         self.assertAlmostEqual(g.map.level, 2.0 * 0.95)
+
+    def test_off_the_line_without_slip_is_not_blamed_on_grip(self):
+        """舵どおりに曲がっているのに外れた（切り返しの遅れ・追従のずれ。実機 `124911`）なら働かない。証拠は
+        `slide_excess_s` 続いたものだけで、`cross_slip_s` 経てば忘れる。"""
+        g = self._g(init=2.0)
+        g._ref = (2.0, 6.0, 6.0)
+        g.converged = True
+        t = self._drive(g, 0.0, 0.5)
+        g.observe_cross(0.15)
+        t = self._drive(g, t, 0.3)
+        self.assertEqual(g.events, [])
+        t = self._drive(g, t, 0.05, steer_scale=1.6)    # 0.1s に届かない不足
+        t = self._drive(g, t, 0.3)
+        self.assertEqual(g.events, [])
+        g.observe_cross(0.0)
+        t = self._drive(g, t, 0.3, steer_scale=1.6)
+        t = self._drive(g, t, 1.2)                      # 証拠を忘れる
+        g.observe_cross(0.15)
+        t = self._drive(g, t, 0.3)
+        self.assertEqual(g.events, [])
+        g.observe_cross(0.0)
+        t = self._drive(g, t, 0.3, steer_scale=1.6)     # 舵が上限で学習を止めている間の証拠も数える
+        t = self._drive(g, t, 0.3, gate="舵が上限")
+        g.observe_cross(0.15)
+        self._drive(g, t, 0.05)
+        self.assertEqual([e["kind"] for e in g.events][:1], ["横偏差"])
 
     def test_level_where_the_guard_fired_is_not_tried_again(self):
         g = self._g(init=5.0)
