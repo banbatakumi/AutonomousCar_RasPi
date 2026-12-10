@@ -1381,6 +1381,65 @@ class TestCrossCap(unittest.TestCase):
         self.assertLess(p._cross_cap(SimpleNamespace(steer=0.0, cross_track=-0.13, index=10), path, v, prm), 2.0)
 
 
+class TestCrossCapPredictsWall(unittest.TestCase):
+    """地図に壁があれば、外れても車体が壁に当たる予想がなければ減速しない（`_cross_wall`。実機
+    `surge_20261210_115306`: 広いヘアピンの外側へ外れて、壁まで 30cm 以上あるのに毎周 1.0m/s まで落ちた）。"""
+
+    RES = 0.025
+
+    def _planner(self, wall_y: float):
+        from raspi.auto._slam2d_nav import occgrid_from_trinary
+        from raspi.nav.raceline import RaceLine
+
+        tri = np.ones((160, 200), dtype=np.uint8)                  # 4m×5m、全部空き
+        tri[int(round((wall_y + 2.0) / self.RES)), :] = 2          # 経路と平行な右の壁
+        p = Slam2dRaceLine()
+        p.slam.replace_grid_for_race(occgrid_from_trinary(
+            tri, resolution=self.RES, origin=(-1.0, -2.0), seq=1))
+        p._joined = True
+        xy = np.column_stack([np.linspace(0.0, 3.0, 31), np.zeros(31)])
+        path = RaceLine(xy=xy, v=np.full(31, 2.0), kappa=np.zeros(31), length=3.0, closed=False)
+        return p, path
+
+    def _cap(self, wall_y: float, cross: float) -> float:
+        from types import SimpleNamespace
+        p, path = self._planner(wall_y)
+        prm = {"v_min": 0.35, "line_margin": 0.10, "line_margin_out": 0.15}
+        return p._cross_cap(SimpleNamespace(steer=0.0, cross_track=cross, index=5), path, vs(speed=2.0), prm)
+
+    def test_no_slowdown_when_the_wall_is_far(self):
+        """壁が 45cm 先なら、横偏差 20cm（余裕 × 0.8 の 8cm を大きく超える）でも落とさない。"""
+        self.assertEqual(self._cap(-0.45, -0.20), math.inf)
+
+    def test_slows_when_the_body_would_reach_the_wall(self):
+        """壁が 20cm 先（車体の半幅 9cm を引くと余裕 約 11cm）なら、壁へ 12cm 外れると落とす。4cm なら落とさない。"""
+        self.assertAlmostEqual(self._cap(-0.20, -0.12), 1.6, places=9)
+        self.assertEqual(self._cap(-0.20, -0.04), math.inf)
+
+    def test_drift_away_from_the_wall_does_not_slow(self):
+        self.assertEqual(self._cap(-0.20, 0.12), math.inf)
+
+    def test_wall_ahead_within_the_look_ahead(self):
+        """今の位置ではなく、先（2m/s × 0.5s = 1m 以内）で壁に寄る所でも落とす。"""
+        from raspi.auto._slam2d_nav import occgrid_from_trinary
+        from types import SimpleNamespace
+        from raspi.nav.raceline import RaceLine
+
+        tri = np.ones((160, 200), dtype=np.uint8)
+        tri[int(round((-0.45 + 2.0) / self.RES)), :] = 2            # 遠い壁
+        x0 = int(round((1.2 + 1.0) / self.RES))
+        tri[int(round((-0.20 + 2.0) / self.RES)), x0:] = 2           # x=1.2m から先は近い壁
+        p = Slam2dRaceLine()
+        p.slam.replace_grid_for_race(occgrid_from_trinary(tri, resolution=self.RES, origin=(-1.0, -2.0), seq=1))
+        p._joined = True
+        xy = np.column_stack([np.linspace(0.0, 3.0, 31), np.zeros(31)])
+        path = RaceLine(xy=xy, v=np.full(31, 2.0), kappa=np.zeros(31), length=3.0, closed=False)
+        prm = {"v_min": 0.35, "line_margin": 0.10}
+        at = lambda i: SimpleNamespace(steer=0.0, cross_track=-0.12, index=i)      # noqa: E731
+        self.assertLess(p._cross_cap(at(2), path, vs(speed=2.0), prm), 2.0)        # x=0.2m: 1m 先に近い壁
+        self.assertEqual(p._cross_cap(at(2), path, vs(speed=0.2), prm), math.inf)  # 遅ければ 0.3m 先までしか見ない
+
+
 
 class TestDropJobStopsRunningWork(unittest.TestCase):
     """B-8: 計算を捨てるとき、走っていれば（`cancel()` に失敗すれば）ワーカーごと止める。

@@ -132,14 +132,25 @@ _JOIN_MIN_CLEAR = 0.03
 #: 引き直したラインへ乗り移ってよい、今の姿勢とのずれ（横 [m]・向き [rad]、`_try_adopt_line`）
 _ADOPT_DIST = 0.04
 _ADOPT_YAW = math.radians(6.0)
-#: 経路から「ずれた側の壁からの余裕 × `_SAT_CROSS_FRAC`」以上外れているとき、目標速度を今の速度の `_SAT_SLOW` 倍
-#: （`v_min` が下限）に抑える（`_cross_cap`）。速度を落とすと同じ舵でよく曲がる（アンダーステアは v² で効く）。
-#: ★ しきい値は壁からの余裕に合わせる。ラインは頂点や出口で壁から余裕ぶんの所を通るので、それ以上ずれたら
-#:   壁に届く。以前の固定 0.15m は余裕 0.08m より大きく、出口では壁に当たってからでないと掛からなかった。
+#: 経路から外れて壁に当たりそうなとき、目標速度を今の速度の `_SAT_SLOW` 倍（`v_min` が下限）に抑える（`_cross_cap`）。
+#: 速度を落とすと同じ舵でよく曲がる（アンダーステアは v² で効く）。
+#: ★ 当たるかは**地図の壁と車体外形の距離で予想する**（`_CROSS_LOOK_S`）。今の横偏差のまま経路に沿って進んだときに
+#:   壁との余裕が「ずれた側の壁からの余裕 × (1 − `_SAT_CROSS_FRAC`)」を割り、かつ経路の上より `_CROSS_WORSE_M` 以上
+#:   近くなるなら掛ける。ラインが壁から余裕ぶんの所を通る点（頂点・出口）では、以前の「横偏差 ≥ 余裕 × 0.8」と同じ所で掛かる。
+#:   以前は横偏差だけで決めていたので、壁から遠い所（広いヘアピンの外側）で外れても掛かっていた（実機
+#:   `surge_20261210_115306`: 左ヘアピンで外へ 11〜28cm 外れて毎周 1.0m/s まで落ちたが、車体と壁は 30cm 以上離れていた）。
+#:   地図に壁が無い（作る前）ときだけ横偏差で決める。
 #: ★ 舵の状態は見ない。以前は舵が上限（上限の 97%）のときだけ掛けていたが、舵に余りがあるのに曲がりが
 #:   足りない（K の誤差・加速中の荷重移動）ずれも同じく壁へ向かう
 #: （学習の安全装置の `GripConfig.cross_thr` 0.12m は「線から外れた＝グリップの前兆」の絶対値で、別の量）
 _SAT_CROSS_FRAC = 0.8
+#: 当たるかを予想する先の時間 [s]（今の車速で進む距離。`_CROSS_LOOK_MIN_M` が下限）。`surge_20261210_115306` では
+#: 0.3〜0.5s で掛かる所が変わらず、0.8s では走り出しの外れで余計に掛かった
+_CROSS_LOOK_S = 0.5
+_CROSS_LOOK_MIN_M = 0.3
+#: 経路の上より近くなったとみなす差 [m]（地図の 1 セルの量子化を越える量。`_overtake_ok` と同じ）。ラインそのものが
+#: 壁に近い所（狭い通路）で、外れていないのに掛かるのを防ぐ。横偏差がこれ未満なら壁に寄りようがないので測らない
+_CROSS_WORSE_M = 0.02
 #: 学習の安全装置 2（線から外れた）のしきい値 = 壁からの余裕（内外の小さい方）× これ（`_grip_begin`）。
 #: 以前は `_SAT_CROSS_FRAC` と共通の 0.8 だった。実機 `surge_20261210_094912` で内側の余裕を 0.10 → 0.05 にすると
 #: しきい値が 8 → 4cm になり、横偏差 4.3〜5.7cm で 5 回中 4 回働いて横の上限が 3.74 → 3.37 に下がった（シムでも誤検出が続く）
@@ -1173,6 +1184,8 @@ class Slam2dRaceLine(Planner):
         self._ref_k_src: np.ndarray | None = None
         #: `_side_margin` の写し: ((経路の xy の id, 内側, 外側), (左の余裕, 右の余裕))
         self._side_cache: tuple | None = None
+        #: `_cross_wall` の写し: (地図の seq, 壁のセルがあるか)
+        self._wall_seen: tuple[int, bool] | None = None
         self.vehicle = Vehicle.load()
         #: 走行中の学習（横グリップ・前後の包絡・アンダーステア）の学習器と、それを走行へつなぐ状態（`raceline_grip.py`）
         self.grip = GripLink(self.vehicle)
@@ -1612,13 +1625,50 @@ class Slam2dRaceLine(Planner):
         return pp.steer, speed, self._ramp(p, ramp)
 
     def _cross_cap(self, pp, path: rl_mod.RaceLine | None, vs: VehicleState, p: dict[str, float]) -> float:
-        """経路から壁の側へ外れているときの速度の上限 [m/s]（掛からなければ inf。`_SAT_CROSS_FRAC`）。
+        """経路から外れて壁に当たりそうなときの速度の上限 [m/s]（掛からなければ inf。`_SAT_CROSS_FRAC`）。
         経路に乗るまで（`_joined` でない）は掛けない（合流の一時経路・`_join_cap` が受け持つ）。"""
         if not self._joined:
             return math.inf
-        if abs(pp.cross_track) >= _SAT_CROSS_FRAC * self._side_margin(path, pp.index, pp.cross_track, p):
-            return max(p["v_min"], _SAT_SLOW * abs(vs.speed))
-        return math.inf
+        cross = float(pp.cross_track)
+        margin = self._side_margin(path, pp.index, cross, p)
+        near = self._cross_wall(path, pp.index, cross, vs, margin)
+        if near is None:                      # 地図の壁が無い・経路が短い: 横偏差で決める
+            near = abs(cross) >= _SAT_CROSS_FRAC * margin
+        return max(p["v_min"], _SAT_SLOW * abs(vs.speed)) if near else math.inf
+
+    def _cross_wall(self, path: rl_mod.RaceLine | None, i: int, cross: float, vs: VehicleState,
+                    margin: float) -> bool | None:
+        """今の横偏差 `cross` のまま経路の点 `i` から `_CROSS_LOOK_S` 先まで進んだとき、車体外形が壁に当たりそうか
+        （`_SAT_CROSS_FRAC`）。測れない（地図に壁が無い・経路が短い）なら None。
+
+        向きは経路の接線（横偏差だけずらして置く）。今の向きのずれは入れない（ヘアピンの入口では経路の向きが先に回るので、
+        ずれを直線で延ばすと内側の壁に当たる予想になる。外れが育てば次の周期の横偏差に出る）。
+        """
+        if path is None or len(path) < 3:
+            return None
+        if abs(cross) < _CROSS_WORSE_M:
+            return False                      # 車体と壁の距離はずれた量より縮まらない
+        g = self.slam.grid
+        if self._wall_seen is None or self._wall_seen[0] != g.seq:
+            self._wall_seen = (g.seq, bool(getattr(g, "base_wall_mask", g.wall_mask)().any()))
+        if not self._wall_seen[1]:
+            return None
+        n = len(path)
+        step = path.length / (n if path.closed else max(1, n - 1))
+        m = max(1, int(math.ceil(max(_CROSS_LOOK_MIN_M, abs(float(vs.speed)) * _CROSS_LOOK_S) / max(step, 1e-3))))
+        # 前後に 1 点ずつ足して測る（両端の接線を経路の向きにする。`_overtake_ok` と同じ）
+        if path.closed:
+            ext = np.arange(i - 1, i + m + 2) % n
+        else:
+            ext = np.unique(np.clip(np.arange(i - 1, i + m + 2), 0, n - 1))
+        xy = path.xy[ext]
+        if len(xy) < 2:
+            return None
+        body = self._body_check()
+        off = cl_mod.normals_open(xy) * cross
+        wall = body.clearance(xy, off)
+        base = body.clearance(xy)
+        return bool((wall < np.minimum((1.0 - _SAT_CROSS_FRAC) * margin, base - _CROSS_WORSE_M)).any())
 
     def _side_margin(self, path: rl_mod.RaceLine | None, i: int, cross: float, p: dict[str, float]) -> float:
         """経路の点 `i` で、横偏差 `cross`（左が正）の側の壁からの余裕 [m]（`raceline.side_margins`。カーブの内側・
