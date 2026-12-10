@@ -105,8 +105,29 @@ _CATCH_UP_GAP = 0.3
 _SIGHT_GAP = 0.05
 #: 見通しの上限で 1 周がこの倍率を超えて遅くなったら reason に出す（`_sight_note`）
 _SIGHT_NOTE_RATIO = 1.03
-#: 車体のすぐ前（`blocking` が飛ばす足元の帯）で、車体外形と障害物の余裕がこれを切ったら止まる [m]
+#: 車体のすぐ前（`blocking` が飛ばす足元の帯）で、車体外形と障害物の余裕がこれを切ったら止まる [m]。
+#: 障害物との余裕（`avoid_margin`）がこれより小さい設定では、そちらに合わせて下げる（`_near_clear`）
 _NEAR_CLEAR = 0.02
+#: 避ける経路を直交座標で確かめるとき（`_overtake_ok`）、障害物の点との余裕の合格線を「障害物との余裕」から
+#: これだけ下げる [m]。計画（Frenet の箱）は横の余裕 `avoid_margin` で引くが、確かめは車体外形を円で覆った近似
+#: （横へ最大 1.8cm 大きい）と見えている点で測るので、同じ値で落とすと計画した候補が確かめで落ちる。
+#: 余裕 0.10m のとき 0.05m（以前の `avoid_clear` と同じ合格線）
+_OT_CHECK_SLACK = 0.05
+
+
+def _obstacle_clear(p: dict[str, float]) -> float:
+    """避ける経路の、車体外形と障害物の点の余裕の合格線 [m]。**障害物との余裕 `avoid_margin` だけで決める**。
+
+    ★ 以前は壁と同じ「車体外形の合格線」`avoid_clear` で見ていたので、障害物との余裕を小さくしても壁の値で
+    落ちていた。障害物との間隔は障害物との余裕だけで決め、多少の接触は許して抜く（バンビ指示 2026-12-11）。
+    余裕を 0 にすると負（確かめの近似の誤差ぶん、触れる候補も通す）。"""
+    return float(p["avoid_margin"]) - _OT_CHECK_SLACK
+
+
+def _near_clear(p: dict[str, float]) -> float:
+    """車体のすぐ前の最後の砦（`_near_hit`・`_still_clear`）の合格線 [m]。障害物との余裕を小さくした設定で、
+    自分で引いた避ける経路の上で止まらないよう、`_obstacle_clear` が小さければそちらに合わせる。"""
+    return min(_NEAR_CLEAR, _obstacle_clear(p))
 #: 障害物で制動している途中に検出が途切れても、制動を保つ時間 [s]
 _BRAKE_HOLD_S = 0.3
 #: 経路から外れすぎて止まってから、Hybrid A* で戻り始めるまでの待ち [s]（`_off_route`）
@@ -951,10 +972,12 @@ class Slam2dRaceLine(Planner):
                        "見えるのが遅れて当たりうる"),
         ParamSpec(group=GROUP_AVOID, key="avoid_margin",label="障害物との余裕", min=0.0, max=0.4,
                   default=0.20, step=0.01, unit="m",
-                  note="障害物の縁から車体側面までの余裕。自己位置と障害物の位置の誤差をここで飲む"),
+                  note="障害物の縁から車体側面までの余裕。自己位置と障害物の位置の誤差をここで飲む。"
+                       "障害物との間隔はこれだけで決まる（壁からの余裕とは別）。小さくすると多少触れても抜く"),
         ParamSpec(group=GROUP_AVOID, key="avoid_clear", hidden=True, label="車体外形の合格線", min=0.0, max=0.2,
                   default=0.05, step=0.01, unit="m",
-                  note="避ける経路で車体外形と壁・障害物の距離がこれを切ったら、その避け方は使わない"),
+                  note="避ける経路で車体外形と壁の距離がこれを切ったら、その避け方は使わない"
+                       "（障害物は『障害物との余裕』で見る）"),
         ParamSpec(group=GROUP_AVOID, key="stuck_s", hidden=True, label="スタックとみなす時間", min=0.5, max=5.0,
                   default=1.5, step=0.1, unit="s",
                   note="進めと言っているのに止まっている時間がこれを超えたら、Hybrid A* で抜ける"),
@@ -2460,7 +2483,7 @@ class Slam2dRaceLine(Planner):
         followed = self._avoid_path or self._with_sight(path, p)
         pp = self._follow(followed, now, vs, p, cfg, self._hint)
         if ot is not None:
-            hit, dist = self._overtake_hit(ot, followed, pp.index)
+            hit, dist = self._overtake_hit(ot, followed, pp.index, p)
             # ★ 追い抜きの計画で横へ出始めた後は、車間の制御（`_acc`）を掛けない。計画は時刻つきの当たり判定で確かめてある。
             #   車体のすぐ前で当たる物（`_overtake_hit` の `_near_hit`）は見続ける。
             #   （付いていく速さそのものを計画の速度で決める作り替えは試したが、追突が増えたので入れていない。`docs/overtake.md` §7）
@@ -2480,7 +2503,7 @@ class Slam2dRaceLine(Planner):
         else:
             self._acc = None
             hit, dist = self._blocking(followed, pp.index, vs, p)
-        if hit is not None and ot is None and self._still_clear(hit, pp.index):
+        if hit is not None and ot is None and self._still_clear(hit, pp.index, p):
             hit, dist = None, math.inf
         self._hit_now = hit is not None
         if followed.closed:
@@ -2558,16 +2581,18 @@ class Slam2dRaceLine(Planner):
         step = path.length / (n if path.closed else max(1, n - 1))
         hit, dist = obs_mod.blocking(
             self.obstacles.obs, path.xy, index,
-            half_width=self.vehicle.half_width + p["line_margin"],
+            # ★ 障害物との間隔は障害物との余裕だけで決める（壁からの余裕 `line_margin` を使っていた）
+            half_width=self.vehicle.half_width + p["avoid_margin"],
             ahead_m=ahead + self.vehicle.front_overhang,
             step=step, skip_m=self.vehicle.front_overhang, closed=path.closed)
         if hit is None and self.obstacles.obs and (p["obstacle_avoid"] > 0 or p["obstacle_stop"] > 0):
-            hit = self._near_hit(path, index, step)
+            hit = self._near_hit(path, index, step, _near_clear(p))
             if hit is not None:
                 dist = self.vehicle.front_overhang
         return hit, dist
 
-    def _near_hit(self, path: rl_mod.RaceLine, index: int, step: float) -> obs_mod.Obstacle | None:
+    def _near_hit(self, path: rl_mod.RaceLine, index: int, step: float,
+                  clear: float = _NEAR_CLEAR) -> obs_mod.Obstacle | None:
         """車体のすぐ前（`blocking` が飛ばす足元の帯）で、このまま進むと車体が当たる障害物。
 
         ★ `blocking` は base_link から前オーバーハングぶんを見ない（真横の壁の誤検出で止まらない
@@ -2584,7 +2609,7 @@ class Slam2dRaceLine(Planner):
             return None
         xy = path.xy[idx]
         for o in self.obstacles.obs:
-            if self._clear_of(xy, o) < _NEAR_CLEAR:
+            if self._clear_of(xy, o) < clear:
                 return o
         return None
 
@@ -2904,15 +2929,17 @@ class Slam2dRaceLine(Planner):
         base = body.clearance(path.xy[ext])
         if bool((wall < np.minimum(p["avoid_clear"], base - 0.02)).any()):
             return f"壁{float(wall.min()) * 100:.0f}cm"
+        # 障害物は障害物との余裕だけで見る（壁の合格線 `avoid_clear` は使わない。`_obstacle_clear`）
+        ob_clear = _obstacle_clear(p)
         for o in self.obstacles.obs:
             if o.pts is not None:
                 c = av_mod.clearance_to_points(wxy, self._footprint(), o.pts)
-                if c < p["avoid_clear"]:
+                if c < ob_clear:
                     return f"障害物{c * 100:.0f}cm"
         return ""
 
     def _overtake_hit(self, ot: ot_mod.OvertakeResult, followed: rl_mod.RaceLine,
-                      index: int) -> tuple[obs_mod.Obstacle | None, float]:
+                      index: int, p: dict[str, float]) -> tuple[obs_mod.Obstacle | None, float]:
         """追い抜きの計画を使うときの「塞ぐ障害物」とその距離。
 
         通れる計画がある（"clear"・"avoid"）なら、塞ぐのは車体のすぐ前で当たる物だけ（`_near_hit`。
@@ -2928,7 +2955,7 @@ class Slam2dRaceLine(Planner):
             return None, math.inf
         n = len(followed)
         step = followed.length / max(n, 1)
-        hit = self._near_hit(followed, index, step)
+        hit = self._near_hit(followed, index, step, _near_clear(p))
         return (hit, self.vehicle.front_overhang) if hit is not None else (None, math.inf)
 
     def _avoid_room(self, path: rl_mod.RaceLine, p: dict[str, float]):
@@ -3079,7 +3106,7 @@ class Slam2dRaceLine(Planner):
         self._avoid, self._avoid_base = plan, path
         return True
 
-    def _still_clear(self, hit: obs_mod.Obstacle, index: int) -> bool:
+    def _still_clear(self, hit: obs_mod.Obstacle, index: int, p: dict[str, float]) -> bool:
         """避けている障害物が「塞いでいる」と出ても、避ける経路の残りで車体が当たらないなら True。
 
         ★ 遠くで見つけたときは点が少なく半径を小さく見積もる。近づいて見積もりが大きく
@@ -3095,7 +3122,7 @@ class Slam2dRaceLine(Planner):
         end = int(a.window[-1])
         k = (end - index) % n
         idx = (index + np.arange(k + 2)) % n
-        return self._clear_of(self._avoid_path.xy[idx], hit) >= _NEAR_CLEAR
+        return self._clear_of(self._avoid_path.xy[idx], hit) >= _near_clear(p)
 
     def _clear_of(self, xy: np.ndarray, o: obs_mod.Obstacle) -> float:
         """経路の点列 `xy` に車体を置いたときの、障害物 `o` との余裕 [m]。

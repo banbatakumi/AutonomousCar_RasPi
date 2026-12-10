@@ -366,9 +366,32 @@ class TestObstacleBrakeAndMdFault(unittest.TestCase):
         self.assertLess(self.p._clear_of(xy, self.Obstacle(4.90, 0.22, 0.12, 3)), 0.0)
 
     def test_obstacle_beside_the_body_does_not_block(self):
-        self.p.obstacles.obs = [self.Obstacle(5.0 - 0.30, 0.20, 0.05, 5)]       # 横 30cm（当たらない）
-        hit, _ = self.p._blocking(self.path, 0, self._vs(1.0), self.params)
+        # 横 30cm（車体側面から 16cm）。障害物との余裕 0.10m なら塞がない
+        self.p.obstacles.obs = [self.Obstacle(5.0 - 0.30, 0.20, 0.05, 5)]
+        params = dict(self.params, avoid_margin=0.10)
+        hit, _ = self.p._blocking(self.path, 0, self._vs(1.0), params)
         self.assertIsNone(hit)
+
+    def test_obstacle_clearance_follows_only_the_obstacle_margin(self):
+        """避ける経路の確かめ・最後の砦の合格線は障害物との余裕だけで決まる（壁の `avoid_clear` に依らない）。"""
+        from raspi.auto import slam2d_raceline as mod
+        for clear in (0.0, 0.05, 0.2):
+            p = dict(self.params, avoid_margin=0.10, avoid_clear=clear)
+            self.assertAlmostEqual(mod._obstacle_clear(p), 0.10 - mod._OT_CHECK_SLACK)
+            self.assertAlmostEqual(mod._near_clear(p), min(mod._NEAR_CLEAR, 0.10 - mod._OT_CHECK_SLACK))
+        # 余裕 0 なら触れる候補も通し、最後の砦もそれに合わせて下がる（自分の避ける経路で止まらない）
+        p0 = dict(self.params, avoid_margin=0.0)
+        self.assertLess(mod._obstacle_clear(p0), 0.0)
+        self.assertLessEqual(mod._near_clear(p0), mod._obstacle_clear(p0))
+
+    def test_blocking_band_uses_only_the_obstacle_margin(self):
+        """線を塞ぐかの帯は障害物との余裕だけで決まり、壁からの余裕（`line_margin`）には依らない。"""
+        self.p.obstacles.obs = [self.Obstacle(5.0 - 0.30, 0.20, 0.05, 5)]       # 側面から 16cm
+        for lm in (0.0, 0.05, 0.3):
+            near = dict(self.params, avoid_margin=0.20, line_margin=lm)
+            far = dict(self.params, avoid_margin=0.10, line_margin=lm)
+            self.assertIsNotNone(self.p._blocking(self.path, 0, self._vs(1.0), near)[0])
+            self.assertIsNone(self.p._blocking(self.path, 0, self._vs(1.0), far)[0])
 
     def test_brake_is_held_when_detection_drops_out(self):
         o = self.Obstacle(5.0, 0.6, 0.05, 5)
