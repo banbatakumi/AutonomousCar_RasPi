@@ -263,6 +263,47 @@ class TestClosingRate(unittest.TestCase):
         self.assertGreaterEqual(res.cand.S2, 4.0 - 0.10 + cfg.opp_length + cfg.margin_long - cfg.rear - 0.25)
 
 
+class TestTimedOpponent(unittest.TestCase):
+    """動く相手は「今の速さ比 r のまま線に沿って進む」とし、自車がそこへ着く時刻の位置で照らす（`_motion`）。"""
+
+    def test_opponent_slows_where_the_line_slows(self):
+        # 線の速度が s<2 で 2m/s、s≥2 で 1m/s。r=0.5 なら s=0→2 に 2 秒、2→3 に 2 秒
+        s_g = np.linspace(-1.0, 10.0, 1101)
+        v_g = np.where(s_g < 2.0, 2.0, 1.0)
+        mo = ot._motion(0.0, 0.5, s_g, v_g)
+        self.assertAlmostEqual(float(ot._opp_rear(mo, 0.0)), 0.0, delta=1e-9)
+        self.assertAlmostEqual(float(ot._opp_rear(mo, 2.0)), 2.0, delta=0.02)
+        self.assertAlmostEqual(float(ot._opp_rear(mo, 4.0)), 3.0, delta=0.02)
+        # 表の先も最後の速さのまま進む（止まらない）
+        self.assertGreater(float(ot._opp_rear(mo, 30.0)), 10.0)
+
+    def test_overtake_in_progress_is_kept(self):
+        """横へ出て遅い相手を抜いている途中は、続ける候補が通れる限りそれを続ける（時間の差で乗り換えない）。
+        続ける候補をわざと損にしても（`_KEEP_BONUS` を負に）選ばれる。静止物だけなら選び直す。"""
+        path = _ring()
+
+        def replan(u):
+            o = _at(path, 3.0, d=0.2, r=0.09, vx_along=u)
+            r1 = _plan(path, [o])
+            x = 1.5                                  # 前の計画どおり進み、相手は u·t 進んだ所
+            d, d1, _ = r1.cand.at(x)
+            a = x / R
+            pose = ((R - d) * math.cos(a), (R - d) * math.sin(a), a + math.pi / 2 + math.atan(d1))
+            o2 = _at(path, 3.0 + u * x / 3.0, d=0.2, r=0.09, vx_along=u)
+            return ot.plan(path, int(round(x / path.length * len(path))), pose, 3.0, path.v, 6.0, _room(path), [o2],
+                           _cfg(), prev=r1.cand)
+
+        orig = ot._KEEP_BONUS
+        ot._KEEP_BONUS = -10.0
+        try:
+            moving, still = replan(1.5), replan(0.0)
+        finally:
+            ot._KEEP_BONUS = orig
+        self.assertEqual(moving.status, "avoid")
+        self.assertTrue(moving.kept)
+        self.assertFalse(still.kept)
+
+
 class TestLongitudinalModel(unittest.TestCase):
     """前後に出せる加速度は速度プロファイルと同じモデル（横の使い具合 u = v²|κ| ÷ 横の限界 で減る）。"""
 

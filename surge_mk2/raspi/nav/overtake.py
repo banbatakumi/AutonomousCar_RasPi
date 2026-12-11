@@ -1,7 +1,7 @@
-"""障害物・他車を避けて追い抜く一時経路（Frenet 格子、時間の軸を持たない静的な部分経路）。
+"""障害物・他車を避けて追い抜く一時経路（Frenet 格子の部分経路。動く相手だけ時刻つきで照らす）。
 
 毎周期（点群 10Hz）、今の姿勢から、レーシングラインに対する横ずれ `d(s)` の候補をまとめて作り、
-**その瞬間の地図の道幅（`room`）と障害物の位置**とだけ幾何で照らして、通れるもののうち窓を抜ける時間が
+**その瞬間の地図の道幅（`room`）と障害物の位置**と照らして、通れるもののうち窓を抜ける時間が
 いちばん短いものを選ぶ（Werling ら 2010 の Frenet 格子）。
 
     d(s) = 5次多項式  今の状態 (d0, d0', d0'') → (dT, 0, 0)        0 ≤ s < L1   （入る）
@@ -9,12 +9,15 @@
          = dT · (1 − smoothstep((s − S2) / L3))                   S2 ≤ s       （戻る）
 
 障害物は Frenet 上の矩形（経路に沿った範囲 × 横の範囲）。LiDAR に見えるのは手前の面だけなので、前の物は奥へ
-`opp_length` の見えない厚みを足す。**速度は、相手が経路に沿って進む速さ u だけを使う**（車間の変化率。予測・相手の線や
-速さの学習は持たない — 2026-12-01 の作り替え、`docs/archive/review_2026-12-01_slam2d.md` §5）:
+`opp_length` の見えない厚みを足す。**速度は、相手が経路に沿って進む速さ u だけを使う**（相手の線や速さの学習は持たない —
+2026-12-01 の作り替え、`docs/archive/review_2026-12-01_slam2d.md` §5）:
 
-- 前を進む相手の箱は、自車が追いつくまでに相手が進むぶん `[s_lo, s_hi]/(1−r)` へ伸ばす（r = u ÷ 相手の居る所の経路の
-  速度。自車も相手も経路の速度に比例して走るとしたときに重なる区間）。戻る候補は窓の中で戻るものだけなので、
-  **窓の中で抜き切れない追い抜きは始めない**。r ≥ `_R_MAX` は窓の外まで塞ぐ（付いていく）
+- 候補の形を作るときは、前を進む相手の箱を自車が追いつくまでに相手が進むぶん `[s_lo, s_hi]/(1−r)` へ伸ばす（r = u ÷
+  相手の居る所の経路の速度）。当たりの確かめ（`eval_cand`）では、相手は速さ比 r のまま線に沿って進むとし（`_motion`）、
+  自車が各点に着く時刻の位置で照らす（2026-12-11）。戻る候補は窓の中で戻るものだけなので、**窓の中で抜き切れない追い抜きは
+  始めない**。r ≥ `_R_MAX` で前に居る相手は窓の外まで塞ぐ（付いていく）
+- 一度横へ出たら抜き切る: 出ている側の候補は動く相手との余裕を緩めて確かめ、続ける候補が通れる限り続ける（`eval_cand` の
+  `keep_side`・`plan`。バンビの方針「時々接触してもよいので、自分より遅い相手は確実に抜く」）
 - 動く車は自分の線を走り横へ寄ってくるので、箱を横に `w_grow_max` 太らせる（予測はしない）
 - 塞がれたら "blocked" と前の相手（`lead`）を返す。付いていく速さは呼び出し側の付いていく制御が決める
 
@@ -425,9 +428,12 @@ def _speeds(kap_c, v_cap, a_lat, ds, v_now, cfg: OvertakeConfig, lon: _Long | No
     return np.maximum(v, 0.05), ok
 
 
-def _collide(x, d, dd, tracks: list[Track], cfg: OvertakeConfig, d_start: float):
+def _collide(x, d, dd, tracks: list[Track], cfg: OvertakeConfig, d_start: float, t=None, motion=None, keep=None):
     """候補ごとに当たる障害物があるか (C,)、当たる最初の障害物の番号 (C,)（無ければ -1）、前後で重なる間の横の間隔の
-    最小 (C,)（余裕を引いた後。負 = 重なる。通れる候補が無いときに「いちばん離れていられる」候補を選ぶのに使う）。"""
+    最小 (C,)（余裕を引いた後。負 = 重なる。通れる候補が無いときに「いちばん離れていられる」候補を選ぶのに使う）。
+
+    `motion[j]` があればその相手は線に沿って進む（`_motion`）。自車が各点に着く時刻 `t` (C, K) での位置で照らす。
+    `keep[i]` の行（乗っている計画を続ける候補）は、動く相手との前後の余裕を 0・横の余裕を半分にする（`eval_cand`）。"""
     C = d.shape[0]
     hit = np.zeros(C, dtype=bool)
     first = np.full(C, -1)
@@ -447,12 +453,19 @@ def _collide(x, d, dd, tracks: list[Track], cfg: OvertakeConfig, d_start: float)
             gap0 = max(tr.d_lo - (d_start + cfg.half_width), (d_start - cfg.half_width) - tr.d_hi)
             if gap0 >= 0.0:
                 m_lat = min(m_lat, max(gap0 - 0.01, 0.0))
-        s_ov = (car_hi > tr.s_lo - cfg.margin_long) & (car_lo < tr.s_hi + cfg.margin_long)
+        s_lo, s_hi, ml = tr.s_lo, tr.s_hi, cfg.margin_long
+        if motion is not None and motion[j] is not None:
+            s_lo = _opp_rear(motion[j], t)
+            s_hi = s_lo + (tr.s_hi - tr.s_lo)
+            if keep is not None and keep.any():
+                ml = np.where(keep, 0.0, ml)[:, None]
+                m_lat = np.where(keep, 0.5 * m_lat, m_lat)[:, None]
+        s_ov = (car_hi > s_lo - ml) & (car_lo < s_hi + ml)
         # 車体（長方形）の横の端は経路に沿って直線（傾き d'）。相手と前後で重なる区間 [s1, s2] の両端で測る。
         # ★以前は車体全体を前端·|d'| だけ横へ太らせていて、抜けた直後に線へ戻り始める（前端はもう相手の先に居る）
         #   だけで「当たる」と判定し、コーナーの途中の障害物を内側で抜ける形が全部落ちた（自宅コース、2026-12-11）
-        e1 = (np.maximum(car_lo, tr.s_lo - cfg.margin_long) - x[None, :]) * dd
-        e2 = (np.minimum(car_hi, tr.s_hi + cfg.margin_long) - x[None, :]) * dd
+        e1 = (np.maximum(car_lo, s_lo - ml) - x[None, :]) * dd
+        e2 = (np.minimum(car_hi, s_hi + ml) - x[None, :]) * dd
         lat = np.maximum(tr.d_lo - m_lat - (d_up + hw + np.maximum(e1, e2)),
                          (d_dn - hw + np.minimum(e1, e2)) - (tr.d_hi + m_lat))
         gap = np.minimum(gap, np.where(s_ov, lat, np.inf).min(axis=1))
@@ -462,9 +475,24 @@ def _collide(x, d, dd, tracks: list[Track], cfg: OvertakeConfig, d_start: float)
     return hit, first, gap
 
 
+def _motion(s_lo: float, r: float, s_g: np.ndarray, v_g: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """相手が経路の速度の r 倍で線に沿って進むとしたときの、後ろの端の (時刻, 位置) の表（`_opp_rear` で引く）。
+    表の先は最後の速さのまま進む。"""
+    vv = np.maximum(r * v_g, 0.05)
+    tau = np.concatenate([[0.0], np.cumsum(np.diff(s_g) * 2.0 / (vv[:-1] + vv[1:]))])
+    tau = tau - np.interp(s_lo, s_g, tau)
+    return np.append(tau, tau[-1] + 100.0 / vv[-1]), np.append(s_g, s_g[-1] + 100.0)
+
+
+def _opp_rear(mo: tuple[np.ndarray, np.ndarray], t):
+    """`_motion` の表から、時刻 `t` での相手の後ろの端の位置。"""
+    return np.interp(t, mo[0], mo[1])
+
+
 def eval_cand(cands: np.ndarray, x, kr, v_cap, a_lat, ds, room_l, room_r, v_now, tracks, cfg: OvertakeConfig,
               d_start: float, lon: _Long | None = None, keep_last: bool = False, knots: list | None = None,
-              room_fine: tuple | None = None):
+              room_fine: tuple | None = None, motion: list | None = None, keep_side: float = 0.0,
+              v_run: np.ndarray | None = None):
     """候補 (C, 8) をまとめて評価する。`knots[i]` があればその行は QP の形（`Cand.knots`）で、道幅は `room_fine`
     （経路の点ごとの `(x, 左, 右)`。格子の道幅は点の前後の最小で狭い）で確かめる。戻り値 `(使えるか, 時間のコスト, 当たる最初の障害物, 落ちた理由, 横の間隔)`。
 
@@ -523,24 +551,47 @@ def eval_cand(cands: np.ndarray, x, kr, v_cap, a_lat, ds, room_l, room_r, v_now,
     hit = np.zeros(C, dtype=bool)
     if sub.size:
         dsc = _path_ds(ds, kr, d[sub], dd[sub])
-        v, vk = _speeds(kap_c[sub], v_cap, a_lat, dsc, v_now, cfg, lon)
+        # 当たりの時刻・減速できるかは実際に走る速度（`v_run`。一時経路の速度は曲率と摩擦で付く）で、順位付けの時間は
+        # 線の速度 `v_cap` で抑えた速度で出す（抑えないと、外側の緩い曲がりが線より速く見え、障害物が見えるたびに
+        # 線を外れる）。★線の速度で抑えたまま時刻を出すと、外側を回って抜く候補は実際より遅く見え、長いカーブの外から
+        # 抜ける相手を「抜き切れない」と落とした（toyota2 の他車 0.7 倍）
+        v, vk = _speeds(kap_c[sub], v_cap if v_run is None else v_run, a_lat, dsc, v_now, cfg, lon)
         t = np.concatenate([np.zeros((sub.size, 1)), np.cumsum(2.0 * dsc / (v[:, :-1] + v[:, 1:]), axis=1)], axis=1)
-        h, f1, g1 = _collide(x, d[sub], dd[sub], tracks, cfg, d_start)
+        vc = v if v_run is None else np.minimum(v, v_cap[None, :])
+        tc = np.concatenate([np.zeros((sub.size, 1)), np.cumsum(2.0 * dsc / (vc[:, :-1] + vc[:, 1:]), axis=1)],
+                            axis=1)
+        # 乗っている計画を続ける候補（`keep_last`）は、動く相手との余裕を緩めて確かめ、窓の中で戻り切らなくてもよい
+        # （一度横へ出たら抜き切る。選ぶ候補は「ぎりぎり通れる」形なので、同じ基準で確かめ直すと予測が少し揺れる
+        # だけで落ち、「避ける」と「付いていく」が周期ごとに入れ替わって横に並んだまま速さが揃い、抜けないうえに
+        # カーブで当てられた。toyota2 の他車 0.65 倍）
+        #   `keep_side`（もう横へ出ている側）へ出る候補も同じに扱う（横ずれを保つ区間を前へ延ばして抜き切れる。
+        #   続ける候補だけを緩めると、計画より遅れたときに戻る所が相手の横に来て、線へ戻る逃げ道で当てられた）
+        keep = (np.sign(cands[sub, 4]) == keep_side) if keep_side else np.zeros(sub.size, dtype=bool)
+        if keep_last and sub.size and sub[-1] == len(cands) - 1:
+            keep[-1] = True
+        h, f1, g1 = _collide(x, d[sub], dd[sub], tracks, cfg, d_start, t, motion, keep)
         if knots is not None:
             # QP の形は細かい点で確かめる（`_QP_COLLIDE_STEP`）
             xf = np.arange(0.0, float(x[-1]) + 1e-9, _QP_COLLIDE_STEP)
             for j, i in enumerate(sub):
                 if knots[i] is not None:
                     df, ddf, _ = _spline_eval(knots[i], xf)
-                    hh, ff, gg = _collide(xf, df[None, :], ddf[None, :], tracks, cfg, d_start)
+                    hh, ff, gg = _collide(xf, df[None, :], ddf[None, :], tracks, cfg, d_start,
+                                          np.interp(xf, x, t[j])[None, :], motion, keep[j:j + 1])
                     h[j], f1[j], g1[j] = hh[0], ff[0], gg[0]
         # 窓の終わりより先まで続く相手の横で、線へ戻り切らずに窓が終わる候補は「抜き切れない」（当たる扱い）。
         # ★車体の角の張り出しを車体全体に掛けていた頃は、戻り始めの角がたまたま当たって落ちていた
-        far = [j for j, tr in enumerate(tracks) if tr.s_lo < x[-1] < tr.s_hi + cfg.margin_long]
-        if far:
-            open_end = np.abs(d[sub, -1]) > _ON_LINE_M
-            f1 = np.where(open_end & ~h, far[0], f1)
-            h = h | open_end
+        #   動く相手は自車が窓の終わりに着く時刻での位置で見る
+        far = np.full(sub.size, -1)
+        for j, tr in enumerate(tracks):
+            lo = tr.s_lo if motion is None or motion[j] is None else _opp_rear(motion[j], t[:, -1])
+            f = (lo < x[-1]) & (x[-1] < lo + (tr.s_hi - tr.s_lo) + cfg.margin_long)
+            if motion is not None and motion[j] is not None:
+                f = f & ~keep
+            far = np.where(f & (far < 0), j, far)
+        open_end = (far >= 0) & (np.abs(d[sub, -1]) > _ON_LINE_M)
+        f1 = np.where(open_end & ~h, far, f1)
+        h = h | open_end
         g = geo[sub]
         v_ok[sub], hit[sub], first[sub], gap[sub] = vk, h, f1, np.where(g, g1, -np.inf)
         ok[sub] = vk & ~h & g
@@ -549,7 +600,7 @@ def eval_cand(cands: np.ndarray, x, kr, v_cap, a_lat, ds, room_l, room_r, v_now,
         #   線を外れて内側を走った
         w = np.maximum(1.0, ds[None, :] / np.maximum(dsc, 1e-9))
         ds_ = d[sub]
-        cost[sub] = ((np.diff(t, axis=1) * w).sum(axis=1) + _END_COST * np.abs(ds_[:, -1])
+        cost[sub] = ((np.diff(tc, axis=1) * w).sum(axis=1) + _END_COST * np.abs(ds_[:, -1])
                      + _LAT_COST * np.abs(ds_).max(axis=1))
     fails = {"道幅": int((~in_room).sum()), "曲率": int((~k_ok).sum()), "減速": int((geo & ~v_ok).sum()),
              "重なる": int(hit.sum())}
@@ -957,6 +1008,11 @@ def plan(path: RaceLine, index: int, pose: tuple[float, float, float], v_now: fl
     v_cap = np.asarray(v_base, dtype=float)[sel]
     al = np.broadcast_to(np.asarray(a_lat, dtype=float), (n,))[sel] if np.ndim(a_lat) else \
         np.full(len(sel), float(a_lat))
+    # 実際に走る速度の上限（`eval_cand` の `v_run`）: 線の速度が線の曲率で決まる所（`_avoid_timed` と同じく曲率と
+    # 摩擦だけで付く）は抑えず、それより低く抑えている所（見通し・最高速度・止まる手前）は線の速度
+    with np.errstate(divide="ignore"):
+        v_kap = np.sqrt(al / np.maximum(np.abs(kr), 1e-6))
+    v_run = np.where(v_cap < 0.97 * v_kap, v_cap, float(np.max(v_base)))
     fine = (sel[:, None] + np.arange(-step_n, step_n + 1)[None, :]) % n
     room_l, room_r = room[0][fine].min(axis=1), room[1][fine].min(axis=1)
     if a_grip is None:
@@ -974,9 +1030,24 @@ def plan(path: RaceLine, index: int, pose: tuple[float, float, float], v_now: fl
     #   諦めるのを繰り返し、ヘアピンの出口で横に出たまま行き場を失った（sim.bench --mover、相手 0.4 倍）
     v_line = np.asarray(v_base, dtype=float)
     hit_tracks = []
+    # 当たりの確かめ（`eval_cand`）では、動く相手は伸ばした箱ではなく「今の速さ比 r のまま自分の線を進む」として、
+    # 自車がそこへ着く時刻の位置で照らす（`_motion`）。伸ばした箱は候補の形を作る（格子・QP）のにだけ使う。
+    # ★伸ばした箱は自車が経路の速度で走るとした近似で、並んだままカーブで減速する間に相手が追いつく形を表せず、
+    #   通れるかの判定が周期ごとに入れ替わって並んだまま減速し、内側へ寄る相手に当てられた（toyota2 の他車 0.65 倍）
+    #   r ≥ `_R_MAX` で前に居る相手は今まで通り窓の外まで塞ぐ（付いていく）
+    eval_tracks, motion = [], []
     for tr in tracks:
         k = int(np.argmin(np.abs(s_full - max(tr.s_lo, 0.0))))
-        hit_tracks.append(_stretch(tr, float(v_line[full[k]]), H, cfg))
+        vl = float(v_line[full[k]])
+        st = _stretch(tr, vl, H, cfg)
+        hit_tracks.append(st)
+        r = tr.u / max(vl, 0.1)
+        if tr.moving and not (0.5 * (tr.s_lo + tr.s_hi) >= 0.0 and r >= _R_MAX):
+            eval_tracks.append(st._replace(s_lo=tr.s_lo, s_hi=tr.s_hi))
+            motion.append(_motion(tr.s_lo, r, s_full, v_line[full]))
+        else:
+            eval_tracks.append(st)
+            motion.append(None)
 
     d0, d1, d2 = start
     k_budget = max(0.3 * cfg.kappa_max, cfg.kappa_max - float(np.abs(kr).max()))
@@ -1024,13 +1095,19 @@ def plan(path: RaceLine, index: int, pose: tuple[float, float, float], v_now: fl
             rows.append((s_car, d0, d1, d2, 0.0, L1r, L1r, 1.0))
         knots += [None] * (len(rows) - len(knots))
     kept_row = len(rows) > n_before
+    # もう横へ出ている側（乗っている計画と同じ側に、線から `_ON_LINE_M` より出ている）
+    keep_side = 0.0
+    if prev is not None and x_prev is not None and abs(prev.dT) > 1e-3 and d0 * prev.dT > 0.0 \
+            and abs(d0) > _ON_LINE_M:
+        keep_side = math.copysign(1.0, prev.dT)
     kept_i = len(rows) - 1 if kept_row else -1
     cands = np.array(rows, dtype=float)
     kn_arg = knots if any(k is not None for k in knots) else None
     in_win = (s_full >= 0.0) & (s_full <= float(x[-1]))
     room_fine = (s_full[in_win], room[0][full][in_win], room[1][full][in_win])
-    ok, cost, first, fails, gap = eval_cand(cands, x, kr, v_cap, al, ds, room_l, room_r, v0, hit_tracks, cfg, d0,
-                                            lon=lon, keep_last=kept_row, knots=kn_arg, room_fine=room_fine)
+    ok, cost, first, fails, gap = eval_cand(cands, x, kr, v_cap, al, ds, room_l, room_r, v0, eval_tracks, cfg, d0,
+                                            lon=lon, keep_last=kept_row, knots=kn_arg, room_fine=room_fine,
+                                            motion=motion, keep_side=keep_side, v_run=v_run)
     line = cands[:, 4] == 0.0
     # 格子に通れる候補が無いときだけ QP の候補を足す（`_qp_cands`）。普段の周期の計算は今までと同じ
     # （★毎周期回すと、障害物 2 つで 1 回 16ms になった。Pi ではその数倍）
@@ -1043,8 +1120,8 @@ def plan(path: RaceLine, index: int, pose: tuple[float, float, float], v_now: fl
             q_rows = np.array([c[:8] for c in qc], dtype=float)
             q_kn = [c.knots for c in qc]
             ok2, cost2, first2, fails2, gap2 = eval_cand(q_rows, x, kr, v_cap, al, ds, room_l, room_r, v0,
-                                                         hit_tracks, cfg, d0, lon=lon, knots=q_kn,
-                                                         room_fine=room_fine)
+                                                         eval_tracks, cfg, d0, lon=lon, knots=q_kn,
+                                                         room_fine=room_fine, motion=motion, v_run=v_run)
             cands = np.vstack([cands, q_rows])
             knots += q_kn
             ok, cost = np.concatenate([ok, ok2]), np.concatenate([cost, cost2])
@@ -1061,6 +1138,11 @@ def plan(path: RaceLine, index: int, pose: tuple[float, float, float], v_now: fl
         cost = cost + np.where((side != 0) & (side_prev != 0) & (side != side_prev), _SWITCH_COST, 0.0)
         if kept_row:
             cost[kept_i] -= _KEEP_BONUS
+            # 動く相手を抜こうと横へ出ている間は、続ける候補が通れる限りそれを続ける（乗り換えは落ちたときだけ）。
+            # ★時間の差だけで選び直すと、横ずれ・長さの違う候補へ周期ごとに乗り換え、そのたびの横の動きで速度が落ち
+            #   （外側を線 2.7〜3.5m/s のところ 2.1〜2.6m/s）、出る側まで入れ替わって抜き切れなかった（toyota2 の他車 0.7 倍）
+            if keep_side and ok[kept_i] and any(m is not None for m in motion):
+                cost[kept_i] = float(np.min(cost)) - 1.0
     hit_line = first[line]
     lead = tracks[int(hit_line[hit_line >= 0][0])] if (hit_line >= 0).any() else None
 
