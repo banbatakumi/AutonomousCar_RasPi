@@ -53,6 +53,7 @@ from pathlib import Path
 import numpy as np
 
 from ..msgs.types import AutoMap, AutoState, Scan, VehicleState
+from ..nav import avoid as av_mod
 from ..nav import centerline as cl_mod
 from ..nav import raceline as rl_mod
 from ..nav.purepursuit import nearest_index
@@ -69,7 +70,8 @@ from .route_config import AUTO_KEY, ROUTE_KEYS, RouteConfig, Stop, paint_avoid
 from .slam2d_raceline import (DETOUR, DONE, GROUP_LINE, LINE_KEYS, LOCATED, PATH_STEP,
                               UNKNOWN_SHORT_NOTE,
                               Slam2dRaceLine,
-                              forward_traj, limits, line_kwargs, submit_job)
+                              forward_traj, limits, line_kwargs, speed_kwargs, submit_job)
+from .slam2d_raceline import _JOIN_LENGTHS, _JOIN_MAX_HEADING, _JOIN_MIN_CLEAR
 
 __all__ = ["Slam2dRoute"]
 
@@ -87,6 +89,23 @@ _PARK_SNAP_M = 2.5
 _STOP_RETRY_S = 1.0
 #: 停止経路を計算している間に車が進むと見込む時間 [s]（`_compute_stop` の「近すぎる」の判定）
 _STOP_LEAD_S = 0.4
+#: 停止経路は今の線をこの時間 [s] ぶん（今の速度で）先へ進んだ点から引き、そこまでは今の線をそのまま付ける
+#: （`_stop_start`）。長さの上限 [m]。実機の記録では計算に 1〜5 秒かかった（ワーカーの起動・混み具合）
+_STOP_PREFIX_S = 2.0
+_STOP_PREFIX_MAX_M = 8.0
+#: 引き始める点は、上の点からさらに最大これだけ [m] 先まで、今の線が道の中心線から `_STOP_CALM_OFF_M` 以内・
+#: 向きの差 `_STOP_CALM_YAW` 以内の所へ送る（`_stop_start`）。無ければ中心線に最も近い所
+_STOP_CALM_MAX_M = 8.0
+_STOP_CALM_OFF_M = 0.12
+_STOP_CALM_YAW = math.radians(10.0)
+#: 停止経路の始点から道の中心線へ合流する点を、吸着点よりこれだけ [m] 先に取る（`route.plan_to` の `lead_in`）
+_STOP_LEAD_IN_M = 1.0
+#: 先へ送った点から引いた経路（頭を含む）が、今の位置から引いた経路よりこれだけ [m] 以上長ければ分岐を過ぎたとみなし、
+#: 今の位置から引く（`_compute_stop`）。別に引いた経路どうしの長さの差（吸着・斜めのつなぎで 1m 前後）を飲む幅
+_STOP_PASS_SLACK_M = 3.0
+#: 今の位置から引いた停止経路が、計算の間に進む区間で今の線の速度よりこれだけ [m/s] 以上遅い所を持てば（すぐ先で
+#: 曲がる）使わない（`_slower_than`）
+_STOP_NEAR_V_TOL = 0.2
 #: 停止点へ向かう間の目標車速の下限 [m/s]（`creep_speed` がこれより遅ければそちら）。停止経路の速度は
 #: 終点へ向けて下がるので、下限が無いと停止点の手前で目標が 0 近くになり止まり切らずに這えない。
 #: **合流（`_join_cap`）・自己位置が怪しいとき（`coast_speed`）の上限より前に掛ける**（後で掛けると上限を
@@ -377,32 +396,65 @@ def _compute_stop(trinary: np.ndarray, resolution: float, origin: tuple[float, f
                   graph: RoadGraph, pose: tuple[float, float, float], stop: Stop,
                   v_now: float, p: dict[str, float], vehicle,
                   avoid: list[tuple[float, float]] | None = None,
-                  start_edges: frozenset[int] | None = None) -> tuple[rl_mod.RaceLine, str]:
-    """停止点への開いた経路と、気をつけること（無ければ空文字）。ワーカースレッドで走る。"""
+                  start_edges: frozenset[int] | None = None,
+                  prefix: rl_mod.RaceLine | None = None,
+                  near: tuple[tuple[float, float, float], float] | None = None) -> tuple[rl_mod.RaceLine, str]:
+    """停止点への開いた経路と、気をつけること（無ければ空文字）。ワーカースレッドで走る。
+
+    `prefix` は `pose`（引き始める点）の手前の今の線（`_stop_start`）。あれば経路の頭に付ける。`v_now` は
+    引き始める点での速度。`near` は今の位置と速度。先へ送った点から引くと停止点への分岐を過ぎてしまう
+    （道路グラフの上の長さが、今の位置から引くより `_STOP_PASS_SLACK_M` 以上長い）ときは、今の位置から引く。
+    """
     grid = occgrid_from_trinary(trinary, resolution=resolution, origin=origin, seq=0)
     park = stop.mode == "park"
     goal = Waypoint(stop.x, stop.y, None if park else stop.yaw)
-    # 停止点が近すぎる（今の速度から止まり切れない）なら1周回ってから止まる。
-    # ★固定 1.2m だと、周回を数えた直後（2m/s）に 1.2m 先の停止点へ向かって減速し切れず、
-    # 止まる位置が 18cm ずれた（toyota2 の sim.bench）
+
+    def need_for(v: float) -> float:
+        # 停止点が近すぎる（今の速度から止まり切れない）なら1周回ってから止まる。
+        # ★固定 1.2m だと、周回を数えた直後（2m/s）に 1.2m 先の停止点へ向かって減速し切れず、
+        # 止まる位置が 18cm ずれた（toyota2 の sim.bench）。計算している間（数百ms）に進むぶん（`_STOP_LEAD_S`）も足す
+        return (v * v / (2.0 * max(limits(p, vehicle).a_brake, 0.1)) + p["creep_dist"] + 0.5
+                + _STOP_LEAD_S * v)
+
+    def route(start, v, goal_edges=None):
+        return plan_to(graph, start, goal, turn_max_deg=p["turn_max_deg"],
+                       snap_radius=_PARK_SNAP_M if park else _STOP_SNAP_M,
+                       min_len=need_for(v), end_at_goal=not park,
+                       extend=p["park_lead"] if park else 0.0, avoid=avoid,
+                       start_edges=start_edges, goal_edges=goal_edges, lead_in=_STOP_LEAD_IN_M)
+
+    far = (pose, v_now, prefix)
+    use_near = False
+    if prefix is not None and near is not None:
+        # ★ 先へ送った点が停止点への分岐の先だと 1 周回ってから止まる（sim.bench real_20261211 で 8 本中 3 本、
+        #   駐車が約 15 秒遅れた）。そのときは今の位置から引く（乗り換えは `_join_back` の合流に任せる）。
+        #   ただし今の速度から曲がり切れない（分岐がすぐ先）なら先へ送った方のまま（下の `line()` の後で見る）
+        try:
+            far_len = route(pose, max(0.0, v_now)).length + prefix.length
+            near_len = route(near[0], max(0.0, near[1])).length
+            use_near = far_len > near_len + _STOP_PASS_SLACK_M
+        except RouteError:
+            pass
+    if use_near:
+        pose, v_now, prefix = near[0], near[1], None
     v = max(0.0, v_now)
-    # 計算している間（数百ms）に進むぶん（`_STOP_LEAD_S`）も足す。経路は今の位置から引く
-    need = (v * v / (2.0 * max(limits(p, vehicle).a_brake, 0.1)) + p["creep_dist"] + 0.5
-            + _STOP_LEAD_S * v)
     kw = _line_kwargs(p, vehicle)
     kw["v_min"] = p["creep_speed"]
     r_min = 1.0 / vehicle.kappa_max
 
     def line(goal_edges=None):
-        rp = plan_to(graph, pose, goal, turn_max_deg=p["turn_max_deg"],
-                     snap_radius=_PARK_SNAP_M if park else _STOP_SNAP_M,
-                     min_len=need, end_at_goal=not park,
-                     extend=p["park_lead"] if park else 0.0, avoid=avoid,
-                     start_edges=start_edges, goal_edges=goal_edges)
+        rp = route(pose, v, goal_edges)
         rl, _ = build_raceline(grid, graph, rp, v_start=v_now, v_end=p["creep_speed"], **kw)
         return rl, tightest_radius(rl, PATH_STEP)[0]
 
     rl, r = line()
+    if use_near and _slower_than(rl, far[2], _STOP_NEAR_V_TOL):
+        # ★ 計算している間、車は今の線の上を今の線の速度で進む（頭の長さぶん）。その区間で停止経路が今の線より遅い
+        #   速度を求める（すぐ先の分岐へ曲がる）と、乗り換えたときには曲がり切れない（sim.bench real_20261211:
+        #   始点の 1m 先で右の枝へ曲がる停止経路へ 2m/s で乗り換え、壁に当たった）。先へ送った点から引く
+        pose, v_now, prefix = far
+        v = max(0.0, v_now)
+        rl, r = line()
     warn = ""
     if park and r < r_min and start_edges:
         # ★ 駐車の枠のそばの道（行き止まりの枝など）へ曲がり切れない。そのまま走ると角を曲がり切れずに
@@ -425,7 +477,87 @@ def _compute_stop(trinary: np.ndarray, resolution: float, origin: tuple[float, f
                  f"{r_min * 100:.0f}cm）。停止点を道の中心へ寄せると止まる位置が合う")
     if rl.unknown_short:
         warn += ("。" if warn else "") + UNKNOWN_SHORT_NOTE.rstrip("。")
+    rl = _smooth_start(rl, pose[2], grid, vehicle, p, kw, v)
+    if prefix is not None and len(prefix) >= 1:
+        rl = _prepend(prefix, rl)
     return rl, warn
+
+
+def _smooth_start(rl: rl_mod.RaceLine, yaw0: float, grid, vehicle, p: dict[str, float], kw: dict,
+                  v_start: float) -> rl_mod.RaceLine:
+    """開いた経路 `rl` の始点の向きを `yaw0`（引き始める点での今の線の向き）に合わせる。
+
+    `route.plan_to` は引き始める点から道の中心線へ吸着した点へつなぎ、`optimize` は始点の**位置**だけを固定する。
+    今の線は中心線から 30cm ほど離れていることがあり、停止経路は始点の直後で横へ折れた（sim.bench real_20261211:
+    折れ目で横偏差が 0.5m まで振れて壁に当たった）。今の位置から引いていた頃は折れ目を車が過ぎてから乗っていたが、
+    今の線を頭に付けると（`_stop_start`）折れ目が乗り換えの所に来る。走り出しの合流（`Slam2dRaceLine._join_back`）
+    と同じ `avoid.join_in` で、始点で向きが合い `L` 先で停止経路へつながる形に置き換える。`L` は曲率の上限・壁との
+    余裕を満たす中で最も短いもの。作れなければそのまま返す。
+    """
+    n = len(rl)
+    if n < 4:
+        return rl
+    tang = math.atan2(float(rl.xy[1, 1] - rl.xy[0, 1]), float(rl.xy[1, 0] - rl.xy[0, 0]))
+    eps = (yaw0 - tang + math.pi) % (2.0 * math.pi) - math.pi
+    if abs(eps) < math.radians(3.0) or abs(eps) > _JOIN_MAX_HEADING:
+        return rl
+    fp = vehicle.footprint or ((vehicle.front_overhang, vehicle.half_width),
+                               (vehicle.front_overhang, -vehicle.half_width),
+                               (-vehicle.rear_overhang, -vehicle.half_width),
+                               (-vehicle.rear_overhang, vehicle.half_width))
+    body = rl_mod._BodyCheck(grid, tuple(fp), closed=False)
+    kap = float(kw["kappa_max"])
+    for length in _JOIN_LENGTHS:
+        if length > 0.5 * rl.length:
+            break
+        plan = av_mod.join_in(rl, 0, 0.0, math.tan(eps), length, body)
+        if plan.clearance < _JOIN_MIN_CLEAR:
+            continue
+        if float(np.abs(plan.path.kappa[plan.window]).max()) > kap:
+            continue
+        spd = speed_kwargs(p, vehicle)
+        spd["v_min"] = p["creep_speed"]
+        return rl_mod.retime(plan.path, v_cap=rl.v, v_start=v_start, v_end=float(rl.v[-1]), **spd)
+    return rl
+
+
+def _calm_start(path: rl_mod.RaceLine, order: np.ndarray, s_fwd: np.ndarray, m: int, cl: cl_mod.Centerline,
+                s_max: float) -> int:
+    """`order[m]` から `s_max` [m] までのうち、今の線 `path` が道の中心線 `cl` から `_STOP_CALM_OFF_M` 以内・向きの差
+    `_STOP_CALM_YAW` 以内の最初の位置（`order` の添字）。無ければ中心線に最も近い位置。"""
+    hi = max(m + 1, int(np.searchsorted(s_fwd, s_max)))
+    cand = np.arange(m, min(hi, len(order) - 1))
+    if len(cand) == 0:
+        return m
+    i0, i1 = order[cand], order[cand + 1]
+    pts = path.xy[i0]
+    d2 = ((pts[:, None, :] - cl.xy[None, :, :]) ** 2).sum(axis=2)
+    near = d2.argmin(axis=1)
+    off = np.sqrt(d2[np.arange(len(cand)), near])
+    t_path = np.arctan2(path.xy[i1, 1] - pts[:, 1], path.xy[i1, 0] - pts[:, 0])
+    t_cl = np.arctan2(-cl.normal[near, 0], cl.normal[near, 1])     # 法線は左向き → 接線は (n_y, -n_x)
+    dyaw = np.abs((t_path - t_cl + np.pi) % (2.0 * np.pi) - np.pi)
+    ok = np.flatnonzero((off <= _STOP_CALM_OFF_M) & (dyaw <= _STOP_CALM_YAW))
+    return int(cand[ok[0]] if len(ok) else cand[int(np.argmin(off + 0.5 * dyaw))])
+
+
+def _slower_than(rl: rl_mod.RaceLine, ref: rl_mod.RaceLine, tol: float) -> bool:
+    """開いた経路 `rl` の頭の `ref.length` [m] の間に、同じ弧長の `ref`（今の線）の速度より `tol` 以上遅い所があるか。"""
+    if len(rl) < 2 or len(ref) < 2:
+        return False
+    s_rl = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(rl.xy, axis=0).T))])
+    s_ref = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(ref.xy, axis=0).T))])
+    win = s_rl <= s_ref[-1]
+    return bool(np.any(rl.v[win] < np.interp(s_rl[win], s_ref, ref.v) - tol))
+
+
+def _prepend(head: rl_mod.RaceLine, rl: rl_mod.RaceLine) -> rl_mod.RaceLine:
+    """開いた経路 `rl` の頭に、開いた経路 `head`（終わりが `rl` の始点の手前）を付ける。"""
+    xy = np.vstack([head.xy, rl.xy])
+    seg = np.hypot(*np.diff(xy, axis=0).T)
+    # （`RaceLine.__len__` が点の数を返すので `_replace` は使えない）
+    return rl_mod.RaceLine(xy=xy, v=np.concatenate([head.v, rl.v]), kappa=np.concatenate([head.kappa, rl.kappa]),
+                           length=float(seg.sum()), closed=False, short=rl.short, unknown_short=rl.unknown_short)
 
 
 class Slam2dRoute(Slam2dRaceLine):
@@ -511,6 +643,8 @@ class Slam2dRoute(Slam2dRaceLine):
         self._grip_out: rl_mod.RaceLine | None = None
         self._stopping = ""                  #: 向かっている停止点の名前
         self._stop: Stop | None = None
+        #: 止まった（`STOPPED`）理由。停止点で止まったのか、途中で進めなくなったのかを出し続ける
+        self._stopped_note = ""
         self._park: ParkToPoint | None = None
         #: 駐車を出し直した回数（`_park_step`）
         self._park_tries = 0
@@ -901,6 +1035,13 @@ class Slam2dRoute(Slam2dRaceLine):
                     self._stop_error = warn
                     self._set_active(_STOP_KEY, line)
                     self._hint = k
+                    # ★ 乗り換えた周期の位置と向きから停止経路へ合流する（`_join_back`。走り出し・乗り直しと同じ道）。
+                    #   停止経路は計算を始めたときの位置から引き、できるのは計算の後（実機の記録で 1〜5 秒・4〜10m 先）。
+                    #   今の線とは別に最適化した線で、直線でも 30cm ほど離れていることがある。以前はそのまま追い、
+                    #   ヘアピンの途中では内を回る今の線から外を回る停止経路へ横 21→45cm で移ろうとして壁に当たった
+                    #   （sim.bench real_20261211、ミッション時間 20〜50s の 16 本中 2〜3 本）
+                    self._joined = False
+                    self._join_tried = self._join_ok = False
         return True
 
     def _set_active(self, key: str, line: rl_mod.RaceLine) -> None:
@@ -1011,7 +1152,7 @@ class Slam2dRoute(Slam2dRaceLine):
             st.brake = True
             st.ready = True
             st.target_speed = 0.0
-            st.reason = f"停止点『{self._stopping}』で停止した"
+            st.reason = self._stopped_note or f"停止点『{self._stopping}』で停止した"
             return st
 
         if not self._race_started:
@@ -1153,29 +1294,52 @@ class Slam2dRoute(Slam2dRaceLine):
         self._stop_error = ""
         self._switch.pending, self._switch.pending_key = None, ""
         g = self.slam.grid
+        start, v_start, head, near = self._stop_start(pose, vs)
         self._stop_job = submit_job(
             _compute_stop, self._plan_trinary(), g.resolution, tuple(g.origin), self._graph,
-            self._stop_start(pose, vs), stop, float(vs.speed), dict(p), self.vehicle,
+            start, stop, v_start, dict(p), self.vehicle,
             list(self._cfg.avoid),
             frozenset(self._route_paths_edges(self._switch.active_key)) or None,
-            urgent=True)
+            head, near, urgent=True)
 
-    def _stop_start(self, pose, vs: VehicleState) -> tuple[float, float, float]:
-        """停止経路を引き始める姿勢: **今の位置**と、今の経路のその場所の向き。
+    def _stop_start(self, pose, vs: VehicleState) -> tuple:
+        """停止経路を引き始める姿勢・その点での速度・そこまでの今の線（停止経路の頭に付ける。無ければ `None`）と、
+        今の位置から引くときの `(姿勢, 速度)`（分岐を過ぎるときの代わり。`_compute_stop`。無ければ `None`）。
 
-        ★ 計算している間に進むぶん先の点から引かない。今の向きのまま直線で外挿した
-        点から引くと、ヘアピンでは向かい側の道に乗り、そこへ吸着して「逆走になる」で
-        失敗した。経路が届くころ車は始点より少し先に居るが、始点から前へ探す（`_poll`）ので
-        追える。進むぶんは「近すぎる」の判定の側に足してある（`_compute_stop`）。
+        引き始めるのは、今の線を `_STOP_PREFIX_S` 秒ぶん（今の速度で、`_STOP_PREFIX_MAX_M` まで）先へ進んだ点から、
+        さらに今の線が道の中心線に近く向きも揃う所まで送った点（`_calm_start`）。★停止経路は引き始める点から道の
+        中心線へつなぐ（`route.plan_to`）。コーナーの途中ではレーシングラインが中心線から 50cm ほど内を通り、向きも
+        80° 以上違うので、そこから引くと始点の直後で急に折れ、曲がり切れずに壁に当たった（sim.bench real_20261211）。
+        ★ 今の位置から引くと、計算が終わるころ（実機の記録で 1〜5 秒・4〜10m 先）車はもう停止経路の途中に居て、
+        別に最適化した線（直線でも 30cm ほど離れる）へ途中から乗ることになった。ヘアピンの途中や、停止経路が
+        すぐ先の枝へ曲がる所では曲がり切れずに壁に当たった（sim.bench real_20261211）。今の線を頭に付ければ、
+        計算がその時間で終わる限り乗り換えた周期の車は今の線の上に居て、線は途切れない。
+        ★ 今の向きのまま直線で外挿した点から引かない（ヘアピンで向かい側の道に乗り、「逆走になる」で失敗した）。
+        今の線の上の点なら道の上に居る。
         """
         x, y, yaw = float(pose[0]), float(pose[1]), float(pose[2])
+        v = max(0.0, float(vs.speed))
         path = self._switch.active
-        if path is not None and path.closed and len(path) >= 3:
-            n = len(path)
-            j = nearest_index(path, x, y, self._hint, window=n // 4 if self._hint >= 0 else 0)
-            a, b = path.xy[j], path.xy[(j + 1) % n]
-            yaw = math.atan2(float(b[1] - a[1]), float(b[0] - a[0]))
-        return x, y, yaw
+        if path is None or not path.closed or len(path) < 3:
+            return (x, y, yaw), v, None, None
+        n = len(path)
+        j = nearest_index(path, x, y, self._hint, window=n // 4 if self._hint >= 0 else 0)
+        k = (j + 1) % n
+        here = ((x, y, math.atan2(float(path.xy[k, 1] - path.xy[j, 1]), float(path.xy[k, 0] - path.xy[j, 0]))), v)
+        order, s_fwd = av_mod.forward_order(path, j)
+        lead = min(v * _STOP_PREFIX_S, _STOP_PREFIX_MAX_M, 0.5 * path.length)
+        m = int(np.searchsorted(s_fwd, lead))
+        cl = self._route_cls.get(self._switch.active_key)
+        if v > 0.0 and cl is not None and len(cl.xy) >= 3:
+            m = _calm_start(path, order, s_fwd, m, cl, min(s_fwd[m] + _STOP_CALM_MAX_M, 0.75 * path.length))
+        a, b = int(order[m]), int(order[(m + 1) % len(order)])
+        yaw_b = math.atan2(float(path.xy[b, 1] - path.xy[a, 1]), float(path.xy[b, 0] - path.xy[a, 0]))
+        if m < 1:
+            return here[0], v, None, None
+        idx = order[:m]
+        head = rl_mod.RaceLine(xy=path.xy[idx].copy(), v=path.v[idx].copy(), kappa=path.kappa[idx].copy(),
+                               length=float(s_fwd[m - 1]), closed=False)
+        return (float(path.xy[a, 0]), float(path.xy[a, 1]), yaw_b), float(path.v[a]), head, here
 
     def _approach_stop(self, st: AutoState, path: rl_mod.RaceLine, pose, vs: VehicleState,
                        p: dict[str, float]) -> AutoState:
@@ -1193,6 +1357,7 @@ class Slam2dRoute(Slam2dRaceLine):
                 return st
             self.phase = st.phase = STOPPED
             st.reason = f"停止点『{self._stopping}』へ向かう途中で進めなくなったので止まった（残り {rem:.2f}m）"
+            self._stopped_note = st.reason
             return st
         v = max(0.0, vs.speed)
         # 今の速度で止まれる距離（遅延のあいだに進むぶん＋減速）
@@ -1209,6 +1374,7 @@ class Slam2dRoute(Slam2dRaceLine):
                 return st
             if abs(vs.speed) < _STOPPED_M_S:
                 self.phase = st.phase = STOPPED
+                self._stopped_note = f"停止点『{self._stopping}』で停止した（残り {rem * 100:.0f}cm）"
             st.reason = f"停止点『{self._stopping}』で停止（残り {rem * 100:.0f}cm）"
             return st
         if rem <= p["creep_dist"]:

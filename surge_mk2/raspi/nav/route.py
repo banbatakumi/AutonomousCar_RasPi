@@ -354,7 +354,8 @@ def plan_to(graph: RoadGraph, pose: tuple[float, float, float], goal: Waypoint, 
             extend: float = 0.0,
             avoid: list[tuple[float, float]] | None = None,
             start_edges: set[int] | frozenset[int] | None = None,
-            goal_edges: set[int] | frozenset[int] | None = None) -> RoutePath:
+            goal_edges: set[int] | frozenset[int] | None = None,
+            lead_in: float = 0.0) -> RoutePath:
     """今の位置（今の向きで進む）からゴールまでの開いた経路。
 
     :param min_len: ゴールがこれより近い（すぐ後ろにある等）なら1周回ってでも
@@ -369,6 +370,10 @@ def plan_to(graph: RoadGraph, pose: tuple[float, float, float], goal: Waypoint, 
         始点にして「経路が見つからない」「逆走になる」で失敗した
     :param goal_edges: ゴールを吸着させるエッジ（与えなければグラフ全体の最寄り）。駐車で、枠の
         そばの枝へ曲がり切れないときに今走っている周回の上で止まるのに使う（`slam2d_route._compute_stop`）
+    :param lead_in: 今の位置から、吸着点よりこれだけ [m] 先の道の点へ斜めにつなぐ（0 なら吸着点＝中心線へ
+        下ろした垂線の足へつなぐ）。★垂線の足へつなぐと、今の位置が中心線から横に離れている（レーシングラインの上）
+        ほど始点の直後で横へ折れる。曲がりの途中では向きが 80° 以上違い、停止経路の始点で曲がり切れなかった
+        （`slam2d_route._compute_stop`）
     """
     turn_max = math.radians(turn_max_deg)
     geo = _Geom(graph)
@@ -397,8 +402,11 @@ def plan_to(graph: RoadGraph, pose: tuple[float, float, float], goal: Waypoint, 
         s_end = float(np.clip(b.s + d * extend, 0.0, geo.length(e)))
         tail = [geo.sub(e, d, b.s, s_end)[1:]]
         length += abs(s_end - b.s)
-    xy = _dedup(np.vstack([np.array([[pose[0], pose[1]]]), _legs_xy(geo, a, b, best[1])]
-                          + tail))
+    legs = _legs_xy(geo, a, b, best[1])
+    if lead_in > 0.0 and len(legs) >= 3:
+        s_leg = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(legs, axis=0).T))])
+        legs = legs[min(int(np.searchsorted(s_leg, lead_in)), len(legs) - 2):]
+    xy = _dedup(np.vstack([np.array([[pose[0], pose[1]]]), legs] + tail))
     return RoutePath(xy=xy, closed=False, steps=best[1], length=length)
 
 

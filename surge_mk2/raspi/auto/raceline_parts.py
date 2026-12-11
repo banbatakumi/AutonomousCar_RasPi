@@ -303,6 +303,9 @@ class DetourState(_Part):
     detour: ParkToPoint | None = None
     detour_error: str = ""
     detour_tries: int = 0
+    #: 迂回を始めた経路の添字と、目標にした経路の添字（開いた経路で抜けた後の最寄り点の手掛かり。`_detour_step`）
+    detour_from: int = -1
+    detour_goal: int = -1
 
 
 @dataclass

@@ -1162,6 +1162,8 @@ class Slam2dRaceLine(Planner):
     _detour = Alias("_detourc", "detour")
     _detour_error = Alias("_detourc", "detour_error")
     _detour_tries = Alias("_detourc", "detour_tries")
+    _detour_from = Alias("_detourc", "detour_from")
+    _detour_goal = Alias("_detourc", "detour_goal")
 
     # ラインの引き直し（`LineState`）
     _line_job = Alias("_linec", "line_job")
@@ -2618,15 +2620,20 @@ class Slam2dRaceLine(Planner):
                            index: int) -> bool:
         """塞がれていたら止まる。止まっても避けられなければ Hybrid A* で抜ける。止めたら True。
 
-        「避ける」が有効なら、**減速して止まるのは開いた経路（停止点へ向かう経路）でも同じ**。
-        横へ避ける（`_overtake_step`）・Hybrid A* で抜けるのは閉じた経路だけ。開いた経路で
+        「避ける」が有効なら、**減速して止まる・止まった物を Hybrid A* で抜けるのは開いた経路（停止点へ向かう経路）でも同じ**。
+        横へ避ける（`_overtake_step`）・前の車に付いていくのは閉じた経路だけ。開いた経路で
         両方とも切ると、`obstacle_stop` が 0（既定）のとき障害物に減速も制動もしない。
+        ★ 2026-12-11 までは開いた経路では Hybrid A* も使わず「どくまで待つ」だった。停止経路の上の静止物
+        （`surge_20261211_070102` ではずれた自己位置で見た本物の壁）の前で止まり続け、駐車できなかった
         """
         slow_on = p["obstacle_avoid"] > 0
         avoid_on = slow_on and path.closed
-        # ★ スタック（壁に当たった・擦った）から抜けるのは「避ける」を切っていても行う。切っていると
-        #   壁に当たった後 `join_speed` で壁を押し続けて動けなかった（sim.bench --hijack）
-        unstick_on = path.closed
+        # ★ スタック（壁に当たった・擦った）から抜けるのは「避ける」を切っていても行い、開いた経路でも行う。
+        #   切っていると壁に当たった後 `join_speed` で壁を押し続けて動けなかった（sim.bench --hijack）。
+        #   開いた経路で行わないと、停止経路の途中で壁に当たった車は停止点の遠くで止まるか、遠くからの駐車
+        #   （`ParkToPoint`）に失敗して止まったままだった（sim.bench real_20261211、16 本中 10 本）。
+        #   Hybrid A* を `DETOUR_TRIES` 回試しても抜けられなければ `slam2d_route._approach_stop` が止める・駐車に移る
+        unstick_on = True
         # ★ 駆動が入っていない間（engage 済みで人が ARM を押す前）の静止は、スタックでも
         #   「止まってから避け直す」待ちでもない。数えると ARM 前に Hybrid A* へ入り、ARM した
         #   瞬間に後退を含む操縦から始まった
@@ -2648,7 +2655,7 @@ class Slam2dRaceLine(Planner):
         done = self._slow_or_stop(st, hit, gap, vs, p, slow_on, avoid_on)
         if not done:
             return False
-        if done == "stop" and avoid_on and driving and abs(vs.speed) < 0.05:
+        if done == "stop" and slow_on and driving and abs(vs.speed) < 0.05:
             self._after_stopped(st, hit, dist, vs, p, path, index)
         return True
 
@@ -2743,7 +2750,7 @@ class Slam2dRaceLine(Planner):
         ang = (ang + 180.0) % 360.0 - 180.0
         st.reason = f"前方 {gap:.1f}m（{ang:+.0f}°）に障害物。停止"
         if slow_on and not avoid_on:
-            st.reason += "（停止点へ向かう経路では避けない。どくまで待つ）"
+            st.reason += "（停止点へ向かう経路では横へは避けない）"
         return "stop"
 
     def _after_stopped(self, st: AutoState, hit: obs_mod.Obstacle, dist: float, vs: VehicleState,
@@ -3074,15 +3081,28 @@ class Slam2dRaceLine(Planner):
         同じ計画（`_lock_capped`: 横・前後の上限・舵の上限）なので、**合流の間も出せる最大の速度で走る**
         （STM32 へは今の車速から `catch_up` で追いつく指令になる）。速度を抑えずに追従だけで乗りに行くと
         大回りして壁に当たる（sim.bench）ので、曲がり方そのものを計画する。作れない（向きが `_JOIN_MAX_HEADING` 超・どの長さも曲がり切れないか壁に
-        当たる・開いた経路）なら False（呼び出し側は `join_speed` で乗る）。
+        当たる）なら False（呼び出し側は `join_speed` で乗る）。
+
+        開いた経路（停止経路）でも同じ。最寄り点は手掛かり（`_hint`）の周りから探し（1周回ってから止まる経路は
+        終わりの区間が始めの区間と同じ場所を通る）、速度は始点・終点の条件を付けて引き直し、見積もり時間は
+        合流点から終点までで比べる。
         """
-        if not path.closed or len(path) < 4:
+        n = len(path)
+        if n < 4:
             return False
         x, y, yaw = self.slam.pose
-        j = nearest_index(path, x, y)
-        nrm = cl_mod.normals(path.xy)[j]
+        if path.closed:
+            j = nearest_index(path, x, y)
+            nrm = cl_mod.normals(path.xy)[j]
+            ends = {}
+        else:
+            j = nearest_index(path, x, y, self._hint, window=n // 4 if self._hint >= 0 else 0)
+            if j >= n - 2:
+                return False
+            nrm = cl_mod.normals_open(path.xy)[j]
+            ends = {"v_start": float(path.v[0]), "v_end": float(path.v[-1])}
         d0 = float((x - path.xy[j, 0]) * nrm[0] + (y - path.xy[j, 1]) * nrm[1])
-        k = (j + 1) % len(path)
+        k = (j + 1) % n
         tang = math.atan2(path.xy[k, 1] - path.xy[j, 1], path.xy[k, 0] - path.xy[j, 0])
         eps = (yaw - tang + math.pi) % (2.0 * math.pi) - math.pi
         self._hint = j
@@ -3101,9 +3121,13 @@ class Slam2dRaceLine(Planner):
                 continue
             if float(np.abs(plan.path.kappa[plan.window]).max()) > kap_lim:
                 continue
-            rl = self._lock_capped(plan.path, p, None)
-            seg = np.hypot(*np.diff(np.vstack([rl.xy, rl.xy[:1]]), axis=0).T)
-            t = float(np.sum(seg / np.maximum(rl.v, 0.05)))
+            rl = self._lock_capped(plan.path, p, None, **ends)
+            if path.closed:
+                seg = np.hypot(*np.diff(np.vstack([rl.xy, rl.xy[:1]]), axis=0).T)
+                t = float(np.sum(seg / np.maximum(rl.v, 0.05)))
+            else:
+                seg = np.hypot(*np.diff(rl.xy[j:], axis=0).T)
+                t = float(np.sum(seg / np.maximum(rl.v[j:-1], 0.05)))
             if best is None or t < best[0]:
                 best = (t, plan, rl)
         if best is None:
@@ -3220,6 +3244,7 @@ class Slam2dRaceLine(Planner):
         self._detour_side = 0 if abs(ly) < 0.15 else (1 if ly > 0 else -1)
         self._detour_error = ""
         self._detour_tries += 1
+        self._detour_from, self._detour_goal = int(index), j
         self._clear_avoid()
         self._blocked_t = self._stuck_t = 0.0
         self.phase = st.phase = DETOUR
@@ -3250,7 +3275,11 @@ class Slam2dRaceLine(Planner):
             self._detour_error = "" if ok else pst.reason
             self._detour = None
             self.phase = pst.phase = RACE
-            self._hint = -1
+            # ★ 開いた経路（停止経路）は最寄り点を全体から探さない（1周回ってから止まる経路は終わりの区間が
+            #   始めの区間と同じ場所を通り、そこへ貼り付くと「残りわずか」で止まる）。抜けたら目標の点、
+            #   抜けられなければ迂回を始めた点の周り（`follow` の窓）から探す
+            open_path = self.path is not None and not self.path.closed
+            self._hint = (self._detour_goal if ok else self._detour_from) if open_path else -1
             self._joined = False
             self._join_tried = self._join_ok = False
             pst.brake = True
@@ -3322,7 +3351,10 @@ class Slam2dRaceLine(Planner):
         if local:
             # 近くの直し（衝突などで通路の向きにずれた）: 周回・経路への乗り方はそのまま。経路の最寄り点の手掛かりだけ
             # 捨て、直した直後の横偏差の跳びを横グリップの前兆と取り違えない
-            self._hint = -1
+            # （開いた経路＝停止経路は手掛かりを残す。`follow` は手掛かりの周り 1/4 の窓から探すので 1.5m の直しは届き、
+            # 全体から探すと 1 周回ってから止まる経路の終わりの区間へ貼り付く）
+            if self.path is None or self.path.closed:
+                self._hint = -1
             self.grip.quiet(self.grip.gate_t, "自己位置を直した直後")
         else:
             self._begin_race(st)
@@ -3582,9 +3614,9 @@ class Slam2dRaceLine(Planner):
     def _off_route(self, st: AutoState, pp, vs: VehicleState, p: dict[str, float],
                    path: rl_mod.RaceLine) -> bool:
         """経路から外れすぎたら止める（True を返す）。**止まったまま終わらせない**:
-        閉じた経路なら、止まって `_REJOIN_WAIT_S` 経ったら Hybrid A* で経路の先へ戻る
-        （後退・切り返しも使う。抜けたら `_join_back` で滑らかに乗る）。Hybrid A* を
-        `DETOUR_TRIES` 回試しても戻れないか開いた経路なら、1秒止まったら最寄り点を探し直し、
+        止まって `_REJOIN_WAIT_S` 経ったら Hybrid A* で経路の先へ戻る（開いた経路＝停止経路でも。
+        後退・切り返しも使う。抜けたら `_join_back` で滑らかに乗る）。Hybrid A* を
+        `DETOUR_TRIES` 回試しても戻れなければ、1秒止まったら最寄り点を探し直し、
         `_join_back`（作れなければ `join_speed`）で乗り直す（`_REJOIN_MAX` 回まで）。乗り直し中は上限を `_REJOIN_CROSS_K` 倍に広げる。
 
         ★ 追従（Pure Pursuit/MPC）だけで乗り直すと、横へ大きく外れた・向きが大きくずれた所から
@@ -3594,7 +3626,7 @@ class Slam2dRaceLine(Planner):
         if abs(pp.cross_track) > limit:
             if abs(vs.speed) < 0.05:
                 self._off_t += self._dt
-            if (path.closed and vs.armed and self._off_t >= _REJOIN_WAIT_S
+            if (vs.armed and self._off_t >= _REJOIN_WAIT_S
                     and self._detour_tries < DETOUR_TRIES):
                 self._off_t = 0.0
                 self._start_detour(st, path, pp.index, None, 0.0, p,
@@ -3606,7 +3638,8 @@ class Slam2dRaceLine(Planner):
                 self._rejoins += 1
                 self._joined = False
                 self._join_tried = self._join_ok = False
-                self._hint = -1
+                if path.closed:
+                    self._hint = -1           # 開いた経路は手掛かりの周りから探す（`_detour_step` と同じ）
             st.reason = (f"経路から {abs(pp.cross_track) * 100:.0f}cm 離れた"
                          f"（上限 {limit * 100:.0f}cm）。"
                          + ("止まってから乗り直す" if self._rejoins < _REJOIN_MAX

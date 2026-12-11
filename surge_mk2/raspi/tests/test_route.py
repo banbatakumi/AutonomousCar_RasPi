@@ -18,6 +18,7 @@ import numpy as np
 
 from raspi.auto._slam2d_nav import occgrid_from_trinary
 from raspi.auto.route_config import RouteConfig, paint_avoid
+from raspi.nav import centerline as cl_mod
 from raspi.nav import raceline as rl_mod
 from raspi.nav.purepursuit import PursuitConfig, follow
 from raspi.nav.roadgraph import CorridorGrid, build_graph
@@ -181,6 +182,20 @@ class TestRoute(unittest.TestCase):
         rp = plan_to(self.g, (3.45, 1.3, 0.0), Waypoint(6.0, 2.5), start_edges={bottom})
         self.assertEqual(rp.steps[0][0], bottom)
 
+    def test_lead_in_joins_the_road_ahead_instead_of_the_foot(self):
+        """★ `lead_in` を与えると、今の位置から中心線へ下ろした垂線の足ではなく、その先の道の点へ斜めにつなぐ。
+        中心線から横に離れた所（レーシングラインの上）から引く停止経路が、始点の直後で横へ折れない。"""
+        pose = (2.0, 1.25, 0.0)                     # 下の道（y=1.0）から 25cm 左
+        foot = plan_to(self.g, pose, Waypoint(6.0, 2.5))
+        ahead = plan_to(self.g, pose, Waypoint(6.0, 2.5), lead_in=1.0)
+        def first_turn(rp):
+            d = rp.xy[1] - rp.xy[0]
+            return abs(math.degrees(math.atan2(d[1], d[0])))
+        self.assertGreater(first_turn(foot), 60.0)
+        self.assertLess(first_turn(ahead), 20.0)
+        self.assertAlmostEqual(float(ahead.xy[1, 0]), 3.0, delta=0.1)
+        np.testing.assert_allclose(ahead.xy[-1], foot.xy[-1])
+
     def test_goal_snaps_to_the_given_edges(self):
         """ゴールの吸着も今走っている経路のエッジに限れる（駐車で、枠のそばの枝へ曲がり切れないとき）。"""
         bottom = self._edges_near(2.0, 1.0)
@@ -291,6 +306,68 @@ def dead_end_stub(road: float = 0.6, stub: float = 0.55) -> np.ndarray:
     _rect(t, x1, 2.95, x1 + 0.05, 4.35, 2)
     _rect(t, x0, 4.3, x1, 4.35, 2)
     return t
+
+
+class TestStopStart(unittest.TestCase):
+    """停止経路の引き始め（`slam2d_route._calm_start`・`_smooth_start`）。sim.bench real_20261211 で、コーナーの途中から
+    引いた停止経路が始点の直後で 80° 以上折れ、乗り換えた車が曲がり切れずに壁に当たった件。"""
+
+    def test_calm_start_moves_to_where_the_line_follows_the_road(self):
+        from raspi.auto import slam2d_route as sr
+        xs = np.arange(0.0, 12.0, 0.05)
+        # 今の線は x=2〜5 で中心線（y=0）から 30cm 内を通る（コーナーのショートカットの代わり）
+        ys = np.where((xs > 2.0) & (xs < 5.0), 0.3, 0.0)
+        path = rl_mod.RaceLine(xy=np.column_stack([xs, ys]), v=np.ones(len(xs)), kappa=np.zeros(len(xs)),
+                               length=12.0, closed=False)
+        cxs = np.arange(0.0, 12.0, 0.05)
+        cl = cl_mod.Centerline(xy=np.column_stack([cxs, np.zeros(len(cxs))]),
+                               normal=np.tile([0.0, 1.0], (len(cxs), 1)), w_left=np.ones(len(cxs)),
+                               w_right=np.ones(len(cxs)), step=0.05, closed=False)
+        order, s_fwd = sr.av_mod.forward_order(path, 0)
+        m0 = int(np.searchsorted(s_fwd, 3.0))
+        m = sr._calm_start(path, order, s_fwd, m0, cl, 11.0)
+        self.assertGreaterEqual(float(path.xy[order[m], 0]), 5.0)
+        self.assertLess(float(path.xy[order[m], 0]), 5.3)
+        # もう中心線の上なら動かさない
+        m1 = int(np.searchsorted(s_fwd, 1.0))
+        self.assertEqual(sr._calm_start(path, order, s_fwd, m1, cl, 11.0), m1)
+
+    def test_slower_than_flags_a_turn_within_the_head(self):
+        """今の位置から引いた停止経路が、計算の間に進む区間（頭の長さ）で今の線より遅い速度を求めるなら使わない
+        （すぐ先の分岐へ曲がり切れない）。区間の外の減速は見ない。"""
+        from raspi.auto import slam2d_route as sr
+        xs = np.arange(0.0, 6.0, 0.05)
+        def line(v):
+            return rl_mod.RaceLine(xy=np.column_stack([xs, np.zeros(len(xs))]), v=v, kappa=np.zeros(len(xs)),
+                                   length=6.0, closed=False)
+        head = rl_mod.RaceLine(xy=np.column_stack([xs[:61], np.zeros(61)]), v=np.full(61, 2.0),
+                               kappa=np.zeros(61), length=3.0, closed=False)
+        self.assertFalse(sr._slower_than(line(np.full(len(xs), 2.0)), head, 0.2))
+        self.assertTrue(sr._slower_than(line(np.where(xs > 1.0, 1.4, 2.0)), head, 0.2))
+        self.assertFalse(sr._slower_than(line(np.where(xs > 4.0, 1.4, 2.0)), head, 0.2))
+
+    def test_smooth_start_matches_the_heading_of_the_current_line(self):
+        from raspi.auto import slam2d_route as sr
+        t = _canvas(6.0, 3.0)
+        _rect(t, 0.0, 0.0, 6.0, 3.0, 1)
+        grid = occgrid_from_trinary(t, resolution=RES, origin=(0.0, 0.0), seq=0)
+        pl = sr.Slam2dRoute()
+        p, vehicle = pl.merged({}), pl.vehicle
+        pl.close()
+        xs = np.arange(0.5, 5.5, 0.05)
+        rl = rl_mod.RaceLine(xy=np.column_stack([xs, np.full(len(xs), 1.5)]), v=np.full(len(xs), 1.5),
+                             kappa=np.zeros(len(xs)), length=5.0, closed=False)
+        kw = sr._line_kwargs(p, vehicle)
+        out = sr._smooth_start(rl, math.radians(20.0), grid, vehicle, p, kw, 1.5)
+        self.assertIsNot(out, rl)
+        d = out.xy[1] - out.xy[0]
+        self.assertAlmostEqual(math.degrees(math.atan2(d[1], d[0])), 20.0, delta=4.0)
+        np.testing.assert_allclose(out.xy[0], rl.xy[0])
+        np.testing.assert_allclose(out.xy[-1], rl.xy[-1])
+        self.assertLessEqual(float(np.abs(out.kappa).max()), kw["kappa_max"] + 1e-6)
+        self.assertTrue(np.all(out.v <= rl.v + 1e-9))
+        # 向きが揃っていればそのまま
+        self.assertIs(sr._smooth_start(rl, math.radians(1.0), grid, vehicle, p, kw, 1.5), rl)
 
 
 class TestParkStopOnLoop(unittest.TestCase):
@@ -870,7 +947,7 @@ class TestSlam2dRoutePlanner(unittest.TestCase):
         line = rl_mod.RaceLine(xy=xy, v=np.ones(300), kappa=np.full(300, 0.5),
                                length=float(seg.sum()), closed=False)
         # 走り出した直後の車は、終わりの区間の点（ここでは 270 番目）の上にも居る
-        pose = (float(xy[270, 0]), float(xy[270, 1]), 0.0)
+        pose = (float(xy[270, 0]), float(xy[270, 1]), float(th[270] + np.pi / 2))
         self.assertLess(_remaining(line, pose), 2.0)           # 全体から探すと「残りわずか」
         self.assertGreater(_remaining(line, pose, 0), 12.0)    # 始点から追えば1周強
         pl = Slam2dRoute()
@@ -884,9 +961,52 @@ class TestSlam2dRoutePlanner(unittest.TestCase):
             with mock.patch.object(pl, "slam", SimpleNamespace(pose=np.array(pose))):
                 pl._poll()
             self.assertEqual(pl._switch.active_key, "stop")
+            # 乗り換えた周期の位置から合流する（次の周期の `_race_drive` が `_join_back` を引く）
+            self.assertFalse(pl._joined)
+            self.assertFalse(pl._join_tried)
             # 全体の最寄り（終わり側）ではなく、始点の側の最初の谷から追う
             self.assertLess(abs(pl._hint - 10), 3)
             self.assertEqual(pl._stop_error, "注意")
+        finally:
+            pl.close()
+
+    def test_stop_route_starts_ahead_on_the_current_line(self):
+        """★ 停止経路は今の線を計算の時間ぶん先へ進んだ点から引き、そこまでは今の線を頭に付ける。計算が終わって
+        乗り換えた周期の車は今の線の上に居る（今の位置から引くと、別に最適化した線へ途中から乗ってヘアピンや
+        すぐ先の枝で壁に当たった。sim.bench real_20261211）。"""
+        from raspi.auto import slam2d_route as sr
+        from raspi.msgs import VehicleState
+        n = 400
+        th = np.linspace(0, 2 * np.pi, n, endpoint=False)
+        ring = rl_mod.RaceLine(xy=5.0 * np.column_stack([np.cos(th), np.sin(th)]), v=np.full(n, 2.0),
+                               kappa=np.full(n, 0.2), length=2 * np.pi * 5.0)
+        pl = sr.Slam2dRoute()
+        try:
+            pl._switch.set_active("A", ring)
+            pl._hint = 10
+            start, v0, head, here = pl._stop_start((float(ring.xy[10, 0]), float(ring.xy[10, 1]), 0.0),
+                                             VehicleState(speed=2.0))
+            lead = 2.0 * sr._STOP_PREFIX_S
+            self.assertAlmostEqual(head.length, lead, delta=0.15)
+            self.assertFalse(head.closed)
+            np.testing.assert_allclose(head.xy[0], ring.xy[10])
+            # 引き始める点は頭の続き（今の線の上）で、向きは今の線の接線
+            self.assertLess(math.hypot(start[0] - head.xy[-1, 0], start[1] - head.xy[-1, 1]), 0.15)
+            self.assertAlmostEqual(math.hypot(start[0], start[1]), 5.0, delta=0.01)
+            tang = math.atan2(start[1], start[0]) + math.pi / 2
+            self.assertAlmostEqual((start[2] - tang + math.pi) % (2 * math.pi) - math.pi, 0.0, delta=0.05)
+            self.assertEqual(v0, 2.0)
+            np.testing.assert_allclose(here[0][:2], ring.xy[10])          # 分岐を過ぎるときの代わり（今の位置）
+            # 頭を付けた経路は今の線の点から始まる
+            tail = rl_mod.RaceLine(xy=np.array([[start[0], start[1]], [start[0] + 0.1, start[1]]]),
+                                   v=np.ones(2), kappa=np.zeros(2), length=0.1, closed=False)
+            joined = sr._prepend(head, tail)
+            self.assertEqual(len(joined), len(head) + 2)
+            self.assertGreater(joined.length, head.length)
+            # 止まっていれば今の位置から引く
+            start, _v, head, _here = pl._stop_start((float(ring.xy[10, 0]), float(ring.xy[10, 1]), 0.0),
+                                             VehicleState(speed=0.0))
+            self.assertIsNone(head)
         finally:
             pl.close()
 
@@ -1536,13 +1656,26 @@ class TestObstacleResponse(unittest.TestCase):
         self.assertTrue(handled)
         self.assertLess(st.target_speed, 1.5)
         self.assertFalse(st.brake)
-        # 目の前まで来たら制動する。横へは避けず、Hybrid A* にも入らない
-        for _ in range(30):
-            handled, st = self._respond(_straight(0, 0), self.hit, 0.55, speed=0.0,
-                                        obstacle_avoid=1)
+        # 目の前まで来たら制動する。横へは避けない
+        handled, st = self._respond(_straight(0, 0), self.hit, 0.55, speed=0.0, obstacle_avoid=1)
         self.assertTrue(handled)
         self.assertTrue(st.brake)
-        self.assertEqual(self.pl.phase, "EXPLORE")          # DETOUR へ移っていない
+        self.assertEqual(self.pl.phase, "EXPLORE")
+        self.assertIsNone(self.pl._avoid)
+
+    def test_open_path_detours_around_a_still_obstacle(self):
+        """★ 停止経路の上の止まった物は、`avoid_wait` 待っても動かなければ Hybrid A* で抜ける（どくまで待たない）。
+        2026-12-11 `surge_20261211_070102`: 停止経路の上で止まり続け、駐車できなかった。抜けた後の最寄り点は
+        目標の点の周りから探す（1周回ってから止まる経路の終わりの区間へ貼り付かない）。"""
+        path = _straight(0, 0)
+        for _ in range(int(self.p["avoid_wait"] / self.pl._dt) + 5):
+            handled, st = self._respond(path, self.hit, 0.55, speed=0.0, obstacle_avoid=1)
+            if self.pl.phase == "DETOUR":
+                break
+        self.assertTrue(handled)
+        self.assertEqual(self.pl.phase, "DETOUR")
+        self.assertGreater(self.pl._detour_goal, 10)
+        self.assertEqual(self.pl._detour_from, 10)
 
     def test_closed_path_takes_the_overtake_plan(self):
         """閉じた経路の上の静止物: 追い抜きの計画（`_overtake_step` → `overtake.plan` → `_ot_apply` → `_ot_take`）を
@@ -1595,9 +1728,33 @@ class TestObstacleResponse(unittest.TestCase):
         self.assertFalse(handled)
         self.assertEqual(st.target_speed, 1.5)
 
-    def test_stuck_is_counted_on_an_open_path_without_detour(self):
-        """開いた経路（停止経路）でも進めない時間は数える（`slam2d_route` が止める・駐車に移る）。
-        Hybrid A* の迂回は閉じた経路だけ。"""
+    def test_join_back_works_on_an_open_path(self):
+        """★ 開いた経路（停止経路）へも、今の位置と向きから合流する一時経路を引く。停止経路へ乗り換えた周期に
+        横へ 25cm 離れていても、その線を直に追って曲がりの途中で壁へ向かわない。最寄り点は手掛かりの周りから探す。"""
+        path = _straight(0, 0, v=1.5)
+        self.pl.slam.set_pose(3.0, 0.25, 0.0)
+        self.pl._hint = 30
+        self.assertTrue(self.pl._join_back(path, self.p))
+        self.assertIsNotNone(self.pl._avoid_path)
+        self.assertFalse(self.pl._avoid_path.closed)
+        w = self.pl._avoid.window
+        # 始点で車の位置に一致し、窓の終わりで経路に戻る
+        self.assertAlmostEqual(float(self.pl._avoid_path.xy[w[0], 1]), 0.25, delta=0.03)
+        self.assertAlmostEqual(float(self.pl._avoid_path.xy[w[-1], 1]), 0.0, delta=0.01)
+        self.assertLess(abs(int(w[0]) - 30), 3)
+
+    def test_stuck_on_an_open_path_detours(self):
+        """★ 開いた経路（停止経路）でも進めなければ Hybrid A* で経路の先へ抜ける。試し切ったら数え続け、
+        `slam2d_route._approach_stop` が止める・駐車に移る（以前は迂回せず、遠くの駐車が失敗して止まったままだった）。"""
+        for _ in range(60):
+            handled, _ = self._respond(_straight(0, 0), None, np.inf, speed=0.0, armed=True,
+                                       obstacle_avoid=1)
+            if handled:
+                break
+        self.assertEqual(self.pl.phase, "DETOUR")
+        self.assertEqual(self.pl._detour_tries, 1)
+        self.pl.phase = "EXPLORE"
+        self.pl._detour_tries = 2                        # 試し切った
         for _ in range(30):
             handled, _ = self._respond(_straight(0, 0), None, np.inf, speed=0.0, armed=True,
                                        obstacle_avoid=1)
