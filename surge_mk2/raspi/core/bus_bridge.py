@@ -212,6 +212,10 @@ class BusBridge:
             d.hb_alive = heartbeat.alive
             d.hb_max_late_ms = heartbeat.stats.max_late_ns / 1e6
             d.hb_stalls = heartbeat.stats.stalls
+            d.hb_rt = heartbeat.rt
+            d.hb_max_gap_ms = heartbeat.stats.max_gap_ns / 1e6
+            d.hb_gaps_over_20ms = heartbeat.stats.gaps_over_warn
+            d.hb_gaps_over_50ms = heartbeat.stats.gaps_over_estop
         if state.limits is not None:
             d.max_speed_m_s = state.limits.max_speed_m_s
             d.max_accel_m_s2 = state.limits.max_accel_m_s2

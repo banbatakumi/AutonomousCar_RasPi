@@ -515,6 +515,15 @@ class LinkDiag(MsgBase):
     hb_alive: bool | None = None           #: GPIO6 ハートビートを出せているか
     hb_max_late_ms: float | None = None
     hb_stalls: int = 0
+    #: ハートビートのスレッドを SCHED_FIFO にできたか（None = ハートビートなし）。偽なら
+    #: CPU の取り合いで起床が遅れ、止まっている車が E-Stop に入りうる（`raspi/io/gpio.py`）
+    hb_rt: bool | None = None
+    #: 実際に書いたエッジ間の最大間隔 [ms]（io_node の起動から。STM32 は 50ms でラッチする）
+    hb_max_gap_ms: float | None = None
+    #: エッジ間隔が 20ms 以上だった回数（余裕が減っている）・50ms 以上だった回数（E-Stop になりうる）。
+    #: どちらも io_node の起動からの累積。増えた時刻が Pi 側の遅れの起きた時刻
+    hb_gaps_over_20ms: int = 0
+    hb_gaps_over_50ms: int = 0
 
     lidar_scans: int = 0
     lidar_sectors_lost: int = 0

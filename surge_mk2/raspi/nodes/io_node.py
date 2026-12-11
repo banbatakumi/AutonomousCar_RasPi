@@ -88,6 +88,7 @@ from raspi.io.gpio import (
     open_output,
     open_tone,
 )
+from raspi.io.heartbeat_native import NativeHeartbeat
 from raspi.io.serial_link import SerialLink
 from raspi.msgs import SPEED_DEADBAND_MPS, DriveCmd, Heartbeat as HbMsg, command_from_cmd
 from raspi.msgs.types import (
@@ -340,7 +341,7 @@ class IoNode:
     def __init__(self, link: SerialLink, on_telemetry=None,
                  log: FrameLogWriter | AsyncFrameLog | None = None,
                  log_meta: dict | None = None,
-                 heartbeat: Heartbeat | None = None,
+                 heartbeat: Heartbeat | NativeHeartbeat | None = None,
                  indicator: StatusIndicator | None = None,
                  buzzer: Buzzer | None = None,
                  pub=None, sub=None, *,
@@ -1520,8 +1521,21 @@ def _open_gpio(args: argparse.Namespace):
     heartbeat = indicator = None
     heartbeat_error = ""
     if not args.no_heartbeat:
-        pin = open_output(PIN_HEARTBEAT)
-        if pin is None:
+        # まず C 版（GIL に縛られない。`raspi/io/heartbeat_native.py`）。使えなければ Python 版に戻る。
+        # Python 版はメインスレッドが GIL を握る間（GC など）トグルが止まり、50ms を超えると
+        # 止まっている車でも E-Stop に入る（2026-12-11）。無いよりはよいので戻り先として残す
+        try:
+            heartbeat = NativeHeartbeat(PIN_HEARTBEAT)
+        except OSError as e:
+            _log.warning(f"ハートビートの C 版を使えない（Python 版で続ける。GC などで E-Stop に入りうる）: {e}")
+            heartbeat = None
+        pin = None if heartbeat is not None else open_output(PIN_HEARTBEAT)
+        if heartbeat is not None:
+            _log.info(f"E-Stop ハートビート GPIO{PIN_HEARTBEAT} {heartbeat.hz}Hz・C のスレッド"
+                      f"（kick 途絶 {heartbeat.kick_timeout_s}s で停止）")
+            _log.info("注意: 一度出し始めたら、止めた時点で STM32 が E-Stop をラッチする。"
+                      "　解除には車両のボタン2を押す必要がある（--no-heartbeat で回避）")
+        elif pin is None:
             msg = f"GPIO{PIN_HEARTBEAT} を開けない（E-Stop ハートビートなし）"
             if args.require_gpio:
                 _log.warning(msg)
@@ -1701,6 +1715,15 @@ def main(argv: list[str] | None = None) -> int:
     if heartbeat is not None:
         node._log_event("heartbeat_start", {"pin": PIN_HEARTBEAT, "hz": heartbeat.hz})
         heartbeat.start()
+        # スレッドが自分を SCHED_FIFO にするのを待って結果を出す（立ち上がりは数 ms）
+        heartbeat.rt_ready.wait(1.0)
+        if heartbeat.rt:
+            _log.info(f"ハートビートのスレッドは SCHED_FIFO（優先度 {heartbeat.rt_priority}・"
+                      f"{'C' if isinstance(heartbeat, NativeHeartbeat) else 'Python'}）")
+        elif heartbeat.rt is False:
+            _log.warning(f"ハートビートのスレッドを実時間にできない: {heartbeat.rt_error}。"
+                         "CPU が混むと止まっている車が E-Stop に入りうる")
+        node._log_event("heartbeat_rt", {"rt": heartbeat.rt, "error": heartbeat.rt_error})
     try:
         node.run(duration_s=args.duration,
                  status_cb=None if args.quiet else _status_line)

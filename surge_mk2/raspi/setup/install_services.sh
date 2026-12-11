@@ -252,12 +252,16 @@ IO_ARGS="raspi.nodes.io_node --quiet $ARM"
 write_unit surge-io        "UART/GPIO ノード" "$IO_ARGS"
 # io_node は GPIO6 のハートビート（5ms ごとのトグル）を自分で出している。カメラの推論・SLAM と
 # CPU を取り合って 50ms 途切れると STM32 が E-Stop をラッチするので、取り合いになったときに
-# 先に走らせる（nice だけ。実時間クラスにはしない——io_node が空回りしても他を止めない）。
+# 先に走らせる。プロセス全体は nice だけ（実時間クラスにはしない——io_node が空回りしても他を止めない）。
+# **ハートビートのスレッドだけ**は自分で SCHED_FIFO（優先度 50、`raspi/io/gpio.py` の HB_RT_PRIORITY）に
+# する。nice -10 でも走行中は起床が 140ms 遅れ、止まっている車が E-Stop に入った（2026-12-11）。
+# そのための権限が LimitRTPRIO（CAP_SYS_NICE より狭い。優先度 50 以下の実時間クラスだけを許す）。
 # write_unit が上書きしない drop-in に置く
 mkdir -p /etc/systemd/system/surge-io.service.d
 cat > /etc/systemd/system/surge-io.service.d/10-priority.conf <<'EOF'
 [Service]
 Nice=-10
+LimitRTPRIO=50
 EOF
 write_unit surge-camera    "カメラ"           "raspi.nodes.camera_node --quiet"
 # **`--host 0.0.0.0` を明示する。** telemetry_node の既定は loopback にしてある

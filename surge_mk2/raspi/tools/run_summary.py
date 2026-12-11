@@ -314,11 +314,31 @@ def _learning(auto: list[dict]) -> dict[str, Any]:
             "reason_last": next((d.get("reason") for d in reversed(auto) if d.get("reason")), None)}
 
 
-def _link(link: list[dict]) -> dict[str, Any]:
+def _hb_gap_edges(link: list[dict], t0: int | None) -> list[float]:
+    """ハートビートのエッジ間隔が 50ms 以上になった時刻（`hb_gaps_over_50ms` が増えた diag/link の時刻）。
+
+    累積値なので、記録の途中で io_node が再起動して減ったら、そこから数え直す。
+    この欄が無い古い記録では空。"""
+    out: list[float] = []
+    prev = None
+    for d in link:
+        n = d.get("hb_gaps_over_50ms")
+        if n is None:
+            continue
+        if prev is not None and n > prev:
+            out += [_t(d, t0)] * (n - prev)
+        prev = n
+    return out
+
+
+def _link(link: list[dict], t0: int | None = None) -> dict[str, Any]:
     if not link:
         return {}
     last = link[-1]
     return {"health_last": last.get("health"),
+            "hb_rt": last.get("hb_rt"),
+            "hb_max_gap_ms": last.get("hb_max_gap_ms"),
+            "hb_gap_edges": _hb_gap_edges(link, t0),
             "health_bad": sum(1 for d in link if d.get("health") != "OK"),
             "rx": last.get("rx"), "md_rx_error": last.get("md_rx_error"),
             "cmd_stale_count": sum(1 for d in link if d.get("cmd_stale")),
@@ -357,7 +377,7 @@ def summarize(path: str | Path, *, progress: Callable[[float], None] | None = No
         "vehicle": _vehicle(vs, t0, race_spans),
         "locate": _locate(auto, min_score, t0),
         "learning": _learning(auto),
-        "link": _link(link),
+        "link": _link(link, t0),
         "missing": [t for t in TOPICS if not m[t]],
     }
     lp = s["laps"]
@@ -379,6 +399,13 @@ def _findings(s: dict) -> list[str]:
         out.append(f"🟡 フォールト {name}: {e['count']}サンプル（{e['t_first']:.1f}s〜{e['t_last']:.1f}s）")
     if v.get("estop_edges"):
         out.append(f"🔴 E-Stop {len(v['estop_edges'])}回（{', '.join(f'{x:.1f}s' for x in v['estop_edges'][:5])}）")
+    lk = s["link"]
+    if lk.get("hb_gap_edges"):
+        e = lk["hb_gap_edges"]
+        out.append(f"🔴 ハートビートの間隔が 50ms 以上 {len(e)}回（{', '.join(f'{x:.1f}s' for x in e[:5])}）"
+                   "——Pi 側の遅れで E-Stop になりうる")
+    if lk.get("hb_rt") is False:
+        out.append("🟡 ハートビートのスレッドが実時間クラスでない（surge-io の LimitRTPRIO を確認）")
     if v.get("uart_timeout_edges"):
         out.append(f"🟡 UART タイムアウト {len(v['uart_timeout_edges'])}回")
     dv = v.get("drive_v")
@@ -394,7 +421,6 @@ def _findings(s: dict) -> list[str]:
     gap = v.get("gap_max_s")
     if gap is not None and gap > 0.2:
         out.append(f"🟡 車両状態の欠落: 最大 {gap * 1000:.0f}ms")
-    lk = s["link"]
     if lk.get("rx") and (lk["rx"].get("crc_error") or lk["rx"].get("packet_loss")):
         out.append(f"🟡 通信エラー: CRC {lk['rx'].get('crc_error')}・欠落 {lk['rx'].get('packet_loss')}")
     if lk.get("health_bad"):
@@ -571,6 +597,9 @@ def render_markdown(s: dict, cmp: dict | None = None) -> str:
         L.append(f"- 通信: health {lk['health_last']}・CRC {rx.get('crc_error')}・欠落 {rx.get('packet_loss')}・"
                  f"再同期 {rx.get('resync_bytes')}・MD の受信エラー {lk.get('md_rx_error')}"
                  f"・TC {lk.get('tc')}・TV {lk.get('tv')}・ABS {lk.get('abs')}")
+        if lk.get("hb_max_gap_ms") is not None:
+            L.append(f"- ハートビート: 実時間 {lk.get('hb_rt')}・エッジ間隔の最大 {lk['hb_max_gap_ms']:.1f}ms"
+                     "（io_node の起動から）")
     L.append("")
 
     L.append("## 主な設定")

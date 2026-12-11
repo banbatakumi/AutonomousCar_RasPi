@@ -11,6 +11,7 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+import unittest.mock
 
 
 from raspi.io.gpio import (
@@ -167,6 +168,102 @@ class TestJitterAccounting(unittest.TestCase):
         clk, _pin, hb = make()
         run_steps(clk, hb, 20)
         self.assertEqual(hb.stats.max_late_ns, 0)
+
+
+class TestEdgeGaps(unittest.TestCase):
+    """エッジ間の間隔（STM32 が 50ms でラッチする量そのもの）を正しく数えるか。"""
+
+    def test_on_time_gaps_are_the_half_period(self):
+        clk, _pin, hb = make()
+        run_steps(clk, hb, 20)
+        self.assertAlmostEqual(hb.stats.max_gap_ns / 1e6, 5.0, places=3)
+        self.assertEqual((hb.stats.gaps_over_warn, hb.stats.gaps_over_estop), (0, 0))
+
+    def test_first_edge_has_no_gap(self):
+        """起動直後の1本目は前のエッジが無い（起動前の時間を間隔に数えない）。"""
+        clk, _pin, hb = make()
+        clk.advance(1.0)
+        hb.kick()
+        hb._step()
+        self.assertEqual(hb.stats.max_gap_ns, 0)
+
+    def test_delay_under_estop_is_only_a_warning(self):
+        clk, _pin, hb = make()
+        run_steps(clk, hb, 3)
+        clk.t = hb._next_t + 0.025          # 間隔 30ms
+        hb.kick()
+        hb._step()
+        self.assertEqual((hb.stats.gaps_over_warn, hb.stats.gaps_over_estop), (1, 0))
+
+    def test_delay_over_estop_is_counted(self):
+        clk, _pin, hb = make()
+        run_steps(clk, hb, 3)
+        clk.t = hb._next_t + 0.060          # 間隔 65ms → STM32 はラッチする
+        hb.kick()
+        hb._step()
+        self.assertEqual((hb.stats.gaps_over_warn, hb.stats.gaps_over_estop), (1, 1))
+        self.assertGreaterEqual(hb.stats.max_gap_ns / 1e6, 65.0 - 1e-6)
+
+    def test_stall_and_resume_counts_as_estop_gap(self):
+        """kick 途絶で意図的に止めた間も、STM32 から見れば間隔。復帰したときに数える。"""
+        clk, _pin, hb = make(kick_timeout_s=0.1)
+        run_steps(clk, hb, 3)
+        run_steps(clk, hb, 40, kick_every=False)   # 200ms 止まる
+        run_steps(clk, hb, 2)
+        self.assertEqual(hb.stats.gaps_over_estop, 1)
+
+    def test_as_dict_has_gap_fields(self):
+        clk, _pin, hb = make()
+        run_steps(clk, hb, 3)
+        d = hb.stats.as_dict()
+        self.assertIn("max_gap_ms", d)
+        self.assertIn("gaps_over_50ms", d)
+
+
+class TestRealtime(unittest.TestCase):
+    """スレッドを SCHED_FIFO にする試み。失敗しても波形は止めない。"""
+
+    def test_success_sets_rt(self):
+        hb = Heartbeat(FakePin(), rt_priority=50)
+        calls = []
+        with unittest.mock.patch("raspi.io.gpio.os.sched_setscheduler",
+                                 side_effect=lambda *a: calls.append(a), create=True), \
+             unittest.mock.patch("raspi.io.gpio.os.SCHED_FIFO", 1, create=True), \
+             unittest.mock.patch("raspi.io.gpio.os.sched_param",
+                                 side_effect=lambda p: ("param", p), create=True):
+            hb._set_realtime()
+        self.assertIs(hb.rt, True)
+        self.assertEqual(hb.rt_error, "")
+        self.assertEqual(calls[0][0], threading.get_native_id())   # プロセスではなくこのスレッド
+        self.assertEqual(calls[0][2], ("param", 50))
+
+    def test_permission_error_keeps_running(self):
+        hb = Heartbeat(FakePin(), rt_priority=50)
+        with unittest.mock.patch("raspi.io.gpio.os.sched_setscheduler",
+                                 side_effect=PermissionError(1, "Operation not permitted"), create=True), \
+             unittest.mock.patch("raspi.io.gpio.os.SCHED_FIFO", 1, create=True), \
+             unittest.mock.patch("raspi.io.gpio.os.sched_param", side_effect=lambda p: p, create=True):
+            hb._set_realtime()
+        self.assertIs(hb.rt, False)
+        self.assertIn("LimitRTPRIO", hb.rt_error)
+
+    def test_none_priority_does_not_try(self):
+        hb = Heartbeat(FakePin(), rt_priority=None)
+        hb._set_realtime()
+        self.assertIsNone(hb.rt)
+
+    def test_thread_still_toggles_without_rt(self):
+        """実時間にできない環境（Mac・権限なし）でも波形は出る。結果は `rt_ready` で分かる。"""
+        pin = FakePin()
+        hb = Heartbeat(pin, hz=100)
+        hb.start()
+        self.assertTrue(hb.rt_ready.wait(1.0))
+        for _ in range(12):
+            hb.kick()
+            time.sleep(0.005)
+        hb.stop()
+        self.assertIsNotNone(hb.rt)
+        self.assertGreater(hb.stats.edges, 4)
 
 
 class TestStatsConcurrency(unittest.TestCase):

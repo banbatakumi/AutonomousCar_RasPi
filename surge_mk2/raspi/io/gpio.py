@@ -33,6 +33,37 @@ STM32 が見ているのは電位ではなくエッジ。）
     メインループ停止 → kick 途絶 (既定 100ms) → 波形停止 → STM32 が 50ms で E-Stop
     合計およそ 150ms で駆動が切れる。
 
+### 実機で使うのは C 版（`heartbeat_native`）。このクラスは戻り先
+
+STM32 は 5ms ごとのトグルが **50ms** 来ないとラッチする。2026-12-11 の大会の試走で、止まっている
+車が何度も E-Stop に入った（`surge_20261211_070411`。io_node の起動からの遅れの最大 140ms）。
+Pi 5 で切り分けると、**CPU の取り合いでは遅れず**（nice -5〜+5 の空回り 8 本＋プロセスの起動の嵐で
+最大 5.6ms）、**メインスレッドが GIL を握る重い処理（GC 176ms・JSON 化 160ms）の間はそのまま
+止まった**。Python のスレッドは GIL を取らないと進めないので、SCHED_FIFO にしても変わらない
+（176.6ms → 173.1ms）。そこで io_node は GIL に縛られない C のスレッド
+（`raspi/io/heartbeat_native.py`）を使い、ビルドできない・GPIO を開けないときだけこのクラスに戻る。
+
+### スレッドは実時間クラス（SCHED_FIFO）で回す
+
+C 版もこのクラスも、ハートビートのスレッド**だけ**を SCHED_FIFO にする（GIL の待ちは消せないが、
+CPU が混んだときの起床の遅れは消せる。nice は「取り分」を決めるだけで、起床の遅れの上限は決めない）。
+
+- プロセス全体（systemd の `CPUSchedulingPolicy`）にはしない。メインループや ZeroMQ の
+  スレッドが空回りしたとき、他のノードを止めてしまうため。このスレッドは 5ms ごとに
+  眠るので、実時間クラスでも CPU は取らない
+- 権限は systemd の `LimitRTPRIO`（`install_services.sh`）。`CAP_SYS_NICE` より狭い
+- 実時間にできなくても**波形は出し続ける**（`rt=False` と理由を診断に出す）。止めると
+  それ自体が E-Stop になる
+- GIL は残る。起きたスレッドは GIL を待つが、持ち主は `sys.getswitchinterval()`（5ms）で
+  手放すので、待ちは数 ms に収まる
+
+### 間隔の実測（`HeartbeatStats`）
+
+`max_gap_ns`・`gaps_over_warn`・`gaps_over_estop` は**実際に書いたエッジとエッジの間隔**。
+STM32 が見ているのと同じ量なので、`gaps_over_estop`（50ms 以上）が増えた時刻が
+「Pi 側の遅れで E-Stop になりえた時刻」。予定からの遅れ（`max_late_ns`）だけでは、
+遅れの最大しか分からず 50ms を超えた回数が見えなかった。
+
 ### オープンドレインについて
 
 仕様は「オープンドレイン推奨」だが、**既定はプッシュプル**にしている。
@@ -45,6 +76,7 @@ gpiozero がオープンドレインを直接サポートしておらず、入�
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
@@ -68,6 +100,14 @@ PIN_BUZZER = 18
 HEARTBEAT_HZ = 100
 #: メインループの `kick()` がこれだけ途切れたら波形を止める
 KICK_TIMEOUT_S = 0.1
+#: ハートビートのスレッドの SCHED_FIFO の優先度（1〜99）。カーネルの割り込みスレッド（50）と
+#: 同じ。systemd の `LimitRTPRIO`（`install_services.sh`）をこれ以上にしておくこと
+HB_RT_PRIORITY = 50
+#: エッジの間隔の注意の線 [ms]（周期 5ms の 4 倍。ここを超え始めたら余裕が減っている）
+HB_GAP_WARN_MS = 20
+#: エッジの間隔がこれ以上だと STM32 が E-Stop をラッチする [ms]（`uart_protocol.md` §9、
+#: ファームの `HEARTBEAT_TIMEOUT_US`）
+HB_GAP_ESTOP_MS = 50
 
 
 # ── ピン ────────────────────────────────────────────────────────────────
@@ -313,8 +353,22 @@ class HeartbeatStats:
     stalls: int = 0                #: 止め始めた回数（連続した停止は1と数える）
     max_late_ns: int = 0           #: 予定時刻からの最大遅れ
     late_hist: dict[str, int] = field(default_factory=dict)   #: 遅れの分布
+    max_gap_ns: int = 0            #: 実際に書いたエッジ間の最大間隔（STM32 が見る量）
+    gaps_over_warn: int = 0        #: エッジ間隔が `HB_GAP_WARN_MS` 以上だった回数
+    gaps_over_estop: int = 0       #: エッジ間隔が `HB_GAP_ESTOP_MS` 以上だった回数（E-Stop になりうる）
     _lock: threading.Lock = field(default_factory=threading.Lock,
                                    repr=False, compare=False)
+
+    def observe_gap(self, gap_ns: int) -> None:
+        """エッジを書いた直後に、前のエッジからの間隔を数える（専属スレッドから）。
+
+        int の代入・加算だけなので `as_dict()` との競合で壊れない（ロック不要）。"""
+        if gap_ns > self.max_gap_ns:
+            self.max_gap_ns = gap_ns
+        if gap_ns >= HB_GAP_WARN_MS * 1_000_000:
+            self.gaps_over_warn += 1
+            if gap_ns >= HB_GAP_ESTOP_MS * 1_000_000:
+                self.gaps_over_estop += 1
 
     def observe_late(self, late_ns: int) -> None:
         with self._lock:
@@ -329,7 +383,10 @@ class HeartbeatStats:
         with self._lock:
             return {"edges": self.edges, "skipped": self.skipped, "stalls": self.stalls,
                     "max_late_ms": round(self.max_late_ns / 1e6, 2),
-                    "late_hist": dict(self.late_hist)}
+                    "late_hist": dict(self.late_hist),
+                    "max_gap_ms": round(self.max_gap_ns / 1e6, 2),
+                    f"gaps_over_{HB_GAP_WARN_MS}ms": self.gaps_over_warn,
+                    f"gaps_over_{HB_GAP_ESTOP_MS}ms": self.gaps_over_estop}
 
 
 class Heartbeat:
@@ -339,6 +396,8 @@ class Heartbeat:
     :param hz: 矩形波の周波数（既定 100Hz = 5ms ごとにトグル）
     :param kick_timeout_s: `kick()` がこれだけ途切れたら波形を止める。
         `None` なら kick を要求しない（波形確認用）
+    :param rt_priority: スレッドの SCHED_FIFO の優先度。`None` なら普通のスレッドのまま
+        （モジュールの docstring「スレッドは実時間クラスで回す」）
     :param clock, sleep: テストから差し替えるため
 
     スレッドを使うのは、シリアル I/O でメインループが数十 ms 止まっても
@@ -348,20 +407,29 @@ class Heartbeat:
 
     def __init__(self, pin, *, hz: int = HEARTBEAT_HZ,
                  kick_timeout_s: float | None = KICK_TIMEOUT_S,
+                 rt_priority: int | None = HB_RT_PRIORITY,
                  clock=time.monotonic, sleep=time.sleep) -> None:
         self._pin = pin
         self.hz = hz
         self.kick_timeout_s = kick_timeout_s
+        self.rt_priority = rt_priority
         self._clock = clock
         self._sleep = sleep
         self._half = 1.0 / (2 * hz)          # トグル間隔 [s]
         self.stats = HeartbeatStats()
+        #: スレッドを SCHED_FIFO にできたか（`None` = まだ試していない／`rt_priority=None`）
+        self.rt: bool | None = None
+        #: できなかった理由（GUI・ログへ）
+        self.rt_error = ""
+        #: スレッドが立ち上がって `rt` が決まったら立つ（ログに出す側が待つ）
+        self.rt_ready = threading.Event()
 
         self._level = False
         self._running = False
         self._stalled = False
         self._last_kick = 0.0
         self._next_t = 0.0
+        self._last_edge_t: float | None = None
         self._thread: threading.Thread | None = None
 
     # ── 安否確認 ──
@@ -399,8 +467,36 @@ class Heartbeat:
         self._level = not self._level
         self._pin.write(self._level)
         self.stats.edges += 1
+        # 書いた直後の時刻で間隔を測る（書き込み自体の遅れも STM32 からは間隔に見える）
+        t = self._clock()
+        if self._last_edge_t is not None:
+            self.stats.observe_gap(int((t - self._last_edge_t) * 1e9))
+        self._last_edge_t = t
+
+    def _set_realtime(self) -> None:
+        """呼んだスレッド（ハートビートのスレッド）だけを SCHED_FIFO にする。失敗しても続ける。
+
+        Linux では `sched_setscheduler` に**スレッド ID** を渡すとそのスレッドだけが変わる
+        （プロセス全体ではない）。"""
+        if self.rt_priority is None:
+            return
+        try:
+            os.sched_setscheduler(threading.get_native_id(), os.SCHED_FIFO,
+                                  os.sched_param(self.rt_priority))
+        except AttributeError:
+            self.rt, self.rt_error = False, "この OS には SCHED_FIFO が無い"
+        except OSError as e:
+            self.rt, self.rt_error = False, (
+                f"SCHED_FIFO にできない（{e.strerror or e}）。surge-io の LimitRTPRIO を確認"
+                "（install_services.sh）")
+        else:
+            self.rt, self.rt_error = True, ""
 
     def _loop(self) -> None:
+        try:
+            self._set_realtime()
+        finally:
+            self.rt_ready.set()
         while self._running:
             d = self._next_t - self._clock()
             if d > 0:
@@ -416,6 +512,8 @@ class Heartbeat:
             return
         self._running = True
         self._stalled = False
+        self._last_edge_t = None
+        self.rt_ready.clear()
         self._last_kick = self._clock()
         self._next_t = self._clock() + self._half
         self._thread = threading.Thread(target=self._loop, name="heartbeat", daemon=True)

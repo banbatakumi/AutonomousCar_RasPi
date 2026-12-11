@@ -120,6 +120,19 @@ class TestBuildDiagInternals(unittest.TestCase):
                           d.disk_free_pct, d.log_errors), (4.5, 7, 2, 3, 61.0, 1))
         self.assertIsNone(d.fw_build_epoch, "VERSION を受けるまでは未受信")
 
+    def test_heartbeat_gap_fields(self):
+        """エッジ間隔の実測と実時間クラスの成否が diag/link に乗る（無ければ None・0）。"""
+        from raspi.io.gpio import FakePin, Heartbeat
+        node = IoNode(FakeLink())
+        d = node.bridge.build_diag(node.state, node.sync)
+        self.assertEqual((d.hb_rt, d.hb_max_gap_ms, d.hb_gaps_over_50ms), (None, None, 0))
+        hb = Heartbeat(FakePin())
+        hb.rt = True
+        hb.stats.observe_gap(60_000_000)
+        d = node.bridge.build_diag(node.state, node.sync, heartbeat=hb)
+        self.assertEqual((d.hb_rt, d.hb_max_gap_ms, d.hb_gaps_over_20ms, d.hb_gaps_over_50ms),
+                         (True, 60.0, 1, 1))
+
     def test_defaults_when_caller_does_not_pass(self):
         """記録の再生（`replay_node`・`sfl2mcap`）は新しい引数を渡さない。"""
         node = IoNode(FakeLink())

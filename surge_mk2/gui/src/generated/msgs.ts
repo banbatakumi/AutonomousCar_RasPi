@@ -22,7 +22,7 @@
  * **手で上げる版番号ではない。** `raspi/msgs/types.py` を触れば必ず変わり、
  * 触っていなければ絶対に変わらない（上げ忘れが起きない形にしてある）。
  */
-export const MSGS_SCHEMA = 0xa1ea8741
+export const MSGS_SCHEMA = 0x4b047b4d
 
 /**
  * `TELEMETRY`(0x02) を SI に直したもの。100Hz。
@@ -350,6 +350,19 @@ export type LinkDiag = {
   hb_alive: boolean | null
   hb_max_late_ms: number | null
   hb_stalls: number
+  /**
+   * ハートビートのスレッドを SCHED_FIFO にできたか（None = ハートビートなし）。偽なら
+   * CPU の取り合いで起床が遅れ、止まっている車が E-Stop に入りうる（`raspi/io/gpio.py`）
+   */
+  hb_rt: boolean | null
+  /** 実際に書いたエッジ間の最大間隔 [ms]（io_node の起動から。STM32 は 50ms でラッチする） */
+  hb_max_gap_ms: number | null
+  /**
+   * エッジ間隔が 20ms 以上だった回数（余裕が減っている）・50ms 以上だった回数（E-Stop になりうる）。
+   * どちらも io_node の起動からの累積。増えた時刻が Pi 側の遅れの起きた時刻
+   */
+  hb_gaps_over_20ms: number
+  hb_gaps_over_50ms: number
   lidar_scans: number
   lidar_sectors_lost: number
   /**

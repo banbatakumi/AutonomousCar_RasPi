@@ -109,3 +109,16 @@ def test_compare_and_find_previous(tmp_path):
     row = next(r for r in cmp["rows"] if r["label"] == "平均ラップ [s]")
     assert row["verdict"] == "改善" and row["delta"] < 0
     assert "前回との比較" in rs.render_markdown(b, cmp)
+
+
+def test_hb_gap_edges_counts_increments_and_survives_restart():
+    """`hb_gaps_over_50ms` は io_node の起動からの累積。増えた分だけ時刻を出し、再起動で減ったら数え直す。"""
+    ns = 1_000_000_000
+    link = [{"t_capture": 1 * ns, "hb_gaps_over_50ms": 3},
+            {"t_capture": 2 * ns, "hb_gaps_over_50ms": 3},
+            {"t_capture": 3 * ns, "hb_gaps_over_50ms": 5},
+            {"t_capture": 4 * ns, "hb_gaps_over_50ms": 0},     # io_node の再起動
+            {"t_capture": 5 * ns, "hb_gaps_over_50ms": 1},
+            {"t_capture": 6 * ns}]                               # 欄が無い（古い記録の混在）
+    assert rs._hb_gap_edges(link, 0) == [3.0, 3.0, 5.0]
+    assert rs._hb_gap_edges([{"t_capture": 1}], 0) == []

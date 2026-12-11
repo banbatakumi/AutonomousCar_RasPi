@@ -123,6 +123,12 @@ METHODS = ("classic", "yolo")
 #: YOLO の推論の最短間隔 [s]。カメラは30fpsだが看板の判定に毎フレームは要らない（CPU節電）。
 #: `_CONFIRM_FRAMES` 回の連続一致で確定するので、確定まで約 0.3 秒
 _YOLO_MIN_PERIOD_S = 0.1
+#: YOLO の演算内スレッド数。**1 にする**（2026-12-11）。Pi 5 で 320×320 の v2 は 2 スレッドで
+#: 68ms・CPU 127ms/回、1 スレッドで 120ms・120ms/回（停車中・1.5GHz の実測）。2 スレッドは速いが、
+#: 走行中は CPU の取り合いで推論が 125〜230ms に伸びて間隔（0.1s）を超え、休みなく 2 コアを
+#: 取り合っていた（`surge_20261211_070411`。そのとき E-Stop のハートビートが遅れた）。
+#: 1 スレッドでも走行中の実際の頻度（推論時間で決まる、約 5〜8Hz）はほぼ変わらず、同時に使うコアが半分になる
+_YOLO_THREADS = 1
 
 #: 画面高さに対する割合 `(top, bottom)`。看板は空間に固定されているので
 #: `nav/ipm.py`の地面平面前提は使わない（地面上の物体ではないため相性が悪い、
@@ -266,7 +272,8 @@ class ArrowSignalNode:
                 clock=time.monotonic) -> None:
         self.detector = detector or ArrowSignalDetector()
         #: YOLO 方式の検出器（`raspi/core/arrow_yolo.py`）。モデルは `set_yolo_model()` で読む
-        self.yolo = yolo or YoloArrowDetector(min_period_s=_YOLO_MIN_PERIOD_S)
+        self.yolo = yolo or YoloArrowDetector(min_period_s=_YOLO_MIN_PERIOD_S,
+                                                intra_threads=_YOLO_THREADS)
         self.models_dir = Path(models_dir) if models_dir is not None else DEFAULT_MODELS_DIR
         #: GUI が選んだ方式（`"classic"`/`"yolo"`）。YOLO のモデルが読めていなければ
         #: 実際には古典CVで判定する（`active_method`）——看板を読めないまま走るより安全側

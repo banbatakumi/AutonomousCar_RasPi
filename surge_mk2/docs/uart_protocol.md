@@ -875,6 +875,12 @@ STM32: PB12 を 2kHz の制御ループでポーリングしてエッジを監�
 - **STM32 は EXTI ではなくポーリングで受ける。** EXTI はライン番号ごとに1ポートしか選べず、PB12 と前方超音波の ECHO (PA12) が同じライン 12 を使うため
 - **Pi はメインループが毎周 `kick()` を呼び、100ms 途切れたら自分で波形を止める**（スレッドだけ生きてメインループが固まる状態を検出する）。
   プロセスが死んでも波形が出続けるハードウェア PWM は使わない
+- **Pi のハートビートは C のスレッド**（`raspi/io/heartbeat_native.c`、GPIO は uAPI v2 で直接書く）で、SCHED_FIFO
+  （優先度 50、権限は surge-io の `LimitRTPRIO`）。Python のスレッドだった頃は、io_node のメインスレッドが GIL を握る間
+  （GC など）トグルが止まり、止まっている車が E-Stop に入った（2026-12-11、遅れの最大 140ms）。C 版を使えないときだけ
+  Python 版（`raspi/io/gpio.Heartbeat`）に戻る。kick の意味（100ms 途切れたら止める）はどちらも同じ。
+  実際に書いたエッジの間隔は `diag/link` の `hb_max_gap_ms`・`hb_gaps_over_20ms`・`hb_gaps_over_50ms`（io_node の起動からの累積）、
+  実時間にできたかは `hb_rt` で見る
 
 ### STM32 側の挙動
 
