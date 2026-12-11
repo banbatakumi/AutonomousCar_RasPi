@@ -19,8 +19,8 @@
 - 塞がれたら "blocked" と前の相手（`lead`）を返す。付いていく速さは呼び出し側の付いていく制御が決める
 
 格子に通れる候補が無いときだけ、`d(s)` を3次スプラインの節点の値で直接最適化する候補（QP、`_qp_cands`）を足す。
-道幅・曲率・障害物の制約をスプラインそのものに経路の点ごとに掛け、numpy だけの ADMM（OSQP と同じ分割・ρ の適応・
-解なしの証明・仕上げ）で解く。確かめは格子の候補と同じ `eval_cand`（2026-12-11）。
+道幅・曲率・障害物の制約をスプラインそのものに経路の点ごとに掛け、Goldfarb–Idnani の双対の有効制約法（厳密解・
+解なしを厳密に判定。C 版があればそれ）で解く。確かめは格子の候補と同じ `eval_cand`（2026-12-11）。
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ import numpy as np
 
 from .avoid import AvoidPlan
 from .centerline import normals
+from .native import addr as _addr, f64 as _f64, lib as _NATIVE_LIB
 from .obstacles import MOVING_MIN_SPEED, Obstacle
 from .raceline import ENV_U, RaceLine, curvature
 
@@ -62,6 +63,8 @@ _LAT_COST = 0.05
 _KEEP_BONUS = 0.05
 #: 経路の上に居るとみなす横のずれ [m]
 _ON_LINE_M = 0.05
+#: 今の速さから減速し切れるかの許し [m/s]（`_speeds` の `feasible`。C 版 `ot_speeds` へ渡す）
+_V_TOL = 0.3
 #: 元の線がすでに曲率の限界を超えている所（ヘアピン）で、**線へ戻る候補**に許す上乗せ（限界に対する割合）。
 #: 横へ出る候補には許さない（★許すと、ヘアピンの出口で横へ出て舵が足りず壁へ寄った。sim.bench --mover、相手 0.4 倍）
 _KAPPA_SLACK = 0.1
@@ -90,9 +93,8 @@ _QP_STEP = 0.25
 _QP_KAPPA = 0.92
 #: 目的関数の重み: ∫d²（線から離れない＝線はラップタイム最適）・∫(d'')²（曲率の変化）・∫(d''')²（舵の速さ）
 _QP_W = (1.0, 0.3, 0.05)
-#: 曲率の線形化（κr/(1−κr·d) を d の周りで）をやり直す回数・ADMM の反復回数
+#: 曲率の線形化（κr/(1−κr·d) を d の周りで）をやり直す回数
 _QP_SQP = 2
-_QP_ITERS = 250
 #: 障害物との当たりを QP の候補で確かめる点の間隔 [m]（スプラインなので細かく取れる。格子の点 0.2〜0.3m のままだと、
 #: 前後の点との間で取りうる横ずれの範囲（`_collide`）が入る途中の傾きのぶん大きく出て、QP が守った間隔でも落ちる）
 _QP_COLLIDE_STEP = 0.025
@@ -101,7 +103,8 @@ _QP_COLLIDE_STEP = 0.025
 _QP_ROOM_IN = 0.015
 #: QP で障害物との横の間隔に足す量 [m]（確かめの `_collide` が点の前後で取る横ずれの範囲のぶん）
 _QP_OBS_IN = 0.015
-#: これより制約を外れた QP の解は捨てる（両立しない＝その側では通れない）[m 相当]
+#: これより制約を外れた QP の解は捨てる [m 相当]。解法は厳密なので、外れるのは制約が両立しない（その側では
+#: 通れない）とき（外れ = ∞）だけ
 _QP_VIOL = 0.01
 #: 左右の組み合わせを振る障害物の数（それより先の物は空いている側）
 _QP_MAX_TRACKS = 2
@@ -342,6 +345,18 @@ def _track(o: Obstacle, s: np.ndarray, d: np.ndarray) -> Track:
     return Track(s_lo, s_hi, d_lo, d_hi, 0.0, False, o)
 
 
+_ENV_X = np.asarray(ENV_U, dtype=float)
+
+
+def _env_interp(u, fp):
+    """`np.interp(u, ENV_U, fp)` と同じ折れ線（差は丸めの 1ulp まで）。C 版（`ot_speeds`）とビット一致させるため、
+    積和を融合しない順で書く（np.interp は Mac・Pi のビルドで `slope·(u−x)+y` が融合され、1ulp ずれた）。"""
+    fp = np.asarray(fp, dtype=float)
+    j = np.clip(np.searchsorted(_ENV_X, u, side="right") - 1, 0, len(_ENV_X) - 2)
+    r = (fp[j + 1] - fp[j]) / (_ENV_X[j + 1] - _ENV_X[j]) * (u - _ENV_X[j]) + fp[j]
+    return np.where(u <= _ENV_X[0], fp[0], np.where(u >= _ENV_X[-1], fp[-1], r))
+
+
 class _Long(NamedTuple):
     """前後に出せる加速度のモデル（速度プロファイル `raceline.speed_profile` と同じ）: 横の使い具合
     u = v²|κ| ÷ 横の限界 `grip` ごとに、包絡 `env` があればその u での値、無ければ摩擦円 `a·√(1−u²)`。
@@ -359,14 +374,14 @@ class _Long(NamedTuple):
         g = self.grip if k is None else self.grip[k]
         u = v * v * np.abs(kap) / np.maximum(g, 1e-6)
         if self.env is not None:
-            return np.interp(u, ENV_U, self.env[0])
+            return _env_interp(u, self.env[0])
         return self.a_accel * np.sqrt(np.maximum(1.0 - u * u, 0.0))
 
     def dec(self, v, kap, k=None):
         g = self.grip if k is None else self.grip[k]
         u = v * v * np.abs(kap) / np.maximum(g, 1e-6)
         if self.env is not None:
-            return np.interp(u, ENV_U, self.env[1])
+            return _env_interp(u, self.env[1])
         return self.a_brake * np.sqrt(np.maximum(1.0 - u * u, 0.0))
 
 
@@ -388,10 +403,21 @@ def _speeds(kap_c, v_cap, a_lat, ds, v_now, cfg: OvertakeConfig, lon: _Long | No
     K = v.shape[1]
     # 道のり: 候補ごと (C, K-1)（`_path_ds`）でも経路の弧長 (K-1,) でもよい
     dsm = np.broadcast_to(ds, (v.shape[0], K - 1))
+    if _NATIVE is not None and K >= 2:
+        # 同じループの C 版（ビット一致）。★Python は点ごとに numpy を 10 回ほど呼び、Pi で 1 回 1.6ms・p99 4.5ms
+        v, kap_c, dsm = _f64(v), _f64(kap_c), np.ascontiguousarray(dsm, dtype=np.float64)
+        grip = np.ascontiguousarray(np.broadcast_to(lon.grip, (K,)), dtype=np.float64)
+        env = (_ENV_X, _f64(lon.env[0]), _f64(lon.env[1])) if lon.env is not None \
+            else (np.zeros(3), np.zeros(3), np.zeros(3))
+        ok = np.zeros(v.shape[0], dtype=np.uint8)
+        _NATIVE.ot_speeds(v.shape[0], K, _addr(v), _addr(kap_c), _addr(grip), _addr(dsm), int(lon.env is not None),
+                          _addr(env[0]), _addr(env[1]), _addr(env[2]), float(lon.a_accel), float(lon.a_brake),
+                          float(v_now), _V_TOL, _addr(ok))
+        return np.maximum(v, 0.05), ok.astype(bool)
     for k in range(K - 2, -1, -1):
         a = lon.dec(v[:, k + 1], kap_c[:, k + 1], k + 1)
         v[:, k] = np.minimum(v[:, k], np.sqrt(v[:, k + 1] ** 2 + 2.0 * a * dsm[:, k]))
-    ok = v[:, 0] >= v_now - 0.3
+    ok = v[:, 0] >= v_now - _V_TOL
     v[:, 0] = np.minimum(v[:, 0], max(v_now, 0.0))
     for k in range(K - 1):
         a = lon.acc(v[:, k], kap_c[:, k], k)
@@ -584,83 +610,122 @@ def _stretch(tr: Track, v_line: float, H: float, cfg: OvertakeConfig) -> Track:
     return still._replace(s_lo=tr.s_lo * k if tr.s_lo > 0.0 else tr.s_lo, s_hi=tr.s_hi * k)
 
 
-def _qp_solve(P: np.ndarray, A: np.ndarray, lo: np.ndarray, hi: np.ndarray, x0: np.ndarray,
-              iters: int = _QP_ITERS, q: np.ndarray | None = None) -> tuple[np.ndarray, float]:
-    """min ½xᵀPx + qᵀx  s.t. lo ≤ Ax ≤ hi を ADMM（OSQP と同じ分割・ρ の適応）で解く。戻り値 (x, 制約の外れの最大)。
-    解けない（制約が両立しない）ときは外れが残るので、呼び出し側が外れで捨てる。
+#: QP の解法の C 版（`nav/_native.c` の `qp_gi`）。`None` なら Python 版（テストが差し替えて両方を比べる）
+_NATIVE = _NATIVE_LIB
 
-    numpy だけ（Pi に scipy は入れない）。行列は節点の数（30〜60）の大きさなので、逆行列を作れば反復は行列と
-    ベクトルの積だけ。等式（lo = hi）の行は ρ を 1000 倍にする。★ρ を固定すると、行の大きさをそろえても
-    250 回で外れが 0.25〜0.45m 残った（自宅コースの記録から取った問題。適応すると 0）。"""
-    nrm = np.maximum(np.linalg.norm(A, axis=1), 1e-9)           # 行の大きさをそろえる（曲率の行は 1/h² の桁）
-    A = A / nrm[:, None]
-    lo, hi = lo / nrm, hi / nrm
+
+def _qp_solve(P: np.ndarray, A: np.ndarray, lo: np.ndarray, hi: np.ndarray,
+              q: np.ndarray) -> tuple[np.ndarray, float]:
+    """min ½xᵀPx + qᵀx  s.t. lo ≤ Ax ≤ hi（lo = hi の行は等式）を解く。戻り値 (x, 制約の外れの最大)。
+    制約が両立しないときは外れ = ∞。C 版（`qp_gi`）があればそれ、無ければ同じ手順の `_qp_solve_py`。"""
+    if _NATIVE is None:
+        return _qp_solve_py(P, A, lo, hi, q)
+    n, m = P.shape[0], A.shape[0]
+    x = np.zeros(n)
+    P, A, lo, hi, q = _f64(P), _f64(A), _f64(lo), _f64(hi), _f64(q)
+    viol = _NATIVE.qp_gi(n, m, _addr(P), _addr(q), _addr(A), _addr(lo), _addr(hi), _addr(x))
+    return x, float(viol)
+
+
+def _qp_solve_py(P: np.ndarray, A: np.ndarray, lo: np.ndarray, hi: np.ndarray,
+                 q: np.ndarray) -> tuple[np.ndarray, float]:
+    """Goldfarb–Idnani の双対の有効制約法（Goldfarb & Idnani 1983、quadprog の算法）。C の `qp_gi` と同じ手順。
+
+    制約なしの最適 x = −P⁻¹q から始め、いちばん破っている制約（等式が先）を足し、双対の可行（乗数 ≥ 0）を保つよう
+    要らない制約を外す。有限回で厳密な最適解に着き、足せない（主の向き z = 0 かつ外せる制約が無い）ときは制約が
+    両立しない。J = L⁻ᵀQ（P = LLᵀ）と上三角 R を Givens 回転で更新する。行は大きさを 1 にそろえてから扱う。
+    ★前は ADMM（OSQP の分割・ρ の適応・仕上げ）だった。自宅コース・他車の記録の問題のほぼ全部で反復の上限まで
+    回り、Pi で 1 回 10〜55ms（C にしても 2〜4ms）。解の有無を 402 問中 77 問で誤り（解けるのを捨てた 73・制約を
+    数 mm 破った解を採った 4）、制約を破るぶん目的関数も違っていた。こちらは LP の判定と全問一致・KKT 残差 1e-11。"""
+    tol = 1e-9
+    n, m = P.shape[0], A.shape[0]
+    nrm = np.maximum(np.linalg.norm(A, axis=1), 1e-9)          # 行の大きさをそろえる（曲率の行は 1/h² の桁）
+    A, lo, hi = A / nrm[:, None], lo / nrm, hi / nrm
     eq = hi - lo < 1e-9
-    sigma, alpha = 1e-6, 1.6
-    n = P.shape[0]
-    eye = sigma * np.eye(n)
-
-    q = np.zeros(n) if q is None else q
-
-    def _factor(r):
-        rho = np.where(eq, 1e3 * r, r)
-        Ki = np.linalg.inv(P + eye + A.T @ (rho[:, None] * A))
-        return rho, sigma * Ki, Ki @ A.T, Ki @ q
-
-    rs = 0.1
-    rho, sKi, KA, qK = _factor(rs)
-    x = x0.copy()
-    z = np.clip(A @ x, lo, hi)
-    y = np.zeros(len(lo))
-    y_prev = y.copy()
-    for it in range(iters):
-        xt = sKi @ x + KA @ (rho * z - y) - qK
-        zt = A @ xt
-        x = alpha * xt + (1.0 - alpha) * x
-        zr = alpha * zt + (1.0 - alpha) * z
-        zn = np.clip(zr + y / rho, lo, hi)
-        y = y + rho * (zr - zn)
-        z = zn
-        if it % 25 == 24:
-            Ax, Px, Aty = A @ x, P @ x + q, A.T @ y
-            rp = float(np.abs(Ax - z).max())
-            rd = float(np.abs(Px + Aty).max())
-            if rp < 1e-5 and rd < 1e-5:
-                break
-            # 解なしの証明（OSQP、Stellato ら 2020 §3.4）: 双対変数の差 δy が Aᵀδy ≈ 0 かつ
-            # hiᵀmax(δy,0) + loᵀmin(δy,0) < 0 なら制約は両立しない。付いていく間は毎周期解けない問題を解くので、ここで止める
-            dy = y - y_prev
-            ndy = float(np.abs(dy).max())
-            if ndy > 1e-9 and float(np.abs(A.T @ dy).max()) <= 1e-4 * ndy \
-                    and float(hi @ np.maximum(dy, 0.0) + lo @ np.minimum(dy, 0.0)) < -1e-4 * ndy:
+    try:
+        L = np.linalg.cholesky(P)
+    except np.linalg.LinAlgError:
+        return np.zeros(n), math.inf
+    J = np.linalg.inv(L).T.copy()
+    x = -np.linalg.solve(P, q)
+    R = np.zeros((n, n))
+    act: list[int] = []                                         # 効いている制約（k < m は下限、m + k は上限）
+    u: list[float] = []                                         # その乗数
+    isact = np.zeros(2 * m, bool)
+    for _ in range(10 * (m + n) + 100):
+        Ax = A @ x
+        sp = 0.0
+        todo = np.nonzero(eq & ~isact[:m])[0]
+        if todo.size:                                           # 等式を先に足す
+            p = int(todo[0])
+            sp = float(Ax[p] - lo[p])
+        else:                                                   # いちばん破っている不等式（同じなら行の若い方・下限が先）
+            sl = np.where(eq | isact[:m], np.inf, Ax - lo)
+            sh = np.where(eq | isact[m:], np.inf, hi - Ax)
+            both = np.stack([sl, sh], axis=1).ravel()
+            j = int(np.argmin(both))
+            if both[j] >= -tol:                                 # 全部守れた = 最適
+                return x, float(np.max(np.abs(Ax - np.clip(Ax, lo, hi)) * nrm))
+            p = j // 2 + (m if j % 2 else 0)
+        row = p if p < m else p - m
+        sgn, b = (1.0, lo[row]) if p < m else (-1.0, -hi[row])
+        if eq[row] and sp > 0.0:                                # 等式は破れの向きに合わせる
+            sgn, b = -1.0, -lo[row]
+        npv = sgn * A[row]
+        up = 0.0
+        while True:
+            s = float(npv @ x - b)
+            na = len(act)
+            d = J.T @ npv
+            z = J[:, na:] @ d[na:]                              # 主の向き
+            r = np.zeros(na)                                    # 双対の向き r = R⁻¹d₁
+            for i in range(na - 1, -1, -1):
+                r[i] = (d[i] - R[i, i + 1:na] @ r[i + 1:]) / R[i, i]
+            t1, kd = math.inf, -1                               # 外す制約までの歩幅（等式は外さない）
+            for j in range(na):
+                if not eq[act[j] % m] and r[j] > tol and u[j] / r[j] < t1:
+                    t1, kd = u[j] / r[j], j
+            zn, zz = float(z @ npv), float(z @ z)
+            t2 = math.inf if (zz <= 1e-24 or zn <= 1e-14) else max(-s / zn, 0.0)   # p を満たすまでの歩幅
+            t = min(t1, t2)
+            if not math.isfinite(t):                            # 両立しない
                 return x, math.inf
-            y_prev = y.copy()
-            f = math.sqrt((rp / max(float(np.abs(Ax).max()), float(np.abs(z).max()), 1e-9))
-                          / max(rd / max(float(np.abs(Px).max()), float(np.abs(Aty).max()), 1e-9), 1e-12))
-            if f > 5.0 or f < 0.2:
-                rs = min(max(rs * f, 1e-6), 1e6)
-                rho, sKi, KA, qK = _factor(rs)
-    Ax = A @ x
-    viol = float(np.max(np.abs(Ax - np.clip(Ax, lo, hi)) * nrm))
-    # 仕上げ（OSQP の polish）: 効いている制約（双対変数の符号）だけを等式にした QP を厳密に解き、全部の制約を
-    # 守れていればそれを使う。★ADMM だけでは 250 回で外れが 1〜7cm 残り、通れる候補を捨てていた（2000 回で 0）
-    act_lo, act_hi = (y < -1e-7) | eq, (y > 1e-7) | eq
-    act = act_lo | act_hi
-    if act.any():
-        Aa = A[act]
-        ba = np.where(act_lo[act] & ~act_hi[act], lo[act], hi[act])
-        m = int(act.sum())
-        Kkt = np.block([[P + 1e-9 * np.eye(n), Aa.T], [Aa, -1e-9 * np.eye(m)]])
-        try:
-            xp = np.linalg.solve(Kkt, np.concatenate([-q, ba]))[:n]
-        except np.linalg.LinAlgError:
-            xp = None
-        if xp is not None:
-            Axp = A @ xp
-            vp = float(np.max(np.abs(Axp - np.clip(Axp, lo, hi)) * nrm))
-            if vp < viol:
-                return xp, vp
-    return x, viol
+            if math.isfinite(t2):
+                x = x + t * z
+            for j in range(na):
+                u[j] -= t * r[j]
+            up += t
+            if t2 <= t1:                                        # p を足す: d の na+1 番目より下を消す
+                for j in range(n - 1, na, -1):
+                    if d[j] == 0.0:
+                        continue
+                    h = math.hypot(d[j - 1], d[j])
+                    c, sn = d[j - 1] / h, d[j] / h
+                    d[j - 1], d[j] = h, 0.0
+                    a, bb = J[:, j - 1].copy(), J[:, j].copy()
+                    J[:, j - 1], J[:, j] = c * a + sn * bb, -sn * a + c * bb
+                R[:na + 1, na] = d[:na + 1]
+                act.append(p)
+                u.append(up)
+                isact[p] = True
+                break
+            isact[act[kd]] = False                              # kd を外す: R を詰め、上三角へ戻す
+            del act[kd], u[kd]
+            R[:, kd:na - 1] = R[:, kd + 1:na]
+            R[:, na - 1] = 0.0
+            na -= 1
+            for j in range(kd, na):
+                a, bb = R[j, j], R[j + 1, j]
+                if bb == 0.0:
+                    continue
+                h = math.hypot(a, bb)
+                c, sn = a / h, bb / h
+                ra, rb = R[j, j:na].copy(), R[j + 1, j:na].copy()
+                R[j, j:na], R[j + 1, j:na] = c * ra + sn * rb, -sn * ra + c * rb
+                R[j + 1, j] = 0.0
+                a, bb = J[:, j].copy(), J[:, j + 1].copy()
+                J[:, j], J[:, j + 1] = c * a + sn * bb, -sn * a + c * bb
+    return x, math.inf
 
 
 def _spline_basis(xs: np.ndarray, xe: np.ndarray):
@@ -773,7 +838,7 @@ def _qp_cands(xq: np.ndarray, xe: np.ndarray, kre: np.ndarray, hie: np.ndarray, 
     # 道幅で守る。★入れないと、QP の解は道幅の境目に張り付くので、車体外形の確かめ（`_overtake_ok`）で落ちた
     Vf, of = V + cfg.front * V1, o0 + cfg.front * v1 * d1
     Vr, orr = V - cfg.rear * V1, o0 - cfg.rear * v1 * d1
-    big = 10.0                                                  # ±∞ の代わり（ADMM の clip 用）
+    big = 10.0                                                  # ±∞ の代わり（効かない側の境界）
     out: list[Cand] = []
     n_free = min(len(rel), _QP_MAX_TRACKS)
     for combo in range(1 << n_free):
@@ -804,7 +869,7 @@ def _qp_cands(xq: np.ndarray, xe: np.ndarray, kre: np.ndarray, hie: np.ndarray, 
             A = np.vstack([V, Vf, Vr, C, G, Eq])
             lo = np.concatenate([loe - o0, loe - of, loe - orr, -k_lim - c0, g_lo, eq_v])
             hi = np.concatenate([hie - o0, hie - of, hie - orr, k_lim - c0, g_hi, eq_v])
-            sol, viol = _qp_solve(P, A, lo, hi, ys, q=q)
+            sol, viol = _qp_solve(P, A, lo, hi, q)
             if viol > _QP_VIOL:
                 sol = None
                 break
@@ -1025,7 +1090,7 @@ def _qp_grid(x: np.ndarray, s_full: np.ndarray, full: np.ndarray, path: RaceLine
     rl_all, rr_all = room[0][full] - _QP_ROOM_IN, room[1][full] - _QP_ROOM_IN
 
     def _lim(xc):
-        # 下限は線の上（0）。確かめは 0.005 まで許すので、ADMM の誤差で境目に落ちない
+        # 下限は線の上（0）。確かめは 0.005 まで許すので、解が境目に張り付いても落ちない
         return (np.maximum(np.interp(xc, s_full, rl_all), max(d0, 0.0) * fade),
                 -np.maximum(np.interp(xc, s_full, rr_all), max(-d0, 0.0) * fade))
 
@@ -1044,7 +1109,12 @@ def build(path: RaceLine, index: int, cand: Cand, s_cum: np.ndarray, obstacle: O
     back = 10
     span = int(math.ceil(s_end / max(L / n, 1e-3))) + 2
     idx = (index - back + np.arange(back + span)) % n
-    x = (s_cum[idx] - cand.s0 + 0.5 * L) % L - 0.5 * L
+    # 車からの弧長。先頭（車の後ろ）だけ ±L/2 で決め、あとは点の間の長さを足していく（`plan` の `s_full` と同じ）。
+    # ★全部を ±L/2 で折り返していた頃は、周長の半分より先まで続く候補（QP の候補は終わりの小さな残りのぶん長い）で
+    #   先の点を車の後ろと取り違え、そこで経路が折れて曲率の確かめで落ちた（周 15m の自宅コースで障害物の手前で
+    #   "blocked" になり、止まり切れずに当たった）
+    x = ((s_cum[idx[0]] - cand.s0 + 0.5 * L) % L - 0.5 * L
+         + np.concatenate([[0.0], np.cumsum(np.diff(s_cum[idx]) % L)]))
     d, _, _ = _shapes(np.array([cand[:8]], dtype=float), [cand.knots], np.maximum(x, 0.0))
     d = d[0]
     # ★ 車の後ろは今の向き（d'）のまま `BACK_TANGENT_M` だけ延ばす（その先は一定）。後ろを一定の d0 にすると、向きが

@@ -1255,3 +1255,263 @@ void s2s_assoc(int64_t nq, const double *qx, const double *qy, const double *px,
         best_d[i] = bd;
     }
 }
+
+/* ── 追い抜きの QP の部品（Cholesky・制約の外れ） ── */
+
+static int qp_chol(int64_t n, double *M)          /* M = L Lᵀ（下三角に上書き）。0 = 成功 */
+{
+    for (int64_t j = 0; j < n; j++) {
+        double s = M[j * n + j];
+        for (int64_t k = 0; k < j; k++) s -= M[j * n + k] * M[j * n + k];
+        if (!(s > 0.0)) return 1;
+        double d = sqrt(s);
+        M[j * n + j] = d;
+        for (int64_t i = j + 1; i < n; i++) {
+            double t = M[i * n + j];
+            for (int64_t k = 0; k < j; k++) t -= M[i * n + k] * M[j * n + k];
+            M[i * n + j] = t / d;
+        }
+    }
+    return 0;
+}
+
+static void qp_chol_solve(int64_t n, const double *L, double *b)   /* b ← (L Lᵀ)⁻¹ b */
+{
+    for (int64_t i = 0; i < n; i++) {
+        double s = b[i];
+        for (int64_t k = 0; k < i; k++) s -= L[i * n + k] * b[k];
+        b[i] = s / L[i * n + i];
+    }
+    for (int64_t i = n - 1; i >= 0; i--) {
+        double s = b[i];
+        for (int64_t k = i + 1; k < n; k++) s -= L[k * n + i] * b[k];
+        b[i] = s / L[i * n + i];
+    }
+}
+
+static double qp_viol(int64_t n, int64_t m, const double *A, const double *lo, const double *hi,
+                      const double *nrm, const double *x)
+{
+    double v = 0.0;
+    for (int64_t r = 0; r < m; r++) {
+        double ax = 0.0;
+        for (int64_t i = 0; i < n; i++) ax += A[r * n + i] * x[i];
+        double c = ax < lo[r] ? lo[r] : (ax > hi[r] ? hi[r] : ax);
+        double e = fabs(ax - c) * nrm[r];
+        if (e > v) v = e;
+    }
+    return v;
+}
+
+/* ── 追い抜きの QP: Goldfarb–Idnani の双対の有効制約法（`overtake._qp_solve_py` の C 版） ──
+ *
+ * min ½xᵀPx + qᵀx  s.t. lo ≤ Ax ≤ hi（lo = hi の行は等式）を厳密に解く（Goldfarb & Idnani 1983、quadprog の算法）。
+ * 制約なしの最適 x = −P⁻¹q から始め、いちばん破っている制約を足し、双対の可行（乗数 ≥ 0）を保つよう要らない
+ * 制約を外す。有限回で最適解に着き、足せない（z = 0 かつ外せる制約が無い）ときは制約が両立しない。
+ * J = L⁻ᵀQ（P = LLᵀ）と上三角 R を Givens 回転で更新する。行は大きさを 1 にそろえてから扱う。
+ * x に解が返る。戻り値は制約の外れの最大（元の尺度）。両立しない・回数切れは INFINITY。
+ * ★前の ADMM は記録の問題のほぼ全部で 250 回の上限まで回り（C で 1 回 1〜4ms）、答えは仕上げの KKT で出ていた。
+ *   効く制約を直接探すこの方法なら反復は効く制約の数の程度（Mac で 1 回 0.05〜0.1ms）。 */
+
+static void gi_rot(double *a, double *b, double c, double s, int64_t len, int64_t stride)
+{
+    for (int64_t i = 0; i < len; i++) {
+        double u = a[i * stride], v = b[i * stride];
+        a[i * stride] = c * u + s * v;
+        b[i * stride] = -s * u + c * v;
+    }
+}
+
+double qp_gi(int64_t n, int64_t m, const double *P, const double *q, const double *A_in,
+             const double *lo_in, const double *hi_in, double *x)
+{
+    const double tol = 1e-9;
+    size_t sz = sizeof(double);
+    double *A = malloc(sz * (size_t)(m * n)), *lo = malloc(sz * (size_t)m), *hi = malloc(sz * (size_t)m);
+    double *nrm = malloc(sz * (size_t)m), *Ax = malloc(sz * (size_t)m);
+    double *J = malloc(sz * (size_t)(n * n)), *R = calloc((size_t)(n * n), sz), *L = malloc(sz * (size_t)(n * n));
+    double *d = malloc(sz * (size_t)n), *z = malloc(sz * (size_t)n), *r = malloc(sz * (size_t)n);
+    double *u = malloc(sz * (size_t)(n + 1)), *np_ = malloc(sz * (size_t)n);
+    int64_t *act = malloc(sizeof(int64_t) * (size_t)(n + 1));
+    uint8_t *eq = malloc((size_t)m), *isact = calloc((size_t)(2 * m), 1);
+    double viol = INFINITY;
+    int64_t nact = 0;
+    for (int64_t k = 0; k < m; k++) {                 /* 行の大きさをそろえる */
+        double s = 0.0;
+        for (int64_t i = 0; i < n; i++) s += A_in[k * n + i] * A_in[k * n + i];
+        double nr = sqrt(s);
+        if (nr < 1e-9) nr = 1e-9;
+        nrm[k] = nr;
+        for (int64_t i = 0; i < n; i++) A[k * n + i] = A_in[k * n + i] / nr;
+        lo[k] = lo_in[k] / nr;
+        hi[k] = hi_in[k] / nr;
+        eq[k] = (hi[k] - lo[k]) < 1e-9;
+    }
+    /* P = LLᵀ、J = L⁻ᵀ（L⁻¹ を作って転置）、x = −P⁻¹q */
+    for (int64_t i = 0; i < n * n; i++) L[i] = P[i];
+    if (qp_chol(n, L)) goto out;
+    for (int64_t c = 0; c < n; c++) {                 /* L⁻¹ の列 c を前進代入で → J の行 c */
+        for (int64_t i = 0; i < n; i++) {
+            double s = (i == c) ? 1.0 : 0.0;
+            for (int64_t k = c; k < i; k++) s -= L[i * n + k] * J[c * n + k];
+            J[c * n + i] = (i < c) ? 0.0 : s / L[i * n + i];
+        }
+    }
+    /* J[c*n+i] = (L⁻¹)[i][c] なので J は行優先で L⁻ᵀ（J[c][i] = L⁻¹[i][c]）。列 j は J[·*n + j] */
+    for (int64_t i = 0; i < n; i++) x[i] = -q[i];
+    qp_chol_solve(n, L, x);
+
+    int64_t guard = 10 * (m + n) + 100;
+    for (int64_t pass = 0;; pass++) {
+        if (pass > guard) goto out;
+        /* 1. 足す制約を選ぶ: 等式を先に、次にいちばん破っている不等式 */
+        for (int64_t k = 0; k < m; k++) {
+            double s = 0.0;
+            for (int64_t i = 0; i < n; i++) s += A[k * n + i] * x[i];
+            Ax[k] = s;
+        }
+        int64_t p = -1;
+        double sp = 0.0, worst = -tol;
+        for (int64_t k = 0; k < m && p < 0; k++)
+            if (eq[k] && !isact[k]) { p = k; sp = Ax[k] - lo[k]; }
+        if (p < 0) {
+            for (int64_t k = 0; k < m; k++) {
+                if (eq[k]) continue;
+                double sl = Ax[k] - lo[k], sh = hi[k] - Ax[k];
+                if (!isact[k] && sl < worst) { worst = sl; p = k; }
+                if (!isact[m + k] && sh < worst) { worst = sh; p = m + k; }
+            }
+            if (p < 0) break;                          /* 全部守れた = 最適 */
+        }
+        /* 制約 p の法線と右辺（nᵀx ≥ b の形）。等式は今の破れの向きに合わせて符号を選ぶ */
+        int64_t row = p < m ? p : p - m;
+        double sgn = p < m ? 1.0 : -1.0, b = p < m ? lo[row] : -hi[row];
+        if (eq[row] && sp > 0.0) { sgn = -1.0; b = -lo[row]; }
+        for (int64_t i = 0; i < n; i++) np_[i] = sgn * A[row * n + i];
+        double up = 0.0;
+        for (;;) {
+            double s = -b;
+            for (int64_t i = 0; i < n; i++) s += np_[i] * x[i];
+            /* 2a. d = Jᵀn、z = J₂d₂（主の向き）、r = R⁻¹d₁（双対の向き） */
+            for (int64_t j = 0; j < n; j++) {
+                double t = 0.0;
+                for (int64_t i = 0; i < n; i++) t += J[i * n + j] * np_[i];
+                d[j] = t;
+            }
+            for (int64_t i = 0; i < n; i++) {
+                double t = 0.0;
+                for (int64_t j = nact; j < n; j++) t += J[i * n + j] * d[j];
+                z[i] = t;
+            }
+            for (int64_t i = nact - 1; i >= 0; i--) {
+                double t = d[i];
+                for (int64_t j = i + 1; j < nact; j++) t -= R[i * n + j] * r[j];
+                r[i] = t / R[i * n + i];
+            }
+            /* 2b. 外す制約までの歩幅 t1（等式は外さない） */
+            double t1 = INFINITY;
+            int64_t kd = -1;
+            for (int64_t j = 0; j < nact; j++) {
+                int64_t rj = act[j] < m ? act[j] : act[j] - m;
+                if (eq[rj] || r[j] <= tol) continue;
+                double t = u[j] / r[j];
+                if (t < t1) { t1 = t; kd = j; }
+            }
+            /* 2c. 制約 p を満たすまでの歩幅 t2 */
+            double zn = 0.0, zz = 0.0;
+            for (int64_t i = 0; i < n; i++) { zn += z[i] * np_[i]; zz += z[i] * z[i]; }
+            double t2 = (zz <= 1e-24 || zn <= 1e-14) ? INFINITY : -s / zn;
+            if (t2 < 0.0) t2 = 0.0;
+            double t = t1 < t2 ? t1 : t2;
+            if (!isfinite(t)) goto out;                /* 両立しない */
+            if (isfinite(t2)) for (int64_t i = 0; i < n; i++) x[i] += t * z[i];
+            for (int64_t j = 0; j < nact; j++) u[j] -= t * r[j];
+            up += t;
+            if (t2 <= t1) {
+                /* 制約 p を足す: d の nact+1 番目より下を Givens で消し、J の列を同じに回す */
+                for (int64_t j = n - 1; j > nact; j--) {
+                    if (d[j] == 0.0) continue;
+                    double h = hypot(d[j - 1], d[j]), c = d[j - 1] / h, sn = d[j] / h;
+                    d[j - 1] = h;
+                    d[j] = 0.0;
+                    gi_rot(J + (j - 1), J + j, c, sn, n, n);
+                }
+                for (int64_t i = 0; i <= nact; i++) R[i * n + nact] = d[i];
+                act[nact] = p;
+                u[nact] = up;
+                isact[p] = 1;
+                nact++;
+                break;
+            }
+            /* 制約 kd を外す: R の列を詰め、上ヘッセンベルクを Givens で上三角へ戻す */
+            isact[act[kd]] = 0;
+            for (int64_t j = kd; j < nact - 1; j++) {
+                act[j] = act[j + 1];
+                u[j] = u[j + 1];
+                for (int64_t i = 0; i < n; i++) R[i * n + j] = R[i * n + j + 1];
+            }
+            for (int64_t i = 0; i < n; i++) R[i * n + nact - 1] = 0.0;
+            nact--;
+            for (int64_t j = kd; j < nact; j++) {
+                double a = R[j * n + j], bb = R[(j + 1) * n + j];
+                if (bb == 0.0) continue;
+                double h = hypot(a, bb), c = a / h, sn = bb / h;
+                gi_rot(R + j * n + j, R + (j + 1) * n + j, c, sn, nact - j, 1);
+                R[(j + 1) * n + j] = 0.0;
+                gi_rot(J + j, J + j + 1, c, sn, n, n);
+            }
+        }
+    }
+    viol = qp_viol(n, m, A, lo, hi, nrm, x);
+out:
+    free(A); free(lo); free(hi); free(nrm); free(Ax); free(J); free(R); free(L); free(d); free(z); free(r);
+    free(u); free(np_); free(act); free(eq); free(isact);
+    return viol;
+}
+
+/* ── 追い抜きの候補の速度（`overtake._speeds` の後ろ向き・前向きのループ） ──
+ *
+ * v (C×K) は曲率で決まる上限を入れて渡し、書き換わる。kap (C×K)・ds (C×(K−1)) は候補ごと、grip (K) は点ごと。
+ * 加減速の上限は env（`ENV_U` の 3 点で acc[3]・dec[3]、`_env_interp`）か、摩擦円（a·√(1−u²)）。
+ * ok[c] = 今の速度から減速し切れるか。Python 版とビット一致（`raspi/tests/test_native.py`）。 */
+
+static inline double np_min(double a, double b) { return (a <= b || isnan(a)) ? a : b; }
+
+/* `overtake._env_interp`（`ENV_U` の 3 点の折れ線。端の外は端の値） */
+static double env_interp3(double x, const double *xp, const double *fp)
+{
+    int j = 0;
+    while (j < 1 && x >= xp[j + 1]) j++;
+    double r = (fp[j + 1] - fp[j]) / (xp[j + 1] - xp[j]) * (x - xp[j]) + fp[j];
+    return x <= xp[0] ? fp[0] : (x >= xp[2] ? fp[2] : r);
+}
+
+static inline double ot_lim(double v, double kap, double g, int use_env, const double *env_u,
+                            const double *fp, double a)
+{
+    double u = v * v * fabs(kap) / (g > 1e-6 ? g : 1e-6);
+    if (use_env) return env_interp3(u, env_u, fp);
+    double r = 1.0 - u * u;
+    return a * sqrt(r > 0.0 ? r : 0.0);
+}
+
+void ot_speeds(int64_t C, int64_t K, double *v, const double *kap, const double *grip, const double *ds,
+               int use_env, const double *env_u, const double *env_acc, const double *env_dec,
+               double a_accel, double a_brake, double v_now, double v_tol, uint8_t *ok)
+{
+    double v0 = v_now > 0.0 ? v_now : 0.0;
+    for (int64_t c = 0; c < C; c++) {
+        double *vc = v + c * K;
+        const double *kc = kap + c * K, *dc = ds + c * (K - 1);
+        for (int64_t k = K - 2; k >= 0; k--) {
+            double a = ot_lim(vc[k + 1], kc[k + 1], grip[k + 1], use_env, env_u, env_dec, a_brake);
+            vc[k] = np_min(vc[k], sqrt(vc[k + 1] * vc[k + 1] + 2.0 * a * dc[k]));
+        }
+        ok[c] = vc[0] >= v_now - v_tol;
+        vc[0] = np_min(vc[0], v0);
+        for (int64_t k = 0; k < K - 1; k++) {
+            double a = ot_lim(vc[k], kc[k], grip[k], use_env, env_u, env_acc, a_accel);
+            vc[k + 1] = np_min(vc[k + 1], sqrt(vc[k] * vc[k] + 2.0 * a * dc[k]));
+        }
+    }
+}

@@ -60,6 +60,8 @@ def _load():
         "hy_successors": (None, [dbl, dbl, dbl, i64, ptr, dbl, i64, ptr, ptr, i64, i64,
                                  dbl, dbl, dbl, i64, ptr, ptr, ctypes.c_float, ptr, ptr, ptr, ptr]),
         "refine_kappa": (None, [i64, ptr, dbl, ptr, ptr, ptr]),
+        "qp_gi": (dbl, [i64, i64, ptr, ptr, ptr, ptr, ptr, ptr]),
+        "ot_speeds": (None, [i64, i64, ptr, ptr, ptr, ptr, ctypes.c_int, ptr, ptr, ptr, dbl, dbl, dbl, dbl, ptr]),
         "refine_eval": (ctypes.c_int, [i64, ptr, ptr, ptr, ptr, ptr, i64, i64, dbl, dbl, dbl,
                                        ptr, i64, i64, dbl, dbl, dbl,
                                        i64, ptr, ptr, ctypes.c_float, dbl,

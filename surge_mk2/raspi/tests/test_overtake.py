@@ -10,7 +10,7 @@
 - 後ろの車は数えない。もう並んでいる車は、今より近づかなければ塞がない
 - 横へずれた途中から引き直しても、前の計画の上に居れば形が連続する
 - 計算時間（Mac で数 ms）
-- 格子で通れないときの QP の候補: スプラインの線形式と評価の一致・ADMM・壁に沿って戻る形（`TestQp`）
+- 格子で通れないときの QP の候補: スプラインの線形式と評価の一致・QP の解法（KKT・C 版との一致）・壁に沿って戻る形（`TestQp`）
 """
 
 import math
@@ -191,6 +191,21 @@ class TestBuild(unittest.TestCase):
         k_cand = 1.0 / R / (1.0 - 0.2 / R) + float(np.abs(dd).max())
         self.assertLess(float(np.abs(pl.path.kappa[near]).max()), 1.5 * k_cand)
 
+    def test_long_candidate_past_half_the_lap_does_not_fold(self):
+        """★候補が周長の半分より先まで続いても、先の点を「車の後ろ」と取り違えない。x を ±L/2 で折り返して出して
+        いた頃は、半分より先の点に車の後ろの横ずれが入り、その先で 0 へ跳ねて曲率が限界の 2.5〜4.7 倍になった
+        （QP の候補は終わりの小さな残りのぶん長く、周 15m の自宅コースで「曲率 465%」→ 間に合わず障害物に当たった）。"""
+        path = _ring()
+        seg = np.hypot(*np.diff(np.vstack([path.xy, path.xy[:1]]), axis=0).T)
+        s_cum = np.concatenate([[0.0], np.cumsum(seg[:-1])])
+        cand = ot.Cand(0.0, 0.1, 0.05, 0.0, 0.25, 2.0, 13.0, 5.0)    # 終わりは 18m 先（周 31.4m の半分より先）
+        pl = ot.build(path, 0, cand, s_cum, None)
+        ahead = slice(0, 200)                                         # 車から 20m 先まで（後ろの点は確かめに使わない）
+        off = np.hypot(*(pl.path.xy - path.xy).T)[ahead]
+        self.assertLess(float(np.abs(np.diff(off)).max()), 0.02)      # 入る 5 次式の傾き（約 0.12）ぶんまで
+        self.assertLess(float(np.abs(pl.path.kappa[ahead]).max()), 2.0 / R)
+        self.assertGreater(float(off[150]), 0.05)                     # 15m 先はまだ戻っている途中                     # 15m 先はまだ戻っている途中
+
 
 class TestClosingRate(unittest.TestCase):
     """`plan_static`: その瞬間の障害物の位置と、経路に沿って進む速さ（車間の変化率）だけで引く。"""
@@ -263,6 +278,30 @@ class TestLongitudinalModel(unittest.TestCase):
         self.assertAlmostEqual(float(lon.dec(np.array([1.0]), np.array([1.0]))[0]), 2.3, places=6)
         self.assertAlmostEqual(float(lon.acc(np.array([2.0]), np.array([0.0]))[0]), 3.0)
 
+    @unittest.skipIf(ot._NATIVE_LIB is None, "C 版が組めない環境")
+    def test_native_speeds_bit_exact(self):
+        """候補の速度の C 版（`ot_speeds`）は Python 版とビット一致する（包絡・摩擦円・道のりの形の全部）。"""
+        rng = np.random.default_rng(3)
+        cfg = _cfg()
+        for env in (None, ((3.0, 2.0, 1.0), (2.6, 2.0, 0.8)), ((2.0, 2.0, 2.0), (1.0, 1.0, 0.0))):
+            for per_cand in (False, True):
+                C, K = 17, 31
+                kap = rng.normal(0.0, 0.6, (C, K))
+                kap[0, 5] = 0.0
+                v_cap = rng.uniform(0.5, 4.0, K)
+                a_lat = rng.uniform(2.0, 5.0, K)
+                ds = rng.uniform(0.1, 0.3, (C, K - 1)) if per_cand else rng.uniform(0.1, 0.3, K - 1)
+                lon = ot._Long(rng.uniform(1.0, 5.0, K), 3.0, 2.5, env)
+                for v_now in (0.0, 1.7, 9.0):
+                    vc, okc = ot._speeds(kap, v_cap, a_lat, ds, v_now, cfg, lon)
+                    saved, ot._NATIVE = ot._NATIVE, None
+                    try:
+                        vp, okp = ot._speeds(kap, v_cap, a_lat, ds, v_now, cfg, lon)
+                    finally:
+                        ot._NATIVE = saved
+                    self.assertTrue(np.array_equal(vc, vp))
+                    self.assertTrue(np.array_equal(okc, okp))
+
 
 class TestRecordState(unittest.TestCase):
     """`Slam2dRaceLine._record_state`: 追い抜きの判定とアンダーステアの学習を `AutoState` に載せる（記録用）。"""
@@ -325,16 +364,61 @@ class TestQp(unittest.TestCase):
         np.testing.assert_allclose(V1 @ ys + v1 * s0, d1, atol=1e-9)
         np.testing.assert_allclose(V2 @ ys + v2 * s0, d2, atol=1e-8)
 
-    def test_admm_solves_and_detects_infeasible(self):
+    def _qp_cases(self, count):
+        rng = np.random.default_rng(1)
+        for k in range(count):
+            n, m = int(rng.integers(3, 12)), int(rng.integers(2, 25))
+            L = rng.normal(size=(n, n))
+            P = L @ L.T * 0.1 + np.eye(n) * 0.01
+            q = rng.normal(size=n)
+            A = rng.normal(size=(m, n))
+            c = rng.normal(size=m)
+            lo, hi = c - rng.uniform(0.0, 1.0, m), c + rng.uniform(0.0, 1.0, m)
+            if k % 4 == 0:
+                lo[0] = hi[0] = c[0]                                  # 等式の行も混ぜる
+            yield P, q, A, lo, hi
+
+    def test_qp_solves_and_detects_infeasible(self):
         P = np.eye(2)
         q = np.array([-1.0, -1.0])
         A = np.array([[1.0, 1.0], [1.0, 0.0]])
-        x, viol = ot._qp_solve(P, A, np.array([-10.0, -10.0]), np.array([1.0, 10.0]), np.zeros(2), q=q)
-        np.testing.assert_allclose(x, [0.5, 0.5], atol=1e-4)          # x1 + x2 ≤ 1 が効く
-        self.assertLess(viol, 1e-6)
-        A2 = np.array([[1.0, 0.0], [1.0, 0.0]])                       # x1 ≥ 1 と x1 ≤ −1 は両立しない
-        _, viol2 = ot._qp_solve(P, A2, np.array([1.0, -10.0]), np.array([10.0, -1.0]), np.zeros(2), q=q)
-        self.assertGreater(viol2, 0.01)
+        for solve in (ot._qp_solve, ot._qp_solve_py):
+            x, viol = solve(P, A, np.array([-10.0, -10.0]), np.array([1.0, 10.0]), q)
+            np.testing.assert_allclose(x, [0.5, 0.5], atol=1e-12)     # x1 + x2 ≤ 1 が効く
+            self.assertLess(viol, 1e-12)
+            A2 = np.array([[1.0, 0.0], [1.0, 0.0]])                   # x1 ≥ 1 と x1 ≤ −1 は両立しない
+            _, viol2 = solve(P, A2, np.array([1.0, -10.0]), np.array([10.0, -1.0]), q)
+            self.assertEqual(viol2, math.inf)
+
+    def test_qp_solution_satisfies_kkt(self):
+        """解けた問題の解は KKT 条件（制約を守る・Px + q = Aᵀλ・効く側の乗数の符号）を満たす = 厳密な最適解。"""
+        solved = 0
+        for P, q, A, lo, hi in self._qp_cases(200):
+            x, viol = ot._qp_solve_py(P, A, lo, hi, q)
+            if viol == math.inf:
+                continue
+            solved += 1
+            self.assertLess(viol, 1e-9)
+            nrm = np.linalg.norm(A, axis=1)
+            Ax = A @ x
+            on_lo, on_hi = (Ax - lo) / nrm < 1e-8, (hi - Ax) / nrm < 1e-8
+            act = on_lo | on_hi
+            lam = np.linalg.lstsq(A[act].T, P @ x + q, rcond=None)[0] if act.any() else np.zeros(0)
+            np.testing.assert_allclose(A[act].T @ lam if act.any() else 0.0, P @ x + q, atol=1e-8)
+            free = ~(on_lo & on_hi)[act]                              # 等式（両側）は符号を問わない
+            self.assertTrue(np.all(lam[free & on_lo[act]] >= -1e-8))
+            self.assertTrue(np.all(lam[free & on_hi[act]] <= 1e-8))
+        self.assertGreater(solved, 50)
+
+    @unittest.skipIf(ot._NATIVE_LIB is None, "C 版が組めない環境")
+    def test_native_qp_matches_python(self):
+        """C の `qp_gi` は Python 版と同じ手順。乱数の QP で解と解なしの判定が一致する。"""
+        for P, q, A, lo, hi in self._qp_cases(200):
+            xc, vc = ot._qp_solve(P, A, lo, hi, q)
+            xp, vp = ot._qp_solve_py(P, A, lo, hi, q)
+            self.assertEqual(vc == math.inf, vp == math.inf)
+            if vc < math.inf:
+                np.testing.assert_allclose(xc, xp, atol=1e-9)
 
     def test_returning_after_the_front_passed_is_not_a_hit(self):
         """★車体の横の端は、相手と前後で重なる区間だけで測る。前端がもう相手の先に居るなら、線へ戻り始めた
