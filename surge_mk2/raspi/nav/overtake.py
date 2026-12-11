@@ -647,7 +647,7 @@ def _stretch(tr: Track, v_line: float, H: float, cfg: OvertakeConfig) -> Track:
     並んでいる相手（中心が後ろ）は伸ばさない。★伸ばすと並んだまま横に居続け、(4.2, 2.9) の右カーブで自分の線を斜めに横切る
     相手に当てられる回数が増えた（相手 0.55 倍の 3 本で接触 2 → 4、2026-12-01）"""
     still = tr._replace(u=0.0, moving=False)
-    if tr.u < MOVING_MIN_SPEED:
+    if not tr.moving:
         return still
     # 車は自分の線を走り、その線は経路と同じではない（横へ寄ってくる）。横の動きは予測せず、上限 `w_grow_max` だけ太らせる。
     # ★抜いた後ろの相手にも掛ける（掛けないと、戻る途中で寄ってきた相手に当てられた。sim.bench --mover、相手 0.55 倍）
@@ -971,7 +971,10 @@ def plan(path: RaceLine, index: int, pose: tuple[float, float, float], v_now: fl
         if tr.s_hi > -cfg.rear and tr.s_lo < H + 1.0:
             k = int(np.argmin(np.abs(s_full - 0.5 * (tr.s_lo + tr.s_hi))))
             u = _along_u(tr.src, nrm[full[k]])
-            tracks.append(tr._replace(u=u, moving=u >= MOVING_MIN_SPEED))
+            # 動く車かどうかは、一度動いた物（追跡の `moved`、付きっぱなし）か今速い物。★今の速さだけで分けると、ヘアピンで
+            # 経路に沿った速さが 0.3m/s を割った車（実際は 1m/s 前後）が周期ごとに静止物へ落ち、時刻つきの判定・抜き切りが外れ、
+            # その周期だけ動く車に QP を回していた（toyota2 の他車 0.65 倍・2 台、3m 以内の 0.2〜2.3% の周期）
+            tracks.append(tr._replace(u=u, moving=bool(tr.src.moved) or u >= MOVING_MIN_SPEED))
     # 経路に沿って近い順に並べる。`_collide` の「当たる最初の障害物」は並びの先頭から数えるので、`lead`（付いていく・
     # 止まる相手）が線の上でいちばん近い物になる。★障害物は点の数の多い順に届く（`obstacles.detect`）ので、並べないと
     # 遠くの大きな物が `lead` になり、"blocked" のとき近い物の手前で減速しなかった（`Slam2dRaceLine._overtake_hit`）
@@ -1111,11 +1114,13 @@ def plan(path: RaceLine, index: int, pose: tuple[float, float, float], v_now: fl
     line = cands[:, 4] == 0.0
     # 格子に通れる候補が無いときだけ QP の候補を足す（`_qp_cands`）。普段の周期の計算は今までと同じ
     # （★毎周期回すと、障害物 2 つで 1 回 16ms になった。Pi ではその数倍）
-    # 動く相手が居れば回さない（止まっている物だけの場面のもの）。★QP の形は箱と余裕のぎりぎりを通り、抜いたら
-    # すぐ線へ戻る。動く車の箱は車間の変化率で伸ばした近似（予測しない）なので、toyota2 の他車 0.65〜0.7 倍・2 台で
-    # 並んでいる間・戻る途中に 4 本中 3 本で接触した（QP を入れる前の版は同じ 10 本で 0。最小距離 9〜13cm 対 19〜37cm）
-    if hit_tracks and not ok.any() and not any(tr.moving for tr in tracks):
-        qc = _qp_cands(*_qp_grid(x, s_full, full, path, room, d0), (d0, d1, d2), hit_tracks, cfg, s_car)
+    # QP の制約には止まっている物だけを入れる（動く車は候補の確かめ `eval_cand` の時刻つきの判定だけで見る）。
+    # ★QP の形は箱と余裕のぎりぎりを通り、抜いたらすぐ線へ戻る。動く車の伸ばした箱を制約に入れると、toyota2 の他車
+    # 0.65〜0.7 倍・2 台で並んでいる間・戻る途中に 4 本中 3 本で接触した（最小距離 9〜13cm 対 19〜37cm）。
+    # 以前は動く車が窓に居るだけで止まっている物にも QP を回さなかった
+    qp_tracks = [st for st, tr in zip(hit_tracks, tracks) if not tr.moving]
+    if qp_tracks and not ok.any():
+        qc = _qp_cands(*_qp_grid(x, s_full, full, path, room, d0), (d0, d1, d2), qp_tracks, cfg, s_car)
         if qc:
             q_rows = np.array([c[:8] for c in qc], dtype=float)
             q_kn = [c.knots for c in qc]

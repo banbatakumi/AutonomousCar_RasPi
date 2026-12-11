@@ -2638,7 +2638,11 @@ class Slam2dRaceLine(Planner):
         front = self.vehicle.front_overhang
         gap = max(0.0, dist - front)
         lead = self._ot_lead if self._ot_status == "blocked" else None
-        if avoid_on and lead is not None and lead.moving and lead.u >= obs_mod.MOVING_MIN_SPEED:
+        # 動く車（一度動いた物）には付いていく。★今の速さ ≥0.3m/s で分けると、ヘアピンで経路に沿った速さが割った車に
+        #   周期ごとに「止まる」側の減速が掛かった。止まり切った後も相手が遅いまま（止まった車）なら、止まる側へ回して
+        #   `avoid_wait` 後に Hybrid A* で抜ける（付いていく側は待ち時間を数えないので、止まった車の後ろで動けなくなる）
+        if (avoid_on and lead is not None and lead.moving
+                and (lead.u >= obs_mod.MOVING_MIN_SPEED or abs(vs.speed) >= 0.05)):
             self._follow_lead(st, lead, gap, vs, p)
             return True
         done = self._slow_or_stop(st, hit, gap, vs, p, slow_on, avoid_on)
@@ -2749,7 +2753,9 @@ class Slam2dRaceLine(Planner):
         wait = p["avoid_wait"]
         if hit.speed >= obs_mod.MOVING_MIN_SPEED:
             # ★ 動いている物（他車・人）は、どけば道が空く。後退・切り返しで抜けに行かず、その場で
-            #   待つ（止まっている間も追い抜きの計画を毎周期引き直し、避けられる隙ができたら避ける）
+            #   待つ（止まっている間も追い抜きの計画を毎周期引き直し、避けられる隙ができたら避ける）。
+            #   待ち時間は相手が止まってから数える（動いている間に溜めると、止まった瞬間に Hybrid A* へ入る）
+            self._blocked_t = 0.0
             st.reason += f"。動く障害物（{hit.speed:.1f}m/s）なので、その場で待って道が空けば避ける"
         elif self._blocked_t >= wait and self._detour_tries < DETOUR_TRIES:
             self._start_detour(st, path, index, hit, dist, p, "横へ避けられない")
@@ -2884,7 +2890,8 @@ class Slam2dRaceLine(Planner):
         ★ 重心＋半径の円（`obs_mod.blocking`）で見ると、斜め後ろから見た車は半径が 20cm 近くに
         なり、横へ出終わって並んでいる最中も「線の上」と出て、車間の上限で止まった（sim.bench --mover）。
         """
-        moving = [o for o in self.obstacles.obs if o.speed >= obs_mod.MOVING_MIN_SPEED and o.pts is not None]
+        moving = [o for o in self.obstacles.obs
+                  if (o.moved or o.speed >= obs_mod.MOVING_MIN_SPEED) and o.pts is not None]
         if not moving:
             return None
         v = max(vs.speed, 0.0)

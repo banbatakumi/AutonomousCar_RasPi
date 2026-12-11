@@ -474,8 +474,9 @@ class TestQp(unittest.TestCase):
         self.assertGreater(float(gap[0]), 0.0)
 
     def test_qp_only_for_still_obstacles(self):
-        """★QP の候補は止まっている物だけの場面で作る。動く車の箱は近似なので、ぎりぎりを通る QP の形では並んでいる
-        間・戻る途中に接触した（toyota2 の他車 0.65〜0.7 倍・2 台で 4 本中 3 本）。"""
+        """★QP の制約には止まっている物だけを入れる。動く車の箱は近似なので、ぎりぎりを通る QP の形では並んでいる
+        間・戻る途中に接触した（toyota2 の他車 0.65〜0.7 倍・2 台で 4 本中 3 本）。動く車が窓に居ても、止まっている物
+        には QP を回す。一度動いた物（`moved`）は今遅くても動く車として扱う（ヘアピンで遅くなった車）。"""
         calls = []
         saved_qp, saved_ev = ot._qp_cands, ot.eval_cand
 
@@ -483,14 +484,18 @@ class TestQp(unittest.TestCase):
             r = saved_ev(cands, *a, **k)
             return (np.zeros_like(r[0]),) + tuple(r[1:])
 
-        ot._qp_cands = lambda *a, **k: calls.append(1) or []
+        ot._qp_cands = lambda *a, **k: calls.append(len(a[6])) or []
         ot.eval_cand = ev
         try:
             path = _ring()
             _plan(path, [_at(path, 2.0)])
-            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls, [1])
             _plan(path, [_at(path, 2.0, vx_along=1.0)])
-            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls, [1])
+            _plan(path, [_at(path, 2.0, vx_along=0.1)._replace(moved=True)])
+            self.assertEqual(calls, [1])
+            _plan(path, [_at(path, 2.0), _at(path, 4.0, d=-0.3, vx_along=1.0)])
+            self.assertEqual(calls, [1, 1])
         finally:
             ot._qp_cands, ot.eval_cand = saved_qp, saved_ev
 
