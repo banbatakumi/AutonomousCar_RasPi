@@ -1034,7 +1034,10 @@ def plan(path: RaceLine, index: int, pose: tuple[float, float, float], v_now: fl
     line = cands[:, 4] == 0.0
     # 格子に通れる候補が無いときだけ QP の候補を足す（`_qp_cands`）。普段の周期の計算は今までと同じ
     # （★毎周期回すと、障害物 2 つで 1 回 16ms になった。Pi ではその数倍）
-    if hit_tracks and not ok.any():
+    # 動く相手が居れば回さない（止まっている物だけの場面のもの）。★QP の形は箱と余裕のぎりぎりを通り、抜いたら
+    # すぐ線へ戻る。動く車の箱は車間の変化率で伸ばした近似（予測しない）なので、toyota2 の他車 0.65〜0.7 倍・2 台で
+    # 並んでいる間・戻る途中に 4 本中 3 本で接触した（QP を入れる前の版は同じ 10 本で 0。最小距離 9〜13cm 対 19〜37cm）
+    if hit_tracks and not ok.any() and not any(tr.moving for tr in tracks):
         qc = _qp_cands(*_qp_grid(x, s_full, full, path, room, d0), (d0, d1, d2), hit_tracks, cfg, s_car)
         if qc:
             q_rows = np.array([c[:8] for c in qc], dtype=float)

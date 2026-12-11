@@ -432,6 +432,27 @@ class TestQp(unittest.TestCase):
         self.assertFalse(bool(hit[0]))
         self.assertGreater(float(gap[0]), 0.0)
 
+    def test_qp_only_for_still_obstacles(self):
+        """★QP の候補は止まっている物だけの場面で作る。動く車の箱は近似なので、ぎりぎりを通る QP の形では並んでいる
+        間・戻る途中に接触した（toyota2 の他車 0.65〜0.7 倍・2 台で 4 本中 3 本）。"""
+        calls = []
+        saved_qp, saved_ev = ot._qp_cands, ot.eval_cand
+
+        def ev(cands, *a, **k):                                     # 格子の候補は全部通れないことにする
+            r = saved_ev(cands, *a, **k)
+            return (np.zeros_like(r[0]),) + tuple(r[1:])
+
+        ot._qp_cands = lambda *a, **k: calls.append(1) or []
+        ot.eval_cand = ev
+        try:
+            path = _ring()
+            _plan(path, [_at(path, 2.0)])
+            self.assertEqual(len(calls), 1)
+            _plan(path, [_at(path, 2.0, vx_along=1.0)])
+            self.assertEqual(len(calls), 1)
+        finally:
+            ot._qp_cands, ot.eval_cand = saved_qp, saved_ev
+
     def test_qp_follows_the_wall_back_where_the_line_hugs_it(self):
         """障害物を左で抜けた先で、線が左の壁へ寄る（左の道幅が 0）。QP の形は道幅・障害物・曲率を守って戻る。"""
         cfg = _cfg(margin_lat=0.10)
