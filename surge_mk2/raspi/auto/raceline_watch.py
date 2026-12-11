@@ -41,12 +41,21 @@ _WD_DROPPED = 0.35
 _WD_SWITCH_RATIO = 0.75
 _WD_MIN_SCORE = 0.6
 _WD_UNIQUE_RATIO = 0.85
-#: 全域の照合のいちばん良い候補が今の姿勢から 0.3m・10° 以内なら「今の姿勢で合っている」（直さない）。
 #: 別の候補として数えるのは、いちばん良い候補から 1.0m か 60° 以上離れたもの（同じ姿勢の近傍の候補を除く）
-_WD_SAME_M = 0.3
-_WD_SAME_RAD = math.radians(10.0)
 _WD_OTHER_M = 1.0
 _WD_OTHER_RAD = math.radians(60.0)
+#: いちばん良い候補が今の姿勢からこの範囲なら「近くの直し」。追跡は連続に動くので、持ち上げの疑いが無い限り
+#: 今の姿勢から遠い候補（この範囲の外）は曖昧さの比べ相手に入れない（`search`）。向きはジャイロで跳ばないので狭く、
+#: 位置は当たり・滑りでずれるので広い（実機 070102 の流し直しで 1.05m、シムの走行中の移動 0.8m・20° で 0.9〜1.2m）
+_WD_LOCAL_M = 1.5
+_WD_LOCAL_RAD = math.radians(30.0)
+#: 近くの直しの粗い選別: 今の姿勢の得点が最良のこの割合未満なら仕上げて比べる（決めるのは持ち主の `pick_locate`）。
+#: 通路の向きのずれは平行な壁の点が合ったままなので、0.4m ずれても得点は最良の 0.75〜0.8 倍までしか落ちない
+#: （シム real_20261211）。正しい姿勢の追跡では 0.97 倍以上
+_WD_SWITCH_RATIO_LOCAL = 0.9
+#: これより近い最良は今の姿勢と同じとみなす（照合の刻み 4cm・1° の揺れで乗り換えない）
+_WD_SAME_M = 0.10
+_WD_SAME_RAD = math.radians(3.0)
 #: 有効な点がこれ未満の点群は「何も見えていない」（持ち上げられた・覆われた）。その後の見失いは推測航法で続けない
 _BLANK_POINTS = 60
 #: 車体の傾き（`pitch`・`roll`、重力で補正済み）がこれを超えて `_TILT_CYCLES` 周期続いたら、持ち上げられた疑い。
@@ -92,7 +101,7 @@ class PoseWatch:
             self.kidnap_suspect = True
 
     def search(self, slam, scan: Scan, u, min_score: float, dt: float, matcher: Callable[[], object],
-               n_cands: int, floor_min: float):
+               n_cands: int, floor_min: float, *, still: bool = False):
         """全域の照合を進め、今の姿勢よりはっきり良い別の姿勢が出たら `(最良の候補, 今の姿勢の得点)` を返す（無ければ `None`）。
 
         疑わしいとき（外した点が多い・一致度が低い・見失い）と `_WD_PERIOD_S` ごとに、点群 1 つを `_WD_CHUNKS`
@@ -103,12 +112,15 @@ class PoseWatch:
         :param min_score: 一致度の合格線（`min_score` の設定）
         :param matcher: 今の地図の分枝限定法の前処理を返す関数（照合を始めるときだけ呼ぶ）
         :param n_cands: 全域の照合で残す候補の数・`floor_min`: 候補の得点の下限（LOCATE と同じ値）
+        :param still: 車が止まっている（疑わしいとみなして続けて探す）
         """
         self.since += dt
         job = self.job
         if job is None:
+            # ★ 走行中（RACE・DETOUR）に止まっているのは当たった・塞がれたとき。ずれやすく、計画の計算も軽いので続けて探す
+            #   （シム real_20261211: 止めた車を通路の向きに 0.45m ずらすと外した点は 0.29 で、5 秒ごとの照合まで直らなかった）
             suspicious = (u.lost or u.score < min_score + 0.1 or slam.filter_doubt
-                          or slam.dropped_ratio > _WD_DROPPED)
+                          or slam.dropped_ratio > _WD_DROPPED or still)
             if not (suspicious or self.since >= _WD_PERIOD_S):
                 return None
             m = matcher()
@@ -127,20 +139,45 @@ class PoseWatch:
         if not cands:
             return None
         best = cands[0]
-        x0, y0, yaw0 = self.pose0
-        near = (math.hypot(best.x - x0, best.y - y0) <= _WD_SAME_M
-                and abs(math.atan2(math.sin(best.yaw - yaw0), math.cos(best.yaw - yaw0))) <= _WD_SAME_RAD)
-        if near or best.score < _WD_MIN_SCORE:
+        if best.score < _WD_MIN_SCORE:
+            return None
+        # ★ 「今の姿勢で合っている」は距離ではなく得点で決める（`cur` が最良の `_WD_SWITCH_RATIO` 以上）。以前は最良が
+        #   0.3m 以内なら直さなかったが、追跡は合わない点を「地図に無い物」として外す（`front_margin` 0.12m）ので、
+        #   通路の向きに 0.2〜0.3m ずれると正しい壁の点が外れたまま戻らない
+        local = not self.kidnap_suspect and not _apart(best, self.pose0, _WD_LOCAL_M, _WD_LOCAL_RAD)
+        if local and not _apart(best, self.pose0, _WD_SAME_M, _WD_SAME_RAD):
             return None
         cur = self.matcher.score_at(self.pts, self.pose0)
-        others = [c for c in cands[1:] if math.hypot(c.x - best.x, c.y - best.y) > _WD_OTHER_M
-                  or abs(math.atan2(math.sin(c.yaw - best.yaw), math.cos(c.yaw - best.yaw))) > _WD_OTHER_RAD]
-        if cur >= _WD_SWITCH_RATIO * best.score or (others and others[0].score >= _WD_UNIQUE_RATIO * best.score):
+        if cur >= (_WD_SWITCH_RATIO_LOCAL if local else _WD_SWITCH_RATIO) * best.score:
+            return None
+        others = [c for c in cands[1:] if _apart(c, best, _WD_OTHER_M, _WD_OTHER_RAD)]
+        if local:
+            # ★ 近くの直しなら、今の姿勢から遠い候補は比べない。2026-12-11 `surge_20261211_070102`: 衝突で通路の向きに
+            #   0.4m ずれ、全域の照合は正しい姿勢（得点 0.92・今の姿勢 0.49）を出していたのに、2.8m 隣の同じ形の通路
+            #   （0.86）を「曖昧」として毎回捨て、25 秒直らなかった。追跡は連続に動くので、持ち上げの疑いが無ければ
+            #   遠い候補は起こりえない。曖昧さの比べは、今の姿勢の近くに並ぶ別の候補で、しかも最良と同じか近いものに限る
+            #   （最良より遠く得点も低い候補は、追跡の連続性からも点群の合い方からも最良に劣る。シム real_20261211 で
+            #   1.4m 隣の平行な通路（0.85）が 0.45m 先の正しい姿勢（0.98）を毎回止めていた）
+            d_best = math.hypot(best.x - self.pose0[0], best.y - self.pose0[1])
+            others = [c for c in others if not _apart(c, self.pose0, _WD_LOCAL_M, _WD_LOCAL_RAD)
+                      and math.hypot(c.x - self.pose0[0], c.y - self.pose0[1]) <= d_best]
+        if others and others[0].score >= _WD_UNIQUE_RATIO * best.score:
             return None
         return best, cur
+
+    def is_local(self, best) -> bool:
+        """`search` が返した候補が、照合した点群の時刻の姿勢から近くの直しか（持ち主が走行の状態を保つかに使う）。"""
+        return not _apart(best, self.pose0, _WD_LOCAL_M, _WD_LOCAL_RAD)
 
     def scorer_for(self, grid) -> LocateScorer:
         """候補の採点器（地図の版が変わったら作り直す）。"""
         if self.scorer_seq != grid.seq:
             self.scorer, self.scorer_seq = LocateScorer(grid), grid.seq
         return self.scorer
+
+
+def _apart(c, ref, dist_m: float, rad: float) -> bool:
+    """候補 `c`（`.x`・`.y`・`.yaw`）が `ref`（同じ形か `(x, y, yaw)`）から `dist_m` か `rad` 以上離れているか。"""
+    rx, ry, ryaw = (ref.x, ref.y, ref.yaw) if hasattr(ref, "yaw") else ref
+    dyaw = math.atan2(math.sin(c.yaw - ryaw), math.cos(c.yaw - ryaw))
+    return math.hypot(c.x - rx, c.y - ry) > dist_m or abs(dyaw) > rad

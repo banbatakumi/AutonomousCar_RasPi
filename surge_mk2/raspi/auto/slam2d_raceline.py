@@ -3280,11 +3280,14 @@ class Slam2dRaceLine(Planner):
         今の姿勢と比べ、乗り換えるなら姿勢を入れ直す。乗り換えたら True。
         """
         w = self.watch
-        if not gm_mod.available() or self.phase != RACE:
+        # ★ Hybrid A* で抜けている間（DETOUR）も見張る。ただし直すのは近くの直しだけ（遠くへの乗り換えは RACE を
+        #   始め直すので RACE の間だけ）。2026-12-11 `surge_20261211_070102`: 衝突でずれた直後に「進めない」で DETOUR へ
+        #   入り、ずれた姿勢のまま切り返しの経路を作って追っていた（シムでも止まった車をずらすと DETOUR の 5 秒は直らない）
+        if not gm_mod.available() or self.phase not in (RACE, DETOUR):
             w.job = None
             return False
         found = w.search(self.slam, scan, u, p["min_score"], self._dt, self._global_matcher,
-                         LOCATE_CANDIDATES, _LOCATE_MIN_SCORE_BB)
+                         LOCATE_CANDIDATES, _LOCATE_MIN_SCORE_BB, still=abs(self._speed_now) < _STILL_SPEED)
         if found is None:
             return False
         best, cur = found
@@ -3299,7 +3302,12 @@ class Slam2dRaceLine(Planner):
         scorer = w.scorer_for(self.slam.grid)
         scored = [(locate_score(r), locate_score_robust(scorer.fit(w.pts, r.pose, self.slam.lidar_xy)), r)
                   for r in (ref, ref_cur) if r is not None]
-        pick, _why = pick_locate(scored)
+        # 近くの直しは探す範囲が追跡の連続性で絞れているので、LOCATE のヒントありと同じ下限で比べる（壁に押し付けられて
+        # 点の大半が遮られると、全域の下限では正しい候補も「低い」で断っていた。今の姿勢より 1/0.7 倍以上良いことは残る）
+        local = w.is_local(best) and not w.kidnap_suspect
+        if not local and self.phase != RACE:
+            return False
+        pick, _why = pick_locate(scored, hinted=local)
         if pick is not ref:
             return False
         # 点群の時刻の姿勢 → 今: 点群の時刻からの動き（追跡が出した相対の動き）を新しい姿勢に足す
@@ -3311,7 +3319,13 @@ class Slam2dRaceLine(Planner):
         cb, sb = math.cos(byaw), math.sin(byaw)
         self.slam.set_pose(bx + cb * dx - sb * dy, by + sb * dx + cb * dy, byaw + dyaw)
         w.switches += 1
-        self._begin_race(st)
+        if local:
+            # 近くの直し（衝突などで通路の向きにずれた）: 周回・経路への乗り方はそのまま。経路の最寄り点の手掛かりだけ
+            # 捨て、直した直後の横偏差の跳びを横グリップの前兆と取り違えない
+            self._hint = -1
+            self.grip.quiet(self.grip.gate_t, "自己位置を直した直後")
+        else:
+            self._begin_race(st)
         st.pose_x, st.pose_y, st.pose_yaw = self.slam.pose
         w.note = (f"自己位置を全域の探索で直した（{math.hypot(bx - x0, by - y0):.1f}m 離れた姿勢へ。"
                   f"得点 {cur:.2f} → {best.score:.2f}）")
